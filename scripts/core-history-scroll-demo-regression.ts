@@ -480,6 +480,42 @@ await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: 
       await page.mouse.up();
       await copy.tap();
       await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST", undefined, { timeout: 5000 });
+      // A finger drags the end handle far to the right and back: the stroke is the selection's, never the drawer's
+      const drawerShut = () => page.evaluate(() => {
+        const drawer = document.getElementById("workspace-drawer");
+        return drawer?.getAttribute("aria-modal") !== "true" && (drawer?.getBoundingClientRect().right ?? 0) <= 0.5;
+      });
+      const growFrom = await endHandle.boundingBox();
+      assert.ok(growFrom);
+      const growTo = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-300" }).evaluate((el) => {
+        // the selected cells are drawn as a text node of their own: find the node holding the row's 8th character
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let offset = 7;
+        let text = walker.nextNode()!;
+        while ((text.textContent ?? "").length <= offset) {
+          offset -= (text.textContent ?? "").length;
+          text = walker.nextNode()!;
+        }
+        const range = document.createRange();
+        range.setStart(text, offset);
+        range.setEnd(text, offset + 1);
+        const bounds = range.getBoundingClientRect();
+        return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+      });
+      const handleAt = { x: growFrom.x + growFrom.width / 2, y: growFrom.y + growFrom.height / 2 };
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [handleAt] });
+      for (let step = 1; step <= 8; step++) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: handleAt.x + step * 20, y: handleAt.y }] });
+      }
+      await settled(page);
+      const shutWhileDragging = await drawerShut();
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [growTo] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+      assert.ok(shutWhileDragging, "a handle dragged to the right does not pull the drawer open");
+      assert.ok(await drawerShut(), "the drawer stays closed after the handle is let go");
+      await copy.tap();
+      await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST-300", undefined, { timeout: 5000 });
       // Open the frozen native browser selection overlay and verify OS-style DOM selection + Copy
       const selectText = page.locator(".pane-frame.is-current").getByRole("button", { name: "Select text", exact: true });
       const pasteKey = page.locator('.pane-frame.is-current .key-bar [data-key="paste"]');
@@ -513,6 +549,14 @@ await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: 
       await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST-300", undefined, { timeout: 5000 });
       await overlay.getByRole("button", { name: "Done", exact: true }).tap();
       await overlay.waitFor({ state: "detached", timeout: 5000 });
+      // with no long press first, the same flat stroke across the terminal still opens the drawer
+      const swipeFrom = { x: row.x + 80, y: row.y + row.height / 2 };
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [swipeFrom] });
+      for (let step = 1; step <= 8; step++) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: swipeFrom.x + step * 20, y: swipeFrom.y }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await page.waitForFunction(() => document.getElementById("workspace-drawer")?.getAttribute("aria-modal") === "true", undefined, { timeout: 5000 });
       console.log("PASS copy_on_select off offers draggable handles, Copy, and native browser Select text overlay");
     } finally {
       await context.close();
@@ -553,6 +597,36 @@ await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: 
       await page.touchscreen.tap(row.x + 10, row.y + row.height / 2);
       assert.deepEqual(await reads(), ["readText", "readText"], "the completed double-tap reads once");
       console.log("PASS only Paste and the completed terminal double-tap reach the native clipboard reader");
+    } finally {
+      await context.close();
+    }
+  }
+  {
+    // a phone browser's own clipboard behind the key bar's Paste: read in the tap; a refusal is a passing note, not a banner over the output
+    const context = await newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      const page = await context.newPage();
+      await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({
+        language: "en", terminalInputMode: "direct", keyBarItems: [{ type: "control", control: "paste" }],
+      })));
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal&server=core`);
+      await page.locator(".conn-live").waitFor();
+      await showsNewest(page);
+      const pasteKey = page.locator('.pane-frame.is-current [data-key="paste"]');
+      await page.evaluate(() => navigator.clipboard.writeText("web-paste-fixture"));
+      await pasteKey.tap();
+      await page.waitForFunction(() => JSON.stringify(window.historyFixture.inputs).includes("web-paste-fixture"), undefined, { timeout: 5000 });
+      await context.clearPermissions();
+      const sent = (await inputs(page)).length;
+      await pasteKey.tap();
+      const note = page.locator(".pane-frame.is-current .terminal-banners .terminal-banner", { hasText: /keyboard's own paste|this site's settings/ });
+      await note.waitFor({ timeout: 5000 });
+      assert.equal(await note.locator("button").count(), 0, "a refused read asks for no tap to go away");
+      assert.equal(await note.evaluate((el) => getComputedStyle(el).pointerEvents), "none", "a tap on the terminal under the note reaches the terminal");
+      await note.waitFor({ state: "detached", timeout: 5000 });
+      assert.equal((await inputs(page)).length, sent, "a refused read types nothing");
+      console.log("PASS the key bar's Paste reads a phone browser's clipboard in the tap, and a refused read only passes a note");
     } finally {
       await context.close();
     }

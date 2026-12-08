@@ -1091,7 +1091,8 @@ Component-level implementation details live in `src/components/` and Git history
   or replacing herdr's specific error.
   One button word re-checks a PC that is off or could not be reached, on every surface: **Check again** (the PC's own failure page
   too; **Try again** stays for actions that are not a PC's reach). Settings → PCs & devices words a PC's state as every list does,
-  its runtime and version on a muted line of its own under it. The header's PC switch lists every PC the sidebar does, its link
+  its runtime and version on a muted line of its own under it. Its PC list includes the sidebar's link rows, with the same
+  state, row actions and relay-ID tails. The header's PC switch lists every PC the sidebar does, its link
   rows included (a pick opens that PC's page), with the same word, Check again and the same relay-ID tails for same-named PCs.
   A PC removed with **Remove PC…** in the desktop app, or one that removed this device, stays a row on every surface (the
   sidebar's link row or tree, the header's PC switch, the map, Settings, Your PCs) and says **Removed**, after a restart or
@@ -1187,10 +1188,12 @@ Component-level implementation details live in `src/components/` and Git history
   agent rests and tasks go on, and no fill while nothing runs and no plan step is left, whatever the agent does.
   A turn at rest that waits on background work gets no line of its own in the transcript (#5476); only a chat
   with no composer under it (an observed pane) keeps **Waiting for background tasks…** as its last line.
-  Where the row is short of room the chip gives way first: its plan step steps out before the model's name in the
-  composer is shortened, and where the name would still step out, the chip's background part does too, leaving the
-  plan's icon and count (the background count is still read). The name steps out only where it does not fit even beside
-  what is left of the chip (owner, 2026-12-08).
+  The model's name in the composer is never cut or hidden (owner, 2026-12-08): where the row is short of room,
+  everything else gives way to it one step at a time. First the model's level, then the chip's plan step, its
+  background part (the background count is still read) and its counts, leaving the chip's icon; then the pill's own
+  room, the agent's mark (the header names the agent too) and the gaps around the caret and the context ring. Only a
+  name too long for the row alone wraps (between its parts where it can), and the pill grows with it. The chip gives
+  way only where it shares the status row: beside a sentence on a line of its own it gives nothing.
 - Live elapsed labels in chat and background work share a one-second clock that stops while the page
   is hidden. In live regions, announce state changes without repeating the elapsed label every second.
 - Work blocks (`.work-block`, `.work-row`) are boxless: expanding one reveals a `1px` vertical timeline rail,
