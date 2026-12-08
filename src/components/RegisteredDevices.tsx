@@ -119,7 +119,8 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     } catch (error) {
       if (error === signInFailed) throw error;
       if (error instanceof AccountServiceError) {
-        if (error.code === "reauth_required" || error.code === "session_not_fresh" || error.code === "older_device_removal_disabled") throw error;
+        if (error.code === "reauth_required" || error.code === "session_not_fresh") throw new Error(t("To remove an older device, sign in again on this device."));
+        if (error.code === "older_device_removal_disabled") throw error;
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
         if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));
         if (error.code === "target_removed" || error.code === "session_has_key") { setAsked(null); await read(); return; }

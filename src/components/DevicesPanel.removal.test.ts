@@ -247,7 +247,11 @@ it("offers the same Remove action in My devices and handles an old service's rea
   } finally { keepShellAccount(null); }
 });
 
-it.each(["reauth_required", "older_device_removal_disabled"])("My devices keeps the dialog open with the service's %s message", async (code) => {
+it.each([
+  ["reauth_required", "To remove an older device, sign in again on this device."],
+  ["session_not_fresh", "To remove an older device, sign in again on this device."],
+  ["older_device_removal_disabled", "This service refused the removal."],
+])("My devices keeps the dialog open on an old service's %s, in the app's words where it has them", async (code, shown) => {
   const { block } = signedInAccount({ fresh: true, signIn: null });
   spies.push(spyOn(AccountSection, "useSignInAgainHere").mockReturnValue(undefined));
   block.mockRejectedValue(new AccountServiceError(403, code, "This service refused the removal."));
@@ -255,8 +259,20 @@ it.each(["reauth_required", "older_device_removal_disabled"])("My devices keeps 
     await page.render(createElement(SettingsProvider, null, createElement(RegisteredDevices, { account: "acct", pcHere: false, settling: false, legacy: null })));
     await act(async () => { [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Remove")!.click(); });
     await act(async () => { confirmButton().click(); });
-    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe("This service refused the removal.");
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe(shown);
     expect(confirmButton().disabled).toBe(false);
+  } finally { keepShellAccount(null); }
+});
+
+it("a PC's device list points to My devices in the app's words when an old service asks for a sign-in again", async () => {
+  const { block } = signedInAccount({ fresh: true, signIn: null });
+  spies.push(spyOn(AccountSection, "useSignInAgainHere").mockReturnValue(undefined));
+  block.mockRejectedValue(new AccountServiceError(403, "reauth_required", "This service refused the removal."));
+  try {
+    await openWithAccount();
+    await press("Remove Ovis Desktop (Windows)");
+    await act(async () => { confirmButton().click(); });
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe("To remove it from your account, sign in again in Settings → Account → Manage account → My devices.");
   } finally { keepShellAccount(null); }
 });
 
