@@ -64,8 +64,11 @@ const SIGN_IN_IDS_MAX = 128;
 export const VOUCH_READ_GAP_MS = ASKED_PULL_MS;
 /** How long one such read has for its two calls together. */
 export const VOUCH_READ_MS = 5_000;
-/** The longest wait a 429 of the account service holds such reads back: one answer never shuts QR adds for long. */
-export const VOUCH_RETRY_MAX_MS = 60_000;
+/**
+ * The longest wait a 429 or 503 of the account service holds this PC's reads back, whatever its `Retry-After` names: one
+ * answer never shuts QR adds, sign-ins or the periodic pull (and the removals it brings) for long.
+ */
+export const SERVICE_RETRY_MAX_MS = 60_000;
 
 /**
  * The account service's word on a link's key (AccountMailbox.vouch): whether it holds an admission for it, or that it
@@ -246,6 +249,7 @@ export class AccountMailbox {
   private pendingSignIn: SignInBatch | undefined;
   private signInNextAt = Number.NEGATIVE_INFINITY;
   private pullRetryAt = Number.NEGATIVE_INFINITY;
+  private pullRetryAccount: string | null = null;
   private drainedAt: number | null = null;
   private drainedScope: string | null = null;
   error: string | null = null;
@@ -362,14 +366,14 @@ export class AccountMailbox {
         this.pendingSignIn = undefined;
         if (this.stopped || this.options.devices.account() !== signIn.account || now > signIn.until) return 0;
       }
-      if (now < this.pullRetryAt) { this.drainedAt = null; return 0; }
+      if (now < this.retryAt()) { this.drainedAt = null; return 0; }
       if (signIn) {
         signIn.startedAt = now;
         this.signInNextAt = now + SIGN_IN_PULL_GAP_MS;
       }
       const applied = await this.drain();
       let adds = applied;
-      if (clock.now() >= this.pullRetryAt && !this.unchangedSinceWholeRead(applied)) {
+      if (clock.now() >= this.retryAt() && !this.unchangedSinceWholeRead(applied)) {
         const version = this.drainedVersion;
         // the listing this pull's own mailbox named: a read rests on no other
         const read = await this.readSnapshotNow(this.drainedListing);
@@ -378,7 +382,7 @@ export class AccountMailbox {
         this.wholeRead = read.outcome?.committed && version !== undefined && key !== null && this.error === null
           ? { key, version, at: this.options.devices.waitClock().now(), wallAt: Date.now() } : null;
       }
-      if (clock.now() >= this.pullRetryAt) await this.sendCompletion();
+      if (clock.now() >= this.retryAt()) await this.sendCompletion();
       return adds;
     }).finally(() => { this.pulling = undefined; });
     return this.pulling;
@@ -903,7 +907,7 @@ export class AccountMailbox {
       if (response.status === 429) {
         // a wait it names holds every read back that long; without one, the next read starts VOUCH_READ_GAP_MS after this one
         const wait = retryAfterSeconds(response.headers.get("retry-after"));
-        if (wait !== null) this.vouchNextAt = Math.max(this.vouchNextAt, clock.now() + Math.min(wait * 1000, VOUCH_RETRY_MAX_MS));
+        if (wait !== null) this.vouchNextAt = Math.max(this.vouchNextAt, clock.now() + Math.min(wait * 1000, SERVICE_RETRY_MAX_MS));
       }
       if (!response.ok) throw new Error(`The account service answered ${response.status} to ${path}`);
       return await response.json() as Record<string, unknown>;
@@ -938,7 +942,7 @@ export class AccountMailbox {
     const kept = this.signInPulls.get(id);
     let batch = kept && now < kept.holdUntil ? kept : undefined;
     if (batch === undefined) {
-      if (Math.max(this.signInNextAt, this.pullRetryAt) > until || waitMs <= 0) return;
+      if (Math.max(this.signInNextAt, this.retryAt()) > until || waitMs <= 0) return;
       if (this.pendingSignIn?.account !== account) {
         this.pendingSignIn?.cancel?.();
         this.pendingSignIn?.finish(false);
@@ -969,7 +973,7 @@ export class AccountMailbox {
     if (this.pendingSignIn !== batch || batch.cancel !== undefined) return;
     const clock = this.options.devices.waitClock();
     const now = clock.now();
-    const startAt = Math.max(this.signInNextAt, this.pullRetryAt);
+    const startAt = Math.max(this.signInNextAt, this.retryAt());
     if (this.stopped || this.options.devices.account() !== batch.account || Math.max(now, startAt) > batch.until) {
       this.pendingSignIn = undefined;
       batch.finish(false);
@@ -984,7 +988,7 @@ export class AccountMailbox {
     } else {
       // The pull may have to wait for the mailbox's other work. Keep accepting IDs until it actually starts.
       batch.cancel = () => {};
-      void this.pullNow(batch).then(() => batch.finish(batch.startedAt !== undefined && this.error === null && clock.now() >= this.pullRetryAt), () => batch.finish(false));
+      void this.pullNow(batch).then(() => batch.finish(batch.startedAt !== undefined && this.error === null && clock.now() >= this.retryAt()), () => batch.finish(false));
     }
   }
 
@@ -1173,13 +1177,24 @@ export class AccountMailbox {
     const response = await (this.options.fetch ?? fetch)(new Request(String(this.options.service) + path, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000), redirect: "error",
     }));
-    if (response.status === 429 || response.status === 503) {
+    if (response.ok) this.pullRetryAt = Number.NEGATIVE_INFINITY;
+    else if (response.status === 429 || response.status === 503) {
       const header = response.headers.get("retry-after");
       const seconds = retryAfterSeconds(header);
       const delay = seconds === null ? (header === null ? NaN : Date.parse(header) - Date.now()) : seconds * 1000;
-      if (delay > 0) this.pullRetryAt = Math.max(this.pullRetryAt, this.options.devices.waitClock().now() + delay);
+      if (delay > 0) {
+        const at = this.options.devices.waitClock().now() + Math.min(delay, SERVICE_RETRY_MAX_MS);
+        this.pullRetryAt = Math.max(this.retryAt(), at);
+        this.pullRetryAccount = this.options.devices.account();
+      }
     }
     return response;
+  }
+
+  /** Until when the account service's last 429 or 503 holds pulls back: a later answer that succeeded, or another account, ends it. */
+  private retryAt(): number {
+    if (this.pullRetryAccount !== this.options.devices.account()) this.pullRetryAt = Number.NEGATIVE_INFINITY;
+    return this.pullRetryAt;
   }
 
   /** One POST to the account service; `gone` answers 410 with null instead of throwing. */

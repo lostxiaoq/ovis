@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { rotateRelayIdentity } from "../relay/identity.ts";
 import { bounded, deferred, relayAccountFixture, relayConnection, relayDevice, relayFixture, TestClock } from "../relay/test-helpers.ts";
 import { AccountHolds } from "./holds.ts";
 import { registerSnapshotPc } from "./listed-pc.test-helpers.ts";
-import { AccountMailbox, SIGN_IN_PULL_GAP_MS, SIGN_IN_PULL_MS } from "./mailbox.ts";
+import { AccountMailbox, MAILBOX_PULL_MS, SIGN_IN_PULL_GAP_MS, SIGN_IN_PULL_MS } from "./mailbox.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../shared/relay-e2ee.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
@@ -936,6 +936,55 @@ test.each([200, 503, 429])("distinct refused IDs share the PC's read budget afte
     await bounded(pending);
     expect(challenges).toBe(2);
   } finally { mailbox.stop(); }
+});
+
+/** A mailbox whose account service answers its first call 503 with `retry-after`, then as the fake service does. */
+async function busyOnce(retryAfter: string) {
+  const { f, service, identity } = await accountPc();
+  const devices = f.app.context.services.devices;
+  const clock = new TestClock();
+  devices.useClock(clock);
+  let challenges = 0;
+  let first = true;
+  const mailbox = new AccountMailbox({ devices, identity: () => identity, service: "https://account.test",
+    fetch: (request) => {
+      if (new URL(request.url).pathname === "/v1/pc/challenge") challenges++;
+      if (first) {
+        first = false;
+        return Promise.resolve(new Response("{}", { status: 503, headers: { "retry-after": retryAfter } }));
+      }
+      return service.fetch(request);
+    } });
+  await mailbox.pull();
+  expect([challenges, mailbox.error !== null]).toEqual([1, true]);
+  return { devices, clock, mailbox, challenges: () => challenges };
+}
+
+test.each(["999999999", "Fri, 31 Dec 9999 23:59:59 GMT"])("a far Retry-After (%s) holds the PC's reads back for no more than one periodic pull", async (retryAfter) => {
+  const { clock, mailbox, challenges } = await busyOnce(retryAfter);
+  clock.advance(MAILBOX_PULL_MS);
+  await mailbox.pull();
+  expect(challenges()).toBe(2);
+  expect(mailbox.error).toBeNull();
+});
+
+test("a successful answer of the account service ends the wait its earlier Retry-After named", async () => {
+  const { mailbox, challenges } = await busyOnce("30");
+  // a call no Retry-After holds back (the PC's own listing proof) gets an answer
+  expect(await mailbox.listingProof()).toMatchObject({ challenge_id: expect.any(String) });
+  const answered = challenges();
+  await mailbox.pull();
+  expect(challenges()).toBe(answered + 1);
+  expect(mailbox.error).toBeNull();
+});
+
+test("a PC that changed account does not wait out the Retry-After its former account's reads got", async () => {
+  const { devices, mailbox, challenges } = await busyOnce("30");
+  const moved = spyOn(devices, "account").mockReturnValue("acct_2");
+  try {
+    await mailbox.pull();
+    expect(challenges()).toBe(2);
+  } finally { moved.mockRestore(); }
 });
 
 test("a v0.5.15 introduction write acknowledges the paired key without leaving an introduction for it to read", async () => {
