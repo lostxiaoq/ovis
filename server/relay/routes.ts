@@ -28,7 +28,7 @@ export async function handleRelayRequest(request: Request, pathname: string, con
   }
   const peer = context.peer;
   const approvalScope = () => peer.kind === "relay" ? context.services.devices.relayPairingApprovalScope(peer.device.id, peer.key) : null;
-  const accountRequired = () => fail("account_required", "Approve pairings on this PC, or from a device linked to your account.", 403);
+  const accountRequired = () => fail("account_required", "Approve pairings on this PC or from another device allowed to approve for it.", 403);
   // what keeps the key of a join out if it is approved here, read now: `held_why` (join-verdict.ts)
   const heldHere = (key: string | null) => {
     const verdict = key === null ? null : joinVerdict(context.services, key);

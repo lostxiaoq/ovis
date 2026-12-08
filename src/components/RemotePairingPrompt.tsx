@@ -28,7 +28,7 @@ function RemotePairingCard({ request, pcName, onLater }: { readonly request: Rem
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  usePhoneSheetBack(() => false);
+  usePhoneSheetBack(() => { if (busy) return false; onLater(); });
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== "Escape" || busy || nativeModalOver(surface.current)) return;
