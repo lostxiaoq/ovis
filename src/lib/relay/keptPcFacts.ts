@@ -10,6 +10,7 @@
  * - a check's finding, for the route it checked (the PC's key and relay: a PC that moved says nothing by its old one);
  * - an open that failed on a page (a tree whose PC answered and did not finish connecting), until an open succeeds.
  * Both lapse as a check does (OFFLINE_AFTER_MS), and both go when the account's PCs are dropped (a sign-out).
+ * A live session also marks its tab so the next list there checks other PCs first, for one check interval only.
  */
 import { OFFLINE_AFTER_MS } from "../account/myPcs.ts";
 import type { PcFinding, PcStatus, ProbeTarget } from "./pcStatus.ts";
@@ -17,6 +18,7 @@ import type { RelayFailure } from "./shellState.ts";
 
 const FOUND = "ovis-pc-found:";
 const FAILED = "ovis-pc-open-failed:";
+const SESSION_TAB = "ovis-pc-session-tab";
 const SERVER_ID = /^[0-9a-f]{32}$/;
 /** told to this document's own readers: a `storage` event comes only to the other documents */
 const CHANGED = "ovis:kept-pc-facts";
@@ -44,12 +46,35 @@ function write(key: string, value: unknown): void {
 }
 const fresh = (at: unknown, now: number): at is number => typeof at === "number" && now - at < OFFLINE_AFTER_MS && at <= now + 60_000;
 
+/** A pacing marker only. A session answer survives this tab moving from the PC's page to the list. */
+function sessionTab(create: boolean): string | null {
+  try {
+    const tab = sessionStorage.getItem(SESSION_TAB);
+    if (tab !== null || !create) return tab;
+    const id = crypto.randomUUID();
+    sessionStorage.setItem(SESSION_TAB, id);
+    return id;
+  } catch { return null; }
+}
+
 /** A check's finding. `route`: the target it checked, or none for what a live session showed (any route reached it). */
 export function keepFinding(serverId: string, finding: PcFinding, route: Route | null, now = Date.now()): void {
   if (!SERVER_ID.test(serverId)) return;
+  // No new observation of the PC: neither replace the absence nor renew its timestamp.
+  if (route && finding.kind === "offline" && finding.relayAnswered && keptAbsence(serverId, route, now)) return;
   // the relay a check answered on is the page's own business (the pairing's hint): only what the row says is kept
   const said: PcFinding = finding.kind === "answered" ? { kind: "answered", route: finding.route, rttMs: finding.rttMs } : finding;
-  write(FOUND + serverId, { finding: said, at: now, ...(route === null ? {} : { route: routeOf(route) }) });
+  const tab = route === null && finding.kind === "answered" ? sessionTab(true) : null;
+  write(FOUND + serverId, { finding: said, at: now, ...(route === null ? {} : { route: routeOf(route) }), ...(tab === null ? {} : { tab }) });
+}
+
+/** Only paces automatic probes: not another tab's finding, a directory heartbeat, or an answer since lost. */
+export function sessionAnsweredSince(serverId: string, since: number): boolean {
+  const kept = read(FOUND + serverId);
+  return typeof kept === "object" && kept !== null && "tab" in kept && typeof kept.tab === "string" && kept.tab === sessionTab(false)
+    && !("route" in kept) && "finding" in kept && (kept.finding as PcFinding | null)?.kind === "answered"
+    && "at" in kept && typeof kept.at === "number" && kept.at > since && kept.at <= Date.now()
+    && keptOpenFailure(serverId) === undefined;
 }
 
 /** The last finding any page of this browser kept for the PC on `route`, while it is fresh. */
@@ -63,10 +88,29 @@ export function keptFinding(serverId: string, route: Route | null, now = Date.no
   return undefined;
 }
 
-/** Keep a live page result first. Until it has one, a list may show the last matching finding, even on its first frame. */
+/** A recent absence on this route, unless a later answer or a current outage replaced it. */
+export function keptAbsence(serverId: string, route: Route, now = Date.now()) {
+  const last = keptFinding(serverId, route, now);
+  return last?.kind === "offline" && last.reason === "pc" ? last : undefined;
+}
+
+/** Admission/connection proves every negative reach finding for this PC obsolete. */
+export function forgetOfflineFinding(serverId: string): void {
+  const kept = read(FOUND + serverId);
+  if (SERVER_ID.test(serverId) && typeof kept === "object" && kept !== null && "finding" in kept && (kept.finding as { kind?: unknown } | null)?.kind === "offline") write(FOUND + serverId, null);
+}
+
+/** The sweep's display: a newer session absence supersedes its last probe, not a current relay outage.
+ * Completed checks publish before display. Consumers of this already-resolved map must not merge it a second time. */
+export function displayFinding(id: string, route: Route | null, own: PcStatus): PcStatus;
+export function displayFinding(id: string, route: Route | null, own: PcStatus | undefined): PcStatus | undefined;
 export function displayFinding(id: string, route: Route | null, own: PcStatus | undefined): PcStatus | undefined {
-  if (own && (own.kind !== "checking" || own.previous)) return own;
   const kept = keptFinding(id, route);
+  if (own?.kind === "offline" && own.reason === "relay" && !own.relayAnswered) return own;
+  // A live session can learn the PC is absent after this page's last probe answered.
+  // A later answer replaces that fact in keepFinding; starting a probe does not.
+  if (kept?.kind === "offline" && kept.reason === "pc") return own?.kind === "checking" ? { ...own, previous: kept } : kept;
+  if (own && (own.kind !== "checking" || own.previous)) return own;
   return own && kept ? { ...own, previous: kept } : own ?? kept;
 }
 
