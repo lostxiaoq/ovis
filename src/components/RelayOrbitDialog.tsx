@@ -463,6 +463,8 @@ interface OrbitRoster {
   readonly relayStatus: RelayStatus | null;
   readonly watching: boolean;
   readonly guest: boolean;
+  /** this browser came in through this PC's open gate (RelayOrbitMap `openGate`) */
+  readonly openGate: boolean;
   readonly selectedTarget: OrbitTarget | null;
   readonly onSelectTarget: (target: OrbitTarget | null) => void;
 }
@@ -472,7 +474,7 @@ interface OrbitRoster {
  * object for as long as it would draw the same: it is only words, numbers and flags, so its text tells whether it
  * changed, and a tick of the roster that changes nothing the map shows lays out and draws nothing again.
  */
-function useOrbit({ machines, devices: deviceList, relayStatus, watching, guest, selectedTarget, onSelectTarget }: OrbitRoster) {
+function useOrbit({ machines, devices: deviceList, relayStatus, watching, guest, openGate, selectedTarget, onSelectTarget }: OrbitRoster) {
   const t = useT();
   const devices = useSyncExternalStore(deviceList.subscribe, deviceList.get);
   // each PC as the list has it, with this page's check of it: a new reader each draw, so the text below decides
@@ -491,7 +493,7 @@ function useOrbit({ machines, devices: deviceList, relayStatus, watching, guest,
   const onSelect = useCallback((node: OrbitNode | null) => {
     onSelectTarget(node === null ? null : { kind: node.targetKind, id: node.targetId });
   }, [onSelectTarget]);
-  return { model, devices, pending: devices === null, nothing: orbitNothing(t, devices, model.center.totalCount), selected, onSelect };
+  return { model, devices, pending: devices === null, nothing: orbitNothing(t, devices, openGate, model.center.totalCount), selected, onSelect };
 }
 
 export interface RelayOrbitStageProps extends OrbitRoster {

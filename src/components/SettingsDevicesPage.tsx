@@ -196,7 +196,7 @@ export function DevicesPage({ auth, security, onSignOut, onRevokedAll, machines,
       {accountGroups}
 
       {/* above the list, in a place it keeps from the page's first frame whatever is read: reading the devices moves nothing under it */}
-      <RelayOrbitMap machines={machines} devices={pairedDevices} relayStatus={relay.status} watching={watching} guest={auth?.via === "portal"}
+      <RelayOrbitMap machines={machines} devices={pairedDevices} relayStatus={relay.status} watching={watching} guest={auth?.via === "portal"} openGate={auth?.via === "open"}
         selectedTarget={selectedOrbit} onSelectTarget={selectOrbit} onShowList={searching ? onShowDevicesFromSearch : showDevices} />
 
       <SettingsGroup section={DEVICES_SECTION} ref={devicesGroup}>

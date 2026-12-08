@@ -111,17 +111,18 @@ export function orbitCounts(machines: readonly Machine[], devices: readonly Pair
  * drawing says so under this PC instead (`orbitNothing`).
  */
 export function orbitSummary(t: Translate, devices: readonly PairedDevice[] | null, counts: { readonly connected: number; readonly total: number }): string {
-  if (devices === null) return deviceListWords(devices, t) ?? "";
+  if (devices === null) return deviceListWords(devices, t);
   return counts.total === 0 ? "" : t("{connected} of {total} connected", counts);
 }
 
 /**
- * What the drawing says under this PC while nothing is around it: the words the list under the map says of its devices
- * then (DevicesPanel `deviceListWords`), so the map and the list never word it differently. Null while there is a
- * device or a PC to draw, and while the devices are not read yet.
+ * What the drawing says under this PC while nothing is around it: the words the list under the map says of no paired
+ * device then (DevicesPanel `deviceListWords`): that none is paired or, where this browser came in through the open
+ * gate (`openGate`), what the list's own row for this browser says. The map and the list never word it differently.
+ * Null while there is a device or a PC to draw, and while the devices are not read yet.
  */
-export function orbitNothing(t: Translate, devices: readonly PairedDevice[] | null, total: number): string | null {
-  return devices !== null && total === 0 ? deviceListWords(devices, t) : null;
+export function orbitNothing(t: Translate, devices: readonly PairedDevice[] | null, openGate: boolean, total: number): string | null {
+  return devices !== null && total === 0 ? deviceListWords(devices, t, openGate) : null;
 }
 
 export interface RelayOrbitMapProps {
@@ -130,6 +131,8 @@ export interface RelayOrbitMapProps {
   readonly relayStatus: RelayStatus | null;
   readonly watching: boolean;
   readonly guest: boolean;
+  /** this browser came in through this PC's open gate, as the list under the map reads it: the map words nothing paired as the list does then */
+  readonly openGate?: boolean;
   readonly selectedTarget: OrbitTarget | null;
   readonly onSelectTarget: (target: OrbitTarget | null) => void;
   readonly onShowList?: () => void;
@@ -216,13 +219,13 @@ function StageFailed() {
  * The map in its place: a head, the box the drawing fills and a legend, all drawn here so the place is whole before
  * the drawing is.
  */
-function OrbitCard({ machines, devices, relayStatus, watching, guest, selectedTarget, onSelectTarget, onShowList, list }: RelayOrbitMapProps & { readonly list: readonly PairedDevice[] | null }) {
+function OrbitCard({ machines, devices, relayStatus, watching, guest, openGate = false, selectedTarget, onSelectTarget, onShowList, list }: RelayOrbitMapProps & { readonly list: readonly PairedDevice[] | null }) {
   const t = useT();
   const rowOf = useMachineRow();
   const links = useOrbitLinks(machines);
   const [showAgents, setShowAgents] = useState(false);
   const { map, open, opener, openMap, close, showList } = useMapDialog(onShowList);
-  const drawn = { machines, devices, relayStatus, watching, guest, selectedTarget, onSelectTarget, showAgents };
+  const drawn = { machines, devices, relayStatus, watching, guest, openGate, selectedTarget, onSelectTarget, showAgents };
   return (
     <SettingsGroup title={t("Connection map")} section="connection-map">
       <div className="relay-orbit-card" data-agents={showAgents ? "" : undefined} data-testid="relay-orbit-map">
@@ -252,7 +255,7 @@ function OrbitCard({ machines, devices, relayStatus, watching, guest, selectedTa
 }
 
 /** What a search of the settings finds: one row by the map's name and its words, whose button opens the map over the app. */
-function OrbitRow({ selectedTarget, onSelectTarget, onShowList, ...roster }: RelayOrbitMapProps) {
+function OrbitRow({ selectedTarget, onSelectTarget, onShowList, openGate = false, ...roster }: RelayOrbitMapProps) {
   const t = useT();
   const [showAgents, setShowAgents] = useState(false);
   const { map, open, opener, openMap, close, showList } = useMapDialog(onShowList);
@@ -279,7 +282,7 @@ function OrbitRow({ selectedTarget, onSelectTarget, onShowList, ...roster }: Rel
         )}
       </SettingsRow>
       {open && (
-        <RelayOrbitDialog {...roster} selectedTarget={selectedTarget} onSelectTarget={onSelectTarget} showAgents={showAgents} onToggleAgents={setShowAgents} onClose={close} onShowList={showList} />
+        <RelayOrbitDialog {...roster} openGate={openGate} selectedTarget={selectedTarget} onSelectTarget={onSelectTarget} showAgents={showAgents} onToggleAgents={setShowAgents} onClose={close} onShowList={showList} />
       )}
     </SettingsGroup>
   );
