@@ -773,17 +773,16 @@ test("a newly listed device signs in after the PC reads its account snapshot", a
   expect(pulls(service)).toBeGreaterThan(0);
 });
 
-test("unknown devices make the PC read its mailbox at most once a minute, and are refused alike with and without a pull", async () => {
+test("different unknown IDs each read the mailbox, but a legacy signed add cannot admit either key", async () => {
   const { f, service, identity, leave, signer } = await accountPc();
   const first = await signInAs(f, identity.server_id, await accountKey());
   expect(pulls(service)).toBeGreaterThan(0);
-  const asked = service.requests.length;
-  // an add that arrives now waits for the next pull: another unknown device within the minute asks the service nothing
+  const asked = pulls(service);
+  // The next key gets its own read, but the service's snapshot alone can admit it.
   const late = await accountKey();
   await leave(await add(signer, late.spki));
-  service.requests.length = asked;
   const second = await signInAs(f, identity.server_id, late);
-  expect(service.requests.length).toBe(asked);
+  expect(pulls(service)).toBeGreaterThan(asked);
   expect(f.app.context.services.devices.hasKey(late.spki)).toBe(false);
   expect([first, second]).toEqual(["auth_failed", "auth_failed"]);
 });
@@ -798,10 +797,10 @@ test("a member's own sign-in reads no mailbox, and a signature that does not hol
   void link.auth({ keys: other.keys, publicKey: other.spki, id: member.id }).catch(() => {});
   expect(await bounded(link.serverError)).toBe("auth_failed");
   expect(pulls(service)).toBeGreaterThan(0);
-  const asked = service.requests.length;
-  // and on the same count: an unknown device within the minute asks the service nothing
+  const asked = pulls(service);
+  // A different ID can still ask for a read.
   expect(await signInAs(f, identity.server_id, await accountKey())).toBe("auth_failed");
-  expect(service.requests.length).toBe(asked);
+  expect(pulls(service)).toBeGreaterThan(asked);
 });
 
 test("a PC in no account reads no mailbox for an unknown device", async () => {
@@ -836,9 +835,9 @@ test("a refused sign-in waits for a slow account service only so long, and joins
   let calls = 0;
   const mailbox = new AccountMailbox({ devices: f.app.context.services.devices, identity: () => identity, service: "https://account.test",
     fetch: () => { calls++; return answer.promise; } });
-  await mailbox.pullForRefusedSignIn(1);
+  await mailbox.pullForRefusedSignIn("bad-id", 1);
   expect(calls).toBe(1);
-  await mailbox.pullForRefusedSignIn(1);
+  await mailbox.pullForRefusedSignIn("bad-id", 1);
   expect(calls).toBe(1);
   answer.resolve(new Response("{}", { status: 503 }));
   await mailbox.pull();
@@ -856,21 +855,21 @@ test("a pull that could not read the mailbox does not spend the minute: the next
   if (!victim) throw new Error("Missing pairing");
   await leave(await remove(signer, joining.spki));
   const start = 1_000_000;
-  await mailbox.pullForRefusedSignIn(1_000, start);
+  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start);
   expect(calls).toBe(1);
   expect(mailbox.error).not.toBeNull();
   down = false;
-  await mailbox.pullForRefusedSignIn(1_000, start + SIGN_IN_PULL_RETRY_MS - 1);
+  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start + SIGN_IN_PULL_RETRY_MS - 1);
   expect(calls).toBe(1);
   expect(devices.has(victim.device.id)).toBe(true);
-  await mailbox.pullForRefusedSignIn(1_000, start + SIGN_IN_PULL_RETRY_MS);
+  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start + SIGN_IN_PULL_RETRY_MS);
   expect(mailbox.error).toBeNull();
   expect(devices.has(victim.device.id)).toBe(false);
   const read = calls;
   const again = start + SIGN_IN_PULL_RETRY_MS;
-  await mailbox.pullForRefusedSignIn(1_000, again + SIGN_IN_PULL_MS - 1);
+  await mailbox.pullForRefusedSignIn("bad-id", 1_000, again + SIGN_IN_PULL_MS - 1);
   expect(calls).toBe(read);
-  await mailbox.pullForRefusedSignIn(1_000, again + SIGN_IN_PULL_MS);
+  await mailbox.pullForRefusedSignIn("bad-id", 1_000, again + SIGN_IN_PULL_MS);
   expect(calls).toBeGreaterThan(read);
 });
 
@@ -881,10 +880,10 @@ test("a pull that fails after the sign-in stopped waiting for it gives the minut
   const mailbox = new AccountMailbox({ devices: f.app.context.services.devices, identity: () => identity, service: "https://account.test",
     fetch: () => { calls++; return calls === 1 ? answer.promise : Promise.resolve(new Response("{}", { status: 503 })); } });
   const start = 1_000_000;
-  await mailbox.pullForRefusedSignIn(1, start);
+  await mailbox.pullForRefusedSignIn("bad-id", 1, start);
   answer.resolve(new Response("{}", { status: 503 }));
   await mailbox.pull();
-  await mailbox.pullForRefusedSignIn(1, start + SIGN_IN_PULL_RETRY_MS);
+  await mailbox.pullForRefusedSignIn("bad-id", 1, start + SIGN_IN_PULL_RETRY_MS);
   expect(calls).toBe(2);
 });
 

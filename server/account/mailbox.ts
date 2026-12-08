@@ -53,11 +53,13 @@ export const MAILBOX_PULL_MS = 5 * 60_000;
 export const ADMISSION_TTL_MS = 10 * 60_000;
 /** The least time between two pulls a join that missed asks for. */
 const ASKED_PULL_MS = 10_000;
-/** The least time between two pulls that refused sign-ins ask for, once one of them read the mailbox. */
+/** The least time between pulls for the same refused sign-in ID, once one read the mailbox. */
 export const SIGN_IN_PULL_MS = 60_000;
 /** The same after such a pull could not read the mailbox (the service was down, or did not answer): it found nothing out. */
 export const SIGN_IN_PULL_RETRY_MS = ASKED_PULL_MS;
 export const SIGN_IN_WAIT_MS = 5_000;
+/** Unproved IDs never grow the cooldown table without bound. */
+const SIGN_IN_IDS_MAX = 128;
 /** The least time between two reads of an account's admissions for links (vouch): a 429 may name a longer one. */
 export const VOUCH_READ_GAP_MS = ASKED_PULL_MS;
 /** How long one such read has for its two calls together. */
@@ -230,7 +232,7 @@ export class AccountMailbox {
   lastPullAt: string | null = null;
   private admissions = new Map<string, number>();
   private lastAskedPull = Number.NEGATIVE_INFINITY;
-  private nextSignInPull = Number.NEGATIVE_INFINITY;
+  private readonly signInPulls = new Map<string, { nextAt: number; pull?: Promise<number> }>();
   private drainedAt: number | null = null;
   private drainedScope: string | null = null;
   error: string | null = null;
@@ -893,22 +895,34 @@ export class AccountMailbox {
   /**
    * A sign-in this PC could not accept: a member may have added the device on another PC a moment ago,
    * and its signed add then waits in the mailbox (docs/account.md, "Account service API"). On a PC in
-   * an account this joins the pull under way or starts one, and waits for it at most `waitMs`. Such
-   * sign-ins start at most one pull a minute, on a count of their own, so sign-ins nobody can check
-   * yet cannot make the PC call the service at will; a pull that could not read the mailbox found
-   * nothing out, so after it the next may start 10 seconds after it began. What the pull finds is
-   * checked and applied like any other record; the caller checks the sign-in again. Never throws.
+   * an account this waits at most `waitMs` for a fresh pull. The AUTH ID stands for its key until a
+   * read lets us prove it. Repeat attempts share a pull and its cooldown, not another key's cooldown.
+   * A new ID gets a read after any pull already in flight, which may predate that key's registration.
+   * A service failure shortens only that ID's cooldown. The caller still proves the key afterwards.
    */
-  async pullForRefusedSignIn(waitMs = SIGN_IN_WAIT_MS, now = Date.now()): Promise<void> {
-    if (this.options.devices.account() === null) return;
-    let pull = this.pulling;
+  async pullForRefusedSignIn(deviceId: string, waitMs = SIGN_IN_WAIT_MS, now = Date.now()): Promise<void> {
+    const account = this.options.devices.account();
+    if (account === null) return;
+    const id = `${account}\0${deviceId}`;
+    const waiting = this.signInPulls.get(id);
+    let pull = waiting?.pull;
     if (!pull) {
-      if (now < this.nextSignInPull) return;
-      this.nextSignInPull = now + SIGN_IN_PULL_MS;
-      pull = this.pull();
-      void pull.then(() => {
-        if (this.error !== null) this.nextSignInPull = Math.min(this.nextSignInPull, now + SIGN_IN_PULL_RETRY_MS);
-      }, () => undefined);
+      if (waiting && now < waiting.nextAt) return;
+      if (!waiting && this.signInPulls.size >= SIGN_IN_IDS_MAX) {
+        for (const [key, entry] of this.signInPulls) {
+          if (!entry.pull && now >= entry.nextAt) this.signInPulls.delete(key);
+        }
+        if (this.signInPulls.size >= SIGN_IN_IDS_MAX) return;
+      }
+      const prior = this.pulling;
+      const refresh = () => this.options.devices.account() === account ? this.pull() : 0;
+      pull = prior ? prior.then(refresh, refresh) : this.pull();
+      const entry = { nextAt: now + SIGN_IN_PULL_MS, pull };
+      this.signInPulls.set(id, entry);
+      const complete = (failed: boolean) => {
+        this.signInPulls.set(id, { nextAt: failed ? now + SIGN_IN_PULL_RETRY_MS : entry.nextAt });
+      };
+      void pull.then(() => complete(this.error !== null), () => complete(true));
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); });
