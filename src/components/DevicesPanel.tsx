@@ -103,6 +103,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
   const [renaming, setRenaming] = useState<{ id: string; label: string } | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [confirmingAll, setConfirmingAll] = useState(false);
+  const [compromised, setCompromised] = useState<PairedDevice | null>(null);
   const [revokedAll, setRevokedAll] = useState(false);
   const [justPaired, setJustPaired] = useState<string | null>(null);
   const [pairingSelf, setPairingSelf] = useState(false);
@@ -256,6 +257,11 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
     if (!renaming) return;
     try { await renameDevice(renaming.id, renaming.label); setRenaming(null); await load(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
+  const compromisedAction = (d: PairedDevice | undefined) => d?.revoke_compromised && !watching
+    ? <button type="button" className="btn" aria-label={t("Revoke {name} as compromised on this PC", { name: d.label })} onClick={() => {
+        setConfirming(null); setRemoving(null); setLeaving(null); setCompromised(d);
+      }}>{t("Revoke as compromised")}</button>
+    : null;
   const revoke = async (id: string) => {
     const device = devices?.find((d) => d.id === id);
     // the dialog says where the device goes, which the account's read under way decides: it opens once that has landed
@@ -494,6 +500,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
                 <button type="button" className={confirming === d.id ? "btn btn-danger" : "icon-button"} aria-label={confirming === d.id ? undefined : d.through_account && !d.current ? t("Remove {name}", { name: d.label }) : t("Remove {name} from this PC", { name: d.label })} onClick={() => void revoke(d.id)}>
                   <Trash2 aria-hidden="true" />{confirming === d.id && t("Remove from this PC?")}
                 </button>
+                {confirming === d.id && compromisedAction(d)}
               </>}
             </div>
           )}
@@ -560,6 +567,13 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
         </div>
       )}
       {more !== null ? createPortal(elsewhere, more) : elsewhere}
+      {compromised && <ConfirmDialog title={t("Revoke {name} as compromised on this PC", { name: compromised.label })}
+        body={t("Also disconnect devices paired by code or QR through this device, including further pairings. Devices signed in to your account are not affected.")}
+        confirmLabel={t("Revoke as compromised")} onClose={() => setCompromised(null)} onConfirm={async () => {
+          await revokeDevice(compromised.id, true).catch((error: unknown) => { throw removalFailed(compromised.label, error); });
+          setCompromised(null);
+          await load();
+        }} />}
       {confirmingAll && (
         <ConfirmDialog title={t("Revoke every paired device?")}
           body={t("Every paired device loses its pairing access, this one included, and needs a new code to get back in. Every Tailscale device this PC has seen is kept out too, until you allow it on this PC. The access token and this PC still get in.")}
@@ -571,6 +585,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
               : t("It is signed out and removed from every PC of your account.")}
             confirmLabel={first ? t("Sign in again to remove") : t("Remove")} onClose={() => setLeaving(null)} onConfirm={() => removeEverywhere(leaving, row)}>
             {signInLink !== null && <ExternalLink kind="sign-in" href={signInLink}>{t("Open the sign-in page")}</ExternalLink>}
+            {compromisedAction(leaving)}
           </ConfirmDialog>)(signsInAgainFirst(row, account))
         // the PC refuses this device the removal (server/devices.ts remoteRevoke): no press it would refuse is offered
         : !revocableHere(leaving, watching) ? <ConfirmDialog title={t("{name} can't be removed from this device", { name: leaving.label })} onClose={() => setLeaving(null)}
@@ -580,7 +595,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
             body={row !== null && account !== null && account.signerNo !== null && canManage
               ? t("Only an older device of your account can remove it from the account. It stays in your account and on your other PCs.")
               : t("It stays in your account and on your other PCs. To remove it everywhere, open Settings → Account → Manage account on a device signed in to your account.")}
-            confirmLabel={t("Remove from this PC")} onClose={() => setLeaving(null)} onConfirm={() => removeHere(leaving)} />)(leavingNow, accountRow(leavingNow))}
+            confirmLabel={t("Remove from this PC")} onClose={() => setLeaving(null)} onConfirm={() => removeHere(leaving)}>{compromisedAction(leaving)}</ConfirmDialog>)(leavingNow, accountRow(leavingNow))}
       {pruningNow !== null && (!pruningNow.older.every(removable)
         // one of them the PC refuses this device since the dialog opened: nothing it would refuse is offered
         ? <ConfirmDialog title={t("Remove the older sign-ins of {name}?", { name: pruningNow.newest.label })} onClose={() => setPruning(null)}
@@ -601,6 +616,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
           confirmLabel={removing.id === null ? t("Keep out") : t("Revoke")} onClose={() => setRemoving(null)} onConfirm={confirmRemoval}>
           <TailnetChoices nodes={offered} row={removing.id} chosen={alsoBlock}
             onToggle={(id) => setAlsoBlock((chosen) => { const next = new Set(chosen); if (!next.delete(id)) next.add(id); return next; })} />
+          {compromisedAction(devices?.find(d => d.id === removing.id))}
         </ConfirmDialog>
       )}
       {error !== null && <p className="settings-hint" role="alert">{error}</p>}

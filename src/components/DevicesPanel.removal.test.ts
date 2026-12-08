@@ -2,12 +2,13 @@ import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { act, createElement } from "react";
 
 import type { PairedDevice } from "../../shared/protocol.ts";
+import { FakeAccountService } from "../../shared/account-service-fake.ts";
 import { keepShellAccount } from "../lib/account/hostedSignIn.ts";
 import * as RemoveDevice from "../lib/account/removeDevice.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
 import { AccountService, AccountServiceError, indexedAccountService } from "../lib/account/service.ts";
 import * as SignInKey from "../lib/account/signInKey.ts";
-import { indexedAccountStore, type AccountSession, type SignInKey as Key } from "../lib/account/store.ts";
+import { indexedAccountStore, memoryAccountStore, memoryLock, type AccountSession, type SignInKey as Key } from "../lib/account/store.ts";
 import * as Api from "../lib/api.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
@@ -57,6 +58,23 @@ const open = async (devices: PairedDevice[]) => {
 const press = (label: string) => act(async () => { page.one<HTMLButtonElement>(`button[aria-label="${label}"]`).click(); });
 const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]');
 const buttons = () => [...dialog()!.querySelectorAll("button")].map((button) => button.textContent);
+
+it("the PC's own compromised action confirms its local scope and never calls account removal", async () => {
+  const root = { ...device("b", "Tablet"), revoke_compromised: true as const };
+  const revoke = spyOn(Api, "revokeDevice").mockResolvedValue(undefined);
+  const accountRemove = spyOn(AccountService.prototype, "removeRegisteredDevice");
+  spies.push(revoke, accountRemove);
+  await open([root, device("c", "Older PC row")]);
+  await press("Remove Tablet from this PC");
+  const action = page.one<HTMLButtonElement>('button[aria-label="Revoke Tablet as compromised on this PC"]');
+  await act(async () => action.click());
+  expect(dialog()!.textContent).toContain("code or QR");
+  expect(dialog()!.textContent).toContain("Devices signed in to your account are not affected");
+  expect(revoke).not.toHaveBeenCalled();
+  await act(async () => confirmButton().click());
+  expect(revoke.mock.calls).toEqual([[root.id, true]]);
+  expect(accountRemove).not.toHaveBeenCalled();
+});
 
 it("offers no removal the PC refuses: a device older than this one is removed on that PC, or from a device added before it", async () => {
   const revoke = spyOn(Api, "revokeDevice").mockResolvedValue(undefined);
@@ -155,6 +173,46 @@ const accountRows = (me: { no: number; key: string }): RegisteredDevice[] => [
 ];
 const keyOf = (sign_in_id: string, no: number, spki: string): Key => ({ account: "acct", sign_in_id, no, key: { public_spki: spki, private_key: {} as CryptoKey } } as Key);
 const SHELL = { signOut() {}, signOutEverywhere: async () => null, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null };
+
+it("an old device-management service gets only a signed block from the ordinary Remove dialog", async () => {
+  const old = new FakeAccountService();
+  old.opensAll = old.deviceRemoval = true;
+  const store = memoryAccountStore(), signer = await store.key(), target = await memoryAccountStore().key();
+  const session = { ...SIGNED_IN, access_token: old.issueToken(SIGNED_IN.account, { twoStep: true }) };
+  const no = old.registerSessionKey(session.access_token, signer.public_spki, "Desktop");
+  const targetNo = old.registerDevice(session.account, target.public_spki, "Phone");
+  await store.set("session", session);
+  await store.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id!, key: signer, no });
+  const posts: unknown[] = [];
+  const reread = Promise.withResolvers<void>();
+  const client = new AccountService({ store, lock: memoryLock(), fetch: async (input, init) => {
+    const req = new Request(input, init);
+    if (new URL(req.url).pathname === "/v1/devices/remove") {
+      posts.push({ method: req.method, body: await req.clone().json() });
+    }
+    const response = await old.fetch(req);
+    if (req.method === "GET" && new URL(req.url).pathname === "/v1/devices") {
+      const list = await response.clone().json();
+      expect(list).not.toHaveProperty("compromised_removal");
+      if (list.devices.some((row: { key: string; removed: boolean }) => row.key === target.public_spki && row.removed)) reread.resolve();
+    }
+    return response;
+  } });
+  signedInHere.mockResolvedValue(session);
+  spies.push(spyOn(indexedAccountService, "forSignIn").mockImplementation(s => client.forSignIn(s)));
+  spies.push(spyOn(indexedAccountStore, "get").mockImplementation(name => store.get(name)));
+  keepShellAccount(SHELL);
+  try {
+    await page.render(createElement(SettingsProvider, null, createElement(RegisteredDevices, { account: session.account, pcHere: false, settling: false, legacy: null })));
+    await act(async () => page.one<HTMLButtonElement>('[data-testid="account-devices"] li:last-child button').click());
+    expect(dialog()!.querySelector('input[type="checkbox"]')).toBeNull();
+    await act(async () => { confirmButton().click(); await reread.promise; });
+    expect(posts).toEqual([{ method: "POST", body: { record: expect.objectContaining({ v: 1, kind: "block", account: session.account,
+      target: target.public_spki, target_no: targetNo, signer: signer.public_spki, signer_no: no }) } }]);
+    expect(dialog()).toBeNull();
+    expect(page.one('[data-testid="account-devices"]').textContent).not.toContain("Phone");
+  } finally { keepShellAccount(null); }
+});
 function signedInAccount(options: { readonly fresh?: boolean; readonly signIn?: ((from: AccountSession) => Promise<AccountSession | null>) | null } = {}) {
   let me = { session: SIGNED_IN as AccountSession, key: keyOf("s", 5, "k-me") };
   const signInsAgain: unknown[][] = [];

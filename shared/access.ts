@@ -178,6 +178,8 @@ export interface PairedDevice {
    * `read_only`: this caller can only watch.
    */
   readonly remote_revoke?: "allowed" | "older" | "unorderable" | "read_only";
+  /** This PC's own window may revoke this row and its local code/QR pairings. */
+  readonly revoke_compromised?: true;
 }
 
 /**

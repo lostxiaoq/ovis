@@ -182,7 +182,7 @@ export interface StoredDevice {
   last_seen_at: string | null;
   account?: string;
   before_move?: BeforeMove;
-  /** the account member on this PC that approved it from another device; absent when this PC or a code admitted it */
+  /** The local device that approved this pairing or issued the code it redeemed; absent for this PC's own code. */
   added_by?: string;
   linked_at?: string;
   /**
@@ -1164,46 +1164,64 @@ export class DeviceStore {
       return marker && !(keepsPairingOnUnlist(row) && row.paired_over?.some(id => id.startsWith(prefix) && Number(id.slice(prefix.length)) >= marker));
     });
     const ids = (this.joinedRows?.rows() ?? []).filter(row => removed.has(row.key)).map(row => row.id);
-    let descendantFailure: { error: unknown } | undefined;
-    if (list.compromised?.length) {
-      const numbers = new Set(list.compromised);
-      const keys = new Set(list.removed.filter(row => numbers.has(row.no)).map(row => row.key));
-      const parents = new Set(gone.filter(row => row.relay_public_key && keys.has(row.relay_public_key)).map(row => row.id));
-      // The mailbox can already have dropped the approver. A member approval keeps its key in
-      // the admission origin as well as its local row ID in added_by.
-      const children = new Map<string, StoredDevice[]>();
-      const descendants = new Set<string>();
-      for (const row of this.devices) {
-        if (!row.added_by) continue;
-        // A code starter also appears in added_by. A signed add and a member's digit
-        // approval of a listed key have separate provenance; a vouched PC is neither.
-        const approved = (row.account_add !== undefined && row.account === list.account)
-          || (row.origin?.how === "promoted" && row.member_approved_in === list.account)
-          || (row.origin?.how === "digits" && row.member_approved_in === undefined);
-        if (!approved) continue;
-        if (row.origin?.by && keys.has(row.origin.by) && !this.devices.some(parent => parent.id === row.added_by)) {
-          descendants.add(row.id);
-          parents.add(row.id);
-        }
-        const siblings = children.get(row.added_by);
-        if (siblings) siblings.push(row);
-        else children.set(row.added_by, [row]);
+    try {
+      if (list.compromised?.length) {
+        const numbers = new Set(list.compromised);
+        const keys = new Set(list.removed.filter(row => numbers.has(row.no)).map(row => row.key));
+        this.revokePairingsFrom(gone.filter(row => row.relay_public_key && keys.has(row.relay_public_key)).map(row => row.id),
+          keys, list.devices.map(row => row.key));
       }
-      for (const id of parents) {
-        for (const child of children.get(id) ?? []) {
-          descendants.add(child.id);
-          parents.add(child.id);
-        }
-      }
-      // Stop at the first failed leaf so its intermediate approvers still identify the
-      // branch on retry. The root itself must always lose its sessions below.
-      try { for (const id of [...descendants].reverse()) this.revoke(id); }
-      catch (error) { descendantFailure = { error }; }
+    } finally {
+      this.keepOutNodesOfRecordDrop(gone);
+      this.dropBeforeWrite(gone, "pc", { ids, reason: "remove" });
+      this.joinedRows?.rememberRemoved?.(list);
     }
-    this.keepOutNodesOfRecordDrop(gone);
-    this.dropBeforeWrite(gone, "pc", { ids, reason: "remove" });
-    this.joinedRows?.rememberRemoved?.(list);
-    if (descendantFailure) throw descendantFailure.error;
+  }
+
+  private revokePairingsFrom(roots: readonly string[], missingKeys: ReadonlySet<string>, listed: Iterable<string>): void {
+    // Revoke is key-wide. A second row of an independently admitted key must not lose its access either.
+    const independent = new Set(listed);
+    const paired = this.devices.filter(row => {
+      const peer = row.origin?.how === "digits" && (row.member_approved_in !== undefined || row.origin.by !== null);
+      if (row.added_by && !row.account && !row.before_move && !row.account_add && !peer &&
+        row.origin?.from !== "pc" && row.origin?.from !== "recover" && row.origin?.how !== "promoted" && row.origin?.how !== "add") return true;
+      if (row.relay_public_key) independent.add(row.relay_public_key);
+      return false;
+    });
+    const parents = new Set(roots), present = new Set(this.devices.map(row => row.id));
+    const children = new Map<string, string[]>(), descendants = new Set<string>();
+    for (const row of paired) {
+      if (row.relay_public_key && independent.has(row.relay_public_key)) continue;
+      const by = row.added_by!;
+      // The mailbox may already have removed the code's issuer before the snapshot.
+      if (!present.has(by) && row.origin?.by && missingKeys.has(row.origin.by)) {
+        descendants.add(row.id);
+        parents.add(row.id);
+      }
+      const siblings = children.get(by);
+      if (siblings) siblings.push(row.id); else children.set(by, [row.id]);
+    }
+    for (const parent of parents) for (const child of children.get(parent) ?? []) {
+      if (!roots.includes(child)) descendants.add(child);
+      parents.add(child);
+    }
+    for (const id of [...descendants].reverse()) this.revoke(id);
+  }
+
+  /** Never fetch the service on a local revoke. On a bound PC, absence of a whole list is not an empty list. */
+  localRevokeRoster(): Iterable<string> | null {
+    const account = this.account();
+    return account === null ? [] : this.joinedRows?.listedKeys?.(account) ?? null;
+  }
+
+  revokeCompromised(id: string, listed: Iterable<string>): boolean {
+    const root = this.anyRow(id);
+    if (!root) return false;
+    const key = root.relay_public_key;
+    const ids = [id, ...this.devices.filter(row => key && row.relay_public_key === key).map(row => row.id)];
+    try { this.revokePairingsFrom(ids, new Set(), listed); }
+    finally { this.revoke(id); }
+    return true;
   }
 
 
@@ -2189,7 +2207,7 @@ export class DeviceStore {
     const offBinding = this.pending?.ownPc === true && !this.pending.remote && this.pc?.serviceStep2Off()
       ? this.pc.binding()?.bind_id : undefined;
     const device: StoredDevice = { id: randomBytes(8).toString("hex"), label, role, ...(kind === undefined ? {} : { kind }), token_hash: hash(token), created_at,
-      last_seen_at: null, ...(offBinding === undefined ? {} : { off_pair_binding: offBinding }) };
+      last_seen_at: null, ...(startedBy === null ? {} : { added_by: startedBy }), ...(offBinding === undefined ? {} : { off_pair_binding: offBinding }) };
     if (!this.gated) {
       this.voidPending();
       this.unconfirmedFirstPairs.push({ device, expires: now + CODE_TTL_MS, origin });
@@ -3368,7 +3386,9 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     const live = manager ? connections?.list() ?? new Map<string, DeviceConnection>() : new Map<string, DeviceConnection>();
     // Callers without PC-level Revoke authority get their verdict for each row (T19, T20).
     const callerId = access.level === "full" ? access.device?.id ?? null : null;
+    const localCascade = ownWindow && drive && store.localRevokeRoster() !== null;
     const devices = [...store.list(callerId, drive), ...store.listAccountJoined(callerId, manager)]
+      .map(device => localCascade ? { ...device, revoke_compromised: true as const } : device)
       .map((device) => { const connection = live.get(device.id); return connection ? { ...device, connection } : device; })
       .map((device) => orderedRevoke ? { ...device, remote_revoke: drive ? store.remoteRevoke(callerId, device.id) : "read_only" as const } : device);
     return jsonResponse({ devices, ...(orderedRevoke ? { revoke_all: "local_only" as const } : {}) }, 200, { "cache-control": "no-store" });
@@ -3426,10 +3446,13 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     answer.headers.append("set-cookie", CLEAR_LEGACY_DEVICE_COOKIE);
     return answer;
   }
-  const id = pathname.slice("/api/devices/".length);
-  setRequestRoute("/api/devices/:device_id");
+  const compromised = pathname.endsWith("/revoke-compromised");
+  const id = pathname.slice("/api/devices/".length, compromised ? -"/revoke-compromised".length : undefined);
+  setRequestRoute(compromised ? "/api/devices/:device_id/revoke-compromised" : "/api/devices/:device_id");
   if (!/^[0-9a-f]{16}$/.test(id)) return badRequest("invalid_device", "no such device");
-  if (request.method === "DELETE") {
+  if (compromised && request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+  if (compromised && (!ownWindow || access.level !== "full" || access.role !== "drive")) return jsonResponse({ error: { code: "local_required", message: "Revoke as compromised from this PC's own window" } }, 403);
+  if (request.method === "DELETE" || compromised) {
     // `x-ovis-unless-account`: the caller removes the device because it is no member of that account (`ovis add`,
     // of a device its code let in). One that became a member of it since the caller read the list stays. The check
     // and the revoke are one step here, so no link comes between them. Membership is what the row says: a first
@@ -3444,8 +3467,16 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     const removed: string[] = [];
     const unlisten = store.onRemoved((event) => removed.push(event.device_id));
     let revoked: boolean;
-    try { revoked = store.revoke(id, access.level === "full" && access.device ? { device_id: access.device.id, label: access.device.label } : "pc"); }
-    finally { unlisten(); }
+    try {
+      if (compromised) {
+        const listed = store.localRevokeRoster();
+        if (listed === null) return jsonResponse({ error: { code: "account_unavailable", message: "This PC has not read its account device list yet" } }, 409);
+        revoked = store.revokeCompromised(id, listed);
+      } else revoked = store.revoke(id, access.level === "full" && access.device ? { device_id: access.device.id, label: access.device.label } : "pc");
+    } catch (error) {
+      if (compromised && removed.length) onRevoked?.(removed);
+      throw error;
+    } finally { unlisten(); }
     if (!revoked) return jsonResponse({ error: { code: "not_found", message: "no such device" } }, 404);
     onRevoked?.(removed);
     return noContent();

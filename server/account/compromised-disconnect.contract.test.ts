@@ -2,7 +2,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { accountDeviceId, newRecordId, signAccountRecord } from "../../shared/account-records.ts";
 import { FakeAccountService } from "../../shared/account-service-fake.ts";
 import { ACCOUNT_OPENS_ALL_FEATURE } from "../../shared/relay-mux.ts";
-import { bounded, relayAccountFixture, relayConnection } from "../relay/test-helpers.ts";
+import { bounded, relayAccountFixture, relayConnection, relayDevice, relayFixture } from "../relay/test-helpers.ts";
+import { handleDeviceRequest } from "../devices.ts";
 import { ACCOUNT, registerSnapshotPc } from "./listed-pc.test-helpers.ts";
 import { phone } from "./pairing.test-helpers.ts";
 
@@ -49,26 +50,28 @@ test.each([false, true])("one snapshot disconnects the phone on both PCs; cascad
     const peer = devices.pairRelayApproved("Peer PC", (await phone()).spki, { path: "vouched", addedBy: root.id });
     const code = devices.startPairing(Date.now(), { remote: true, startedBy: root.id, memberRequired: true });
     const redeemed = devices.pairRelay(code.code, "Code only", byCode.spki);
+    const localKey = (await phone()).spki;
+    const localCode = devices.startPairing(Date.now(), { remote: true, startedBy: root.id, memberRequired: true });
+    const localPair = devices.pairRelay(localCode.code, "Local code redemption", localKey);
+    expect(localPair).not.toBeNull();
     if (!screen || !unrelated || !peer || !redeemed) throw new Error("Independent pairing missing");
     const link = await relayConnection(fixture, { serverId });
     const credentials = { id: child!.device.id, publicKey: browser.spki, keys: browser.keys };
     expect(await bounded(Promise.race([link.auth(credentials, [ACCOUNT_OPENS_ALL_FEATURE]), link.serverError]))).toMatchObject({ device_id: credentials.id });
-    pcs.push({ devices, accountMailbox, root, link, credentials, signedId, kept: [member.id, screen.device.id, unrelated.device.id, peer.device.id, redeemed.device.id] });
+    pcs.push({ devices, accountMailbox, root, link, credentials, localKey, kept: [signedId, member.id, screen.device.id, unrelated.device.id, peer.device.id, redeemed.device.id] });
   }
   const second = pcs[1]!;
   expect(second.devices.removeAccountKey(parent.spki, ACCOUNT, { id: newRecordId(), issuedAt: new Date().toISOString() })).toBe(true);
   expect(second.devices.has(second.root.id)).toBe(false);
   removed = true;
-  for (const { devices, accountMailbox, root, link, credentials, signedId, kept } of pcs) {
+  for (const { devices, accountMailbox, root, link, credentials, localKey, kept } of pcs) {
     expect(await accountMailbox.readSnapshot()).toMatchObject({ committed: true });
     expect(devices.has(root.id)).toBe(false);
-    expect(devices.has(credentials.id)).toBe(!compromised);
-    expect(devices.isTombstoned(browser.spki)).toBe(compromised);
-    expect(devices.isTombstoned(tablet.spki)).toBe(compromised);
-    expect(devices.has(signedId)).toBe(!compromised);
+    expect(devices.has(credentials.id)).toBe(true);
+    for (const key of [browser.spki, tablet.spki, signed.spki, byCode.spki]) expect(devices.isTombstoned(key)).toBe(false);
+    expect(devices.isTombstoned(localKey)).toBe(compromised);
     for (const id of kept) expect(devices.has(id)).toBe(true);
-    if (compromised) expect(await bounded(link.serverError)).toBe("auth_revoked");
-    else expect((await link.open("/api/devices").response).status).toBe(200);
+    expect((await link.open("/api/devices").response).status).toBe(200);
   }
 });
 
@@ -81,10 +84,10 @@ test("a descendant revoke failure does not keep the compromised root's session o
   const serverId = await registerSnapshotPc(service, fixture);
   const no = service.registerDevice(ACCOUNT, member.publicKey, "Root");
   const child = await phone();
-  service.registerDevice(ACCOUNT, child.spki, "Child");
   const { devices, accountMailbox } = fixture.app.context.services;
   expect(await accountMailbox.readSnapshot()).toMatchObject({ committed: true });
-  const paired = devices.pairRelayApproved("Child", child.spki, { path: "account", addedBy: member.id });
+  const code = devices.startPairing(Date.now(), { remote: true, startedBy: member.id, memberRequired: true });
+  const paired = devices.pairRelay(code.code, "Child", child.spki);
   expect(paired).not.toBeNull();
   const link = await relayConnection(fixture, { serverId });
   expect(await bounded(link.auth(member))).toMatchObject({ device_id: member.id });
@@ -99,4 +102,72 @@ test("a descendant revoke failure does not keep the compromised root's session o
   } finally { revoke.mockRestore(); }
   devices.dropListedRemoved(list);
   expect(devices.isTombstoned(child.spki)).toBe(true);
+});
+
+test.each([false, true])("an accountless PC revokes a device locally; include its code pairings: %p", async compromised => {
+  const pc = relayFixture(false, { accountService: { url: "off" } });
+  closes.push(() => pc.close());
+  const root = await relayDevice(pc), other = await relayDevice(pc);
+  const { devices } = pc.app.context.services;
+  const invite = (by: string) => devices.startPairing(Date.now(), { remote: true, startedBy: by, memberRequired: false }).code;
+  const browser = await phone();
+  const child = devices.pairRelay(invite(root.id), "Browser", browser.spki)!.device;
+  const grandchild = devices.pair(invite(child.id), "Cookie browser", "drive")!;
+  const link = await relayConnection(pc);
+  expect(await bounded(link.auth({ id: child.id, publicKey: browser.spki, keys: browser.keys }))).toMatchObject({ device_id: child.id });
+  const path = `/api/devices/${root.id}${compromised ? "/revoke-compromised" : ""}`;
+  const request = () => new Request(`http://localhost${path}`, { method: compromised ? "POST" : "DELETE",
+    headers: { origin: "http://localhost", "x-herdr-machine": "1" } });
+  if (compromised) {
+    expect((await handleDeviceRequest(request(), path, devices, { level: "full", role: "drive", via: "relay", device: { id: other.id, label: "Other", role: "drive" } }, other.publicKey)).status).toBe(403);
+    expect(devices.has(root.id)).toBe(true);
+  }
+  const response = await handleDeviceRequest(request(), path, devices, { level: "full", role: "drive", via: "local" }, null, undefined, false, undefined, true);
+  expect(response.status).toBe(204);
+  expect(devices.has(root.id)).toBe(false);
+  expect(devices.has(other.id)).toBe(true);
+  expect(devices.isTombstoned(browser.spki)).toBe(compromised);
+  expect(devices.match(grandchild.token) === null).toBe(compromised);
+  if (compromised) expect(await bounded(link.serverError)).toBe("auth_revoked");
+  else expect((await link.open("/api/devices").response).status).toBe(200);
+});
+
+test.each(["here", "snapshot", "ordinary snapshot"])("a PC that later joins the account protects registered keys also paired locally: %s", async mode => {
+  const service = new FakeAccountService();
+  service.opensAll = true;
+  let offline = false, offlineReads = 0;
+  const pc = relayFixture(false, { token: "fixture", accountOpensAll: true, accountService: { url: "https://account.test", fetch: req => {
+    if (offline) { offlineReads++; throw new Error("No account service"); }
+    return service.fetch(req);
+  } } });
+  closes.push(() => pc.close());
+  const { devices, accountMailbox, accountRows } = pc.app.context.services;
+  const root = await relayDevice(pc), registered = await phone(), local = await phone();
+  const pair = (key: string) => devices.pairRelay(devices.startPairing(Date.now(), { remote: true, startedBy: root.id, memberRequired: false }).code, "Browser", key)!.device;
+  const independent = pair(registered.spki), dependent = pair(local.spki);
+  expect(devices.linkAccountKey(root.id, root.publicKey, root.publicKey, ACCOUNT)).not.toBeNull();
+  await registerSnapshotPc(service, pc);
+  const rootNo = service.registerDevice(ACCOUNT, root.publicKey, "Root");
+  const no = service.registerDevice(ACCOUNT, registered.spki, "Registered");
+  expect(await accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+  // A local credential shadows the account's copy. The registration is still on the whole list.
+  expect(accountRows?.rowsByKey(registered.spki)).toHaveLength(0);
+  if (mode === "here") {
+    offline = true;
+    const base = `http://127.0.0.1:${pc.app.port}`;
+    const headers = { authorization: "Bearer fixture", origin: base, "x-herdr-machine": "1" };
+    const list = await (await fetch(`${base}/api/devices`, { headers })).json();
+    expect(list.devices.find((d: { id: string }) => d.id === root.id)).toMatchObject({ revoke_compromised: true });
+    expect((await fetch(`${base}/api/devices/${root.id}/revoke-compromised`, { method: "POST", headers })).status).toBe(204);
+    expect(offlineReads).toBe(0);
+  } else {
+    devices.dropListedRemoved({ account: ACCOUNT, version: 3, snapshot: "e".repeat(32), devices: [
+      { key: registered.spki, label: "Registered", no, eligible: true }], removed: [{ key: root.publicKey, no: rootNo }],
+      ...(mode === "snapshot" ? { compromised: [rootNo] } : {}) });
+  }
+  expect(devices.has(root.id)).toBe(false);
+  expect(devices.has(independent.id)).toBe(true);
+  expect(devices.isTombstoned(registered.spki)).toBe(false);
+  expect(devices.has(dependent.id)).toBe(mode === "ordinary snapshot");
+  expect(devices.isTombstoned(local.spki)).toBe(mode !== "ordinary snapshot");
 });

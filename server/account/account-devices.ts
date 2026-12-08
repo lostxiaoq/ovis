@@ -27,7 +27,7 @@ export class AccountDeviceStore implements AccountRowSource {
    * in memory only (account-devices.json holds no such field, which an older Ovis reading the file would refuse), so
    * after a start it waits for the first read.
    */
-  private accountDays = new Map<string, string>();
+  private accountDays: Map<string, string | null> | null = null;
   constructor(stateDir: string, private readonly serverId: string, private readonly ports: AccountRowPorts) {
     this.path = join(stateDir, ACCOUNT_DEVICES_FILE);
     const { file, error, foreign, legacy } = loadAccountDevices(this.path, serverId);
@@ -59,7 +59,11 @@ export class AccountDeviceStore implements AccountRowSource {
     return [...seen.values()];
   }
 
-  accountUsedDay(key: string): string | null { return this.accountDays.get(key) ?? null; }
+  accountUsedDay(key: string): string | null { return this.accountDays?.get(key) ?? null; }
+
+  listedKeys(account: string): Iterable<string> | null {
+    return this.file.account === account ? this.accountDays?.keys() ?? null : null;
+  }
 
   lastVersion(account: string | null): number | null { return account !== null && this.file.account === account ? this.file.version : null; }
 
@@ -117,7 +121,6 @@ export class AccountDeviceStore implements AccountRowSource {
    */
   commitList(list: ListCommit): { admitted: string[]; dropped: string[] } {
     this.usable();
-    this.accountDays = new Map(list.devices.flatMap(entry => entry.last_used_day === undefined ? [] : [[entry.key, entry.last_used_day] as const]));
     const removed = new Set(list.removed.map(entry => entry.key));
     const eligible = list.devices.filter(entry => entry.eligible && !removed.has(entry.key)
       && !this.ports.heldByDevicesJson(entry.key) && this.ports.admits(entry.key, list.account));
@@ -136,12 +139,14 @@ export class AccountDeviceStore implements AccountRowSource {
     const rows = added.map(entry => this.newRow(entry));
     const devices = [...retained, ...rows];
     this.write({ account: list.account, version: list.version, snapshot: list.snapshot, devices, removed: this.removalsThrough(list) }, true);
+    this.accountDays = new Map(list.devices.map(entry => [entry.key, entry.last_used_day ?? null]));
     this.legacy = false;
     return { admitted: added.map(entry => entry.key), dropped };
   }
 
   /** The PC's account was cleared or its relay identity reset (T44): every account-joined row goes. */
   clear(reason: Exclude<DropReason, "list">): void {
+    this.accountDays = null;
     this.usable();
     this.persistDrops(this.file.devices, reason, this.ports.closeSessions);
     this.write({ ...CLEARED });

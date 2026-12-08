@@ -979,8 +979,9 @@ export async function answerTailnetNode(id: string, decision: "allow" | "decline
   await sendJson(TAILNET_NODE_ROUTES.answer, "POST", { id, decision });
 }
 
-export async function revokeDevice(id: string): Promise<void> {
-  await sendJson(`/api/devices/${encodeURIComponent(id)}`, "DELETE", {});
+export async function revokeDevice(id: string, compromised = false): Promise<void> {
+  const path = `/api/devices/${encodeURIComponent(id)}`;
+  await sendJson(compromised ? `${path}/revoke-compromised` : path, compromised ? "POST" : "DELETE", {});
 }
 
 /**

@@ -176,7 +176,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       }}>
       {!asked.row.current && typeof list === "object" && list.compromisedRemoval && <label className="confirm-check">
         <input type="checkbox" checked={asked.compromised} disabled={removing} onChange={event => setAsked({ ...asked, compromised: event.target.checked })} />
-        {t("Mark as compromised. Also disconnect devices it approved, directly or indirectly.")}
+        {t("Mark as compromised")} · {t("Also disconnect devices paired by code or QR through this device, including further pairings. Devices signed in to your account are not affected.")}
       </label>}
       {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
     </ConfirmDialog>)(typeof list === "object" && signsInAgainFirst(asked.row, list) && signInToRemove !== undefined)}

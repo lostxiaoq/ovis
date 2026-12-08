@@ -24,15 +24,17 @@ they are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
   it by the six digits the new device shows.
 - **Disconnect is the one control.** Disconnecting a device in Manage account retires its key at the service. The
   next snapshot drops it, and each PC of the account closes its sessions (`auth_revoked`).
-  When removing another registered device, **Mark as compromised** also revokes the devices it
-  approved on each PC, including further approvals by those devices. This uses that PC's own
-  approval history; a separate pairing on a different PC is not evidence of an approval there.
-  Merely starting a pairing code is not a device approval. Vouching for another PC's
-  watch-only connection is not one either; neither is followed as an approval edge.
+  When removing another registered device, **Mark as compromised** also revokes local devices
+  that came in through its code or QR pairing, and their further pairings. Redeeming a code the
+  device issued counts. A device listed by the account has independent access: it is not
+  revoked or followed as a descendant. Screen pairings and vouched PCs keep their own access.
   Leave the box unchecked for an ordinary removal. Older PCs still disconnect the removed device
   but do not follow approvals. The checkbox is absent with an older account service.
-- **Local controls still work.** **Revoke** and **Revoke all** on a PC's own device list act on that PC
-  only, as they always did.
+- **Local controls** act only on this PC. From its own window, choose the device's Remove action,
+  then **Revoke as compromised** to also disconnect its local code/QR pairings. This works on an
+  accountless PC and sends nothing to the account service. A bound PC uses its last whole account
+  list to protect even registered keys that also have local pairings; before its first whole read
+  it offers only ordinary removal. **Revoke** and **Revoke all** are unchanged.
 - **The desktop app opens a saved relay pairing immediately.** It does not wait for the account.
   The window rereads the account directory (up to eight seconds) only if the PC refuses the saved
   key (`auth_failed`, `auth_revoked`, `held`, `not_listed`, or `admission`).
