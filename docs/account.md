@@ -27,6 +27,8 @@ they are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
   When removing another registered device, **Mark as compromised** also revokes the devices it
   approved on each PC, including further approvals by those devices. This uses that PC's own
   approval history; a separate pairing on a different PC is not evidence of an approval there.
+  Merely starting a pairing code is not a device approval. Vouching for another PC's
+  watch-only connection is not one either; neither is followed as an approval edge.
   Leave the box unchecked for an ordinary removal. Older PCs still disconnect the removed device
   but do not follow approvals. The checkbox is absent with an older account service.
 - **Local controls still work.** **Revoke** and **Revoke all** on a PC's own device list act on that PC
