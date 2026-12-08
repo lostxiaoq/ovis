@@ -37,7 +37,7 @@ export interface AccountRowSource {
 export type AccountRow = AccountJoinedRow;
 
 /** A whole read's list, as S2-24's commit hands it over. */
-export type ListCommit = Pick<AccountSnapshot, "account" | "snapshot" | "version" | "devices" | "removed">;
+export type ListCommit = Pick<AccountSnapshot, "account" | "snapshot" | "version" | "devices" | "removed" | "compromised">;
 
 export type AccessAnswer = { readonly ok: true } | { readonly refused: "join_hold"; readonly seconds: number | null } | { readonly refused: "admission" | "not_listed" | "expired" | "catching_up" };
 

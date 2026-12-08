@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { newRecordId, signSafetyRecord } from "../../../shared/account-records.ts";
+import { toBase64Url } from "../../../shared/relay-pair-sas.ts";
 import { LOCAL_MACHINE, machinePath } from "../../../shared/machines.ts";
 import type { PairedDevice } from "../../../shared/protocol.ts";
 import { fetchMachines } from "../api.ts";
@@ -18,6 +19,7 @@ export interface AccountDevices {
   readonly session: AccountSession;
   readonly rows: readonly RegisteredDevice[];
   readonly olderRemoval: boolean;
+  readonly compromisedRemoval?: true;
   /** null while this sign-in holds no confirmed key of its own that the list names as this device */
   readonly signerNo: number | null;
 }
@@ -74,14 +76,16 @@ export function unlistedAccountKeys(devices: readonly Pick<PairedDevice, "throug
  * Removes `row` from the account with a block this sign-in's key signs. Every PC of the account drops the key at its next
  * read of the account and closes its sessions. A retry that finds the key already removed is done too.
  */
-export async function blockAccountDevice(service: AccountService, account: string, row: Pick<RegisteredDevice, "key" | "no">, key: SignInKey): Promise<void> {
+export async function blockAccountDevice(service: AccountService, account: string, row: Pick<RegisteredDevice, "key" | "no">, key: SignInKey, compromised = false): Promise<void> {
   if (key.no === null) throw new TypeError("This sign-in's key is not confirmed");
   const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
     signer: key.key.public_spki, signer_no: key.no, signed_at: new Date().toISOString(), nonce: newRecordId() }, key.key.private_key);
-  try { await service.removeRegisteredDevice(record); }
+  const proof = compromised ? toBase64Url(new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key.key.private_key,
+    new TextEncoder().encode(`ovis-compromised-removal/1:${record.id}`)))) : undefined;
+  try { await service.removeRegisteredDevice(record, proof); }
   catch (error) {
     // A retry can find the target already gone even though its PC pairings still exist.
-    if (!(error instanceof AccountServiceError && error.status === 409 && error.code === "target_removed")) throw error;
+    if (compromised || !(error instanceof AccountServiceError && error.status === 409 && error.code === "target_removed")) throw error;
   }
 }
 

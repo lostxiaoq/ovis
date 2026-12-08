@@ -48,7 +48,7 @@ export type BlockOutcome = "blocked" | "left" | "cancelled" | "signed-out" | "si
  * Nothing is removed once `signal` is aborted.
  */
 export async function blockInAccount(row: Pick<RegisteredDevice, "key" | "no">, options: {
-  readonly signInAgain: SignInAgainToRemove | undefined; readonly signal: AbortSignal; readonly blocked: (link: string) => void;
+  readonly signInAgain: SignInAgainToRemove | undefined; readonly signal: AbortSignal; readonly blocked: (link: string) => void; readonly compromised?: boolean;
 }): Promise<BlockOutcome> {
   const { signInAgain, signal, blocked } = options;
   for (let signedInAgain = false; ; signedInAgain = true) {
@@ -58,7 +58,7 @@ export async function blockInAccount(row: Pick<RegisteredDevice, "key" | "no">, 
     if (session === undefined || !key || key.account !== session.account || key.sign_in_id !== session.sign_in_id || key.no === null) return "signed-out";
     if (signal.aborted) return "cancelled";
     try {
-      await blockAccountDevice(indexedAccountService.forSignIn(session), session.account, row, key);
+      await blockAccountDevice(indexedAccountService.forSignIn(session), session.account, row, key, options.compromised);
       return "blocked";
     } catch (error) {
       const wantsSignIn = error instanceof AccountServiceError && (error.code === "reauth_required" || error.code === "session_not_fresh");

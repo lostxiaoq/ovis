@@ -35,6 +35,8 @@ export interface SnapshotFreezeLine { readonly block: string; readonly target: s
 interface SnapshotBody {
   readonly devices: readonly SnapshotDevice[];
   readonly removed: readonly SnapshotRemoved[];
+  /** Removal numbers on this page whose locally approved descendants must also be revoked. */
+  readonly compromised?: readonly number[];
   readonly blocks: readonly BlockRecord[];
   readonly lifts: readonly DeviceLiftRecord[];
   readonly freezes: readonly SnapshotFreezeLine[];
@@ -116,7 +118,7 @@ const PAGE_FIELDS = ["v", "snapshot", "account", "server_id", "version", "method
 
 /** Unknown page and device fields are extensions. A missing required part is not an empty one. */
 export function parseSnapshotPage(value: unknown): AccountSnapshotPage {
-  const page = object(value, PAGE_FIELDS, "A snapshot page", { optional: [] });
+  const page = object(value, PAGE_FIELDS, "A snapshot page", { optional: ["compromised"] });
   check(page.v === ACCOUNT_SNAPSHOT_V, "Unknown snapshot version");
   check(typeof page.snapshot === "string" && SNAPSHOT_ID.test(page.snapshot), "Invalid snapshot id");
   check(typeof page.account === "string" && ACCOUNT.test(page.account), "Invalid account");
@@ -133,10 +135,15 @@ export function parseSnapshotPage(value: unknown): AccountSnapshotPage {
       // shown, never trusted: a day that does not read as one is left out, and the rest of the entry stands
       ...(isDay(last_used_day) ? { last_used_day } : {}) };
   });
-  list(page.removed, "removed", SNAPSHOT_PAGE_MAX, (entry) => {
+  const removedNumbers = list(page.removed, "removed", SNAPSHOT_PAGE_MAX, (entry) => {
     const removed = object(entry, ["key", "no"], "A removed key");
     check(isAccountKeyEncoding(removed.key) && isOrder(removed.no), "Invalid removed key");
+    return removed.no;
   });
+  if (page.compromised !== undefined) {
+    const remaining = new Set(removedNumbers);
+    list(page.compromised, "compromised", SNAPSHOT_PAGE_MAX, no => check(remaining.delete(no), "Not a unique removed number on this page"));
+  }
   list(page.blocks, "blocks", SNAPSHOT_PAGE_MAX, (entry) => check(pageRecord(entry, page.account).kind === "block", "Not a block"));
   list(page.lifts, "lifts", SNAPSHOT_PAGE_MAX, (entry) => {
     const lift = pageRecord(entry, page.account);
@@ -168,6 +175,7 @@ export function assembleSnapshot(pages: readonly AccountSnapshotPage[], expected
   const snapshot: AccountSnapshot = {
     snapshot: first.snapshot, account: first.account, server_id: first.server_id, version: first.version, methods_version: first.methods_version,
     devices: pages.flatMap((page) => page.devices), removed: pages.flatMap((page) => page.removed),
+    ...(pages.some(page => page.compromised?.length) ? { compromised: pages.flatMap(page => page.compromised ?? []) } : {}),
     blocks: pages.flatMap((page) => page.blocks), lifts: pages.flatMap((page) => page.lifts), freezes: pages.flatMap((page) => page.freezes),
   };
   const keys = new Set<string>();

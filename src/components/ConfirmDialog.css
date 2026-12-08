@@ -19,6 +19,15 @@
   overflow-wrap: anywhere;
 }
 
+.confirm-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  min-height: var(--touch-target);
+  font-size: var(--fs-sm);
+}
+
 .modal-scrim:has(> .confirm-dialog) {
   z-index: calc(var(--z-modal) + 4);
 }

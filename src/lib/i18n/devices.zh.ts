@@ -14,6 +14,7 @@ export const DEVICES_ZH: Record<string, string> = {
   "Last use unknown": "无使用记录",
   "No registered devices.": "没有已注册的设备。",
   "This signs the device out. Pairings outside the account stay.": "此设备将退出登录。账号以外的配对不受影响。",
+  "Mark as compromised. Also disconnect devices it approved, directly or indirectly.": "标记为已失陷，同时断开它批准的设备及这些设备后续批准的设备。",
   "To remove an older device, sign in again on this device.": "要移除更早注册的设备，请在此设备上重新登录。",
   "Use a Google sign-in that confirms two-step verification to remove an older device.": "要移除更早注册的设备，需要通过可确认两步验证的 Google 登录。",
   "Online": "在线",

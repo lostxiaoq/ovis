@@ -1164,6 +1164,31 @@ export class DeviceStore {
       return marker && !(keepsPairingOnUnlist(row) && row.paired_over?.some(id => id.startsWith(prefix) && Number(id.slice(prefix.length)) >= marker));
     });
     const ids = (this.joinedRows?.rows() ?? []).filter(row => removed.has(row.key)).map(row => row.id);
+    if (list.compromised?.length) {
+      const numbers = new Set(list.compromised);
+      const keys = new Set(list.removed.filter(row => numbers.has(row.no)).map(row => row.key));
+      const parents = new Set(gone.filter(row => row.relay_public_key && keys.has(row.relay_public_key)).map(row => row.id));
+      // The mailbox can already have dropped the approver. A member approval keeps its key in
+      // the admission origin as well as its local row ID in added_by.
+      const children = new Map<string, StoredDevice[]>();
+      for (const row of this.devices) {
+        if (!row.added_by) continue;
+        if (row.member_approved_in === list.account && row.origin?.by && keys.has(row.origin.by)
+          && !this.devices.some(parent => parent.id === row.added_by)) parents.add(row.added_by);
+        const siblings = children.get(row.added_by);
+        if (siblings) siblings.push(row);
+        else children.set(row.added_by, [row]);
+      }
+      const descendants = new Set<string>();
+      for (const id of parents) {
+        for (const child of children.get(id) ?? []) {
+          descendants.add(child.id);
+          parents.add(child.id);
+        }
+      }
+      // Leaves first: a stopped write must not erase the only edge to a still-live child.
+      for (const id of [...descendants].reverse()) this.revoke(id);
+    }
     this.keepOutNodesOfRecordDrop(gone);
     this.dropBeforeWrite(gone, "pc", { ids, reason: "remove" });
     this.joinedRows?.rememberRemoved?.(list);

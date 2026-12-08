@@ -37,6 +37,7 @@ const SESSION = { account: "acct", provider: "github", service: "https://account
 let registered: import("../lib/account/registeredDevices.ts").RegisteredDevice[] | null = null;
 let signedOutHere = false, accountUnavailable = false;
 let inShell = false;
+let compromisedRemoval = false;
 
 function stubAccount(store: Store.AccountStore, myKey: string) {
   const service = Service.AccountService.prototype;
@@ -56,7 +57,7 @@ function stubAccount(store: Store.AccountStore, myKey: string) {
     spyOn(service, "registeredDevices").mockImplementation(async () => {
       await accountWait;
       if (accountUnavailable) throw new Error("503 from the account");
-      return registered === null ? null : { rows: registered, olderRemoval: false };
+      return registered === null ? null : { rows: registered, olderRemoval: false, ...(compromisedRemoval ? { compromisedRemoval: true as const } : {}) };
     }),
     spyOn(service, "forSignIn").mockImplementation(function (this: Service.AccountService, signIn: Store.AccountSession) {
       const bound = forSignIn.call(this, signIn);
@@ -90,6 +91,7 @@ describe("Manage account's devices and PCs", () => {
     readsFail = false;
     pcWait = accountWait = undefined;
     registered = null;
+    compromisedRemoval = false;
     signedOutHere = false;
     accountUnavailable = false;
     deviceReads = 0;
@@ -180,6 +182,36 @@ describe("Manage account's devices and PCs", () => {
     expect(shown[1]).toContain("This device");
     expect(shown[1]).toContain("Last used 2026-11-30");
     expect(deviceReads).toBe(0);
+  });
+
+  it("signs the additional compromised removal only after the owner selects it", async () => {
+    compromisedRemoval = true;
+    const target = await Store.memoryAccountStore().key();
+    registered = [{ no: 1, key: MY_KEY, label: "Desktop", current: true, os: null, lastUse: null },
+      { no: 2, key: target.public_spki, label: "Phone", current: false, os: null, lastUse: null }];
+    await store.set("signin_key", { account: "acct", sign_in_id: "s", key: ownKey, no: 1 });
+    keepShellAccount({ signOut() {}, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null, signOutEverywhere: async () => null });
+    const sent = Promise.withResolvers<{ id: string; proof: string | undefined }>();
+    const post = spyOn(Service.AccountService.prototype, "removeRegisteredDevice").mockImplementation(async (record, proof) => {
+      sent.resolve({ id: record.id, proof });
+      return false;
+    });
+    try {
+      await page.render(<SettingsProvider><AccountManageLists account="acct" pcHere={false} watching={false} /></SettingsProvider>);
+      const ask = () => act(async () => one(body(), '[data-testid="account-devices"] li:last-child button').click());
+      await ask();
+      const box = () => one<HTMLInputElement>(dialog(body()), 'input[type="checkbox"]');
+      expect(box().checked).toBe(false);
+      await act(async () => box().click());
+      await act(async () => press(body(), "Cancel"));
+      await ask();
+      expect(box().checked).toBe(false);
+      await act(async () => box().click());
+      await act(async () => { press(body(), "Remove"); await sent.promise; });
+      const { id, proof } = await sent.promise;
+      const key = await crypto.subtle.importKey("spki", Buffer.from(MY_KEY, "base64url"), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+      expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, Buffer.from(proof!, "base64url"), new TextEncoder().encode(`ovis-compromised-removal/1:${id}`))).toBe(true);
+    } finally { post.mockRestore(); keepShellAccount(null); }
   });
 
   describe("a My devices list left open", () => {

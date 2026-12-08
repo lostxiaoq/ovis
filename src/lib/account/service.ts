@@ -1072,11 +1072,12 @@ export class AccountService {
   }
 
   /** A matching receipt confirms removal. True only when this operation also ended the stored sign-in. */
-  async removeRegisteredDevice(record: BlockRecord | RemoveRecord): Promise<boolean> {
+  async removeRegisteredDevice(record: BlockRecord | RemoveRecord, compromisedProof?: string): Promise<boolean> {
     const started = await this.snapshot();
     if (record.kind === "remove") await this.removeDoorbell(started, true);
-    const receipt = await this.forSnapshot(started).call("POST", "/v1/devices/remove", { record }, AbortSignal.timeout(8_000), undefined, 200);
-    if (!isRecord(receipt) || receipt.id !== record.id) throw new AccountServiceError(502, "invalid_answer", "Device removal was not confirmed");
+    const receipt = await this.forSnapshot(started).call("POST", "/v1/devices/remove", { record,
+      ...(compromisedProof === undefined ? {} : { compromised_proof: compromisedProof }) }, AbortSignal.timeout(8_000), undefined, 200);
+    if (!isRecord(receipt) || receipt.id !== record.id || (compromisedProof !== undefined && receipt.compromised !== true)) throw new AccountServiceError(502, "invalid_answer", "Device removal was not confirmed");
     return record.kind === "remove" && await this.forgetEnded(started);
   }
 

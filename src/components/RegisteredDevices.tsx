@@ -29,9 +29,10 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
 }) {
   const t = useT();
   const [list, setList] = useState<List>("loading");
-  const [asked, setAsked] = useState<{ row: RegisteredDevice; session: AccountSession } | null>(null);
+  const [asked, setAsked] = useState<{ row: RegisteredDevice; session: AccountSession; compromised: boolean } | null>(null);
   const [again, setAgain] = useState<AccountSession | null>(null);
   const [signing, setSigning] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [link, setLink] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const reads = useRef(0);
@@ -75,7 +76,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
   useEffect(() => () => attempt.current?.abort(), []);
   if (list === "legacy" || (pcHere && list === "failed")) return <>{legacy}</>;
   const name = (row: RegisteredDevice) => row.label || t("Device {number}", { number: row.no });
-  const remove = async (row: RegisteredDevice, session: AccountSession) => {
+  const remove = async (row: RegisteredDevice, session: AccountSession, compromised: boolean) => {
     // called off when the list goes or the dialog closes, from the first read on
     attempt.current?.abort();
     const controller = new AbortController();
@@ -102,7 +103,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
         if (await indexedAccountService.forSignIn(session).removeRegisteredDevice(record)) keepAddPcWaiting(null);
         if (onSignedOut) onSignedOut(); else await read();
       } else {
-        const outcome = await blockInAccount(row, { signInAgain: signInToRemove, signal: controller.signal, blocked: setLink }).finally(() => setLink(null));
+        const outcome = await blockInAccount(row, { signInAgain: signInToRemove, signal: controller.signal, blocked: setLink, compromised }).finally(() => setLink(null));
         // the list went meanwhile: the account's removal stands, and nothing more is started for it
         if (outcome === "cancelled" || controller.signal.aborted) return;
         if (outcome === "left") { setAsked(null); return; }
@@ -126,7 +127,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
         if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
         if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));
-        if (error.code === "target_removed" || error.code === "session_has_key" || error.code === "older_device_removal_disabled") { setAsked(null); await read(); return; }
+        if ((!compromised && error.code === "target_removed") || error.code === "session_has_key" || error.code === "older_device_removal_disabled") { setAsked(null); await read(); return; }
       }
       throw new Error(t("{name} could not be removed. Try again.", { name: name(row) }));
     }
@@ -163,12 +164,19 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
           <span className="account-manage-name">{name(row)}{row.current && <> · {t("This device")}</>}
             <small className="account-device-meta">{[row.os && ACCOUNT_OS_NAMES[row.os], row.lastUse ? t("Last used {date}", { date: row.lastUse }) : t("Last use unknown")].filter(Boolean).join(" · ")}</small>
           </span>
-          {row.current && leaveButton ? leaveButton : canRemove(row) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
+          {row.current && leaveButton ? leaveButton : canRemove(row) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session, compromised: false }); }}>{t("Remove")}</button>}
         </li>)}
     </ul>
     {asked && ((first) => <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
       body={t("This signs the device out. Pairings outside the account stay.")} confirmLabel={first ? t("Sign in again to remove") : t("Remove")}
-      onClose={() => { attempt.current?.abort(); setAsked(null); }} onConfirm={() => remove(asked.row, asked.session)}>
+      onClose={() => { attempt.current?.abort(); setAsked(null); }} onConfirm={async () => {
+        setRemoving(true);
+        try { await remove(asked.row, asked.session, asked.compromised); } finally { setRemoving(false); }
+      }}>
+      {!asked.row.current && typeof list === "object" && list.compromisedRemoval && <label className="confirm-check">
+        <input type="checkbox" checked={asked.compromised} disabled={removing} onChange={event => setAsked({ ...asked, compromised: event.target.checked })} />
+        {t("Mark as compromised. Also disconnect devices it approved, directly or indirectly.")}
+      </label>}
       {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
     </ConfirmDialog>)(typeof list === "object" && signsInAgainFirst(asked.row, list) && signInToRemove !== undefined)}
     {again && <div className="pc-removal-sign-in" role="status">

@@ -50,6 +50,14 @@ describe("account snapshot pages (device table P6, G1)", () => {
     expect(assembleSnapshot([first, second], expected).devices.map((d) => d.no)).toEqual([1, 2]);
   });
 
+  test("compromised numbers refer only to unique removals on their own page", () => {
+    const raw = { ...page(), compromised: [3] };
+    expect(assembleSnapshot([parseSnapshotPage(raw)], expected).compromised).toEqual([3]);
+    for (const compromised of [[2], [3, 3], ["3"], true]) {
+      expect(() => parseSnapshotPage({ ...raw, compromised })).toThrow(AccountSnapshotError);
+    }
+  });
+
   test("a read that is not one snapshot, not ended, or older is refused", () => {
     const first = page({ last: false, devices: page().devices.slice(0, 1) });
     const second = page({ page: 1, devices: page().devices.slice(1), removed: [], blocks: [], lifts: [], freezes: [] });

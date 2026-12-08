@@ -24,6 +24,11 @@ they are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
   it by the six digits the new device shows.
 - **Disconnect is the one control.** Disconnecting a device in Manage account retires its key at the service. The
   next snapshot drops it, and each PC of the account closes its sessions (`auth_revoked`).
+  When removing another registered device, **Mark as compromised** also revokes the devices it
+  approved on each PC, including further approvals by those devices. This uses that PC's own
+  approval history; a separate pairing on a different PC is not evidence of an approval there.
+  Leave the box unchecked for an ordinary removal. Older PCs still disconnect the removed device
+  but do not follow approvals. The checkbox is absent with an older account service.
 - **Local controls still work.** **Revoke** and **Revoke all** on a PC's own device list act on that PC
   only, as they always did.
 - **The desktop app opens a saved relay pairing immediately.** It does not wait for the account.
@@ -154,7 +159,13 @@ its verified email. `GET /v1/session` answers `{ "account", "own_sign_in", "sign
 | request | body | answer |
 |---|---|---|
 | `GET /v1/devices` | | `{ "devices": [{ "no", "key", "label"?, "registered_at", "signed_in", "removed", "current"? }] }` |
-| `POST /v1/devices/remove` | `{ "record": <signed remove> }` | `{ "id" }`: retires the key; the PCs of the account drop it with their next snapshot. A block record is refused 400 `record_invalid` |
+| `POST /v1/devices/remove` | `{ "record": <signed self-remove or management block>, "compromised_proof"?: <signature> }` | `{ "id", "compromised"?: true }`: retires the key without freezing other registrations. Only a management block accepts the additional proof. |
+
+A service that supports compromised removal advertises `compromised_removal: true` in
+`GET /v1/devices`. The proof is the management signer's signature over the UTF-8 bytes of
+`ovis-compromised-removal/1:<record id>`, with the same algorithm and encoding as its block
+signature. The snapshot page lists the affected registration numbers in its optional top-level
+`compromised` array. Its ordinary `removed` entries remain `{ key, no }`.
 
 ### PCs
 
