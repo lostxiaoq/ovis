@@ -1,6 +1,6 @@
 import { sweepLocks } from "./pcSweepLocks.fixture.ts";
 import { seedOpenCaches } from "./openCaches.fixture.ts";
-import { dropKeptPcFacts, keepFinding, keepOpenFailure, keptFinding } from "./keptPcFacts.ts";
+import { dropKeptPcFacts, keepFinding, keepOpenFailure, keptFinding, keptOpenFailure } from "./keptPcFacts.ts";
 import { issueLaunch, shellRoute, setShellRoute } from "./shellRoute.ts";
 import { afterEach, beforeEach, describe, expect, it, jest, setSystemTime } from "bun:test";
 import type { ReactElement } from "react";
@@ -1534,6 +1534,48 @@ describe("the hosted shell's front page", () => {
       last().onFindPc?.();
       await until(() => went.length > 0, "the recovered pairing after the person's Check again");
       expect(went).toEqual([`/s/${hung.server_id}/`]);
+    });
+
+    it("leaving during a transient roster error does not hold back the next tab's healthy pairing", async () => {
+      const pc = keyFor(), [saved] = await pcs(pc.server_id);
+      const previous = openPage(`https://app.ovis.sh/s/${pc.server_id}/`);
+      Object.defineProperty(previous.window, "localStorage", { configurable: true, value: localStorage });
+      document.head.insertAdjacentHTML("beforeend", '<meta name="ovis-shell" content="relay">');
+      function Restarting() {
+        const local = { id: "local", state: "error" as const, error: "cannot reach herdr: connection refused" };
+        usePagePcWorking([local]);
+        return null;
+      }
+      try { await previous.render(<Restarting />); } finally { await previous.close(); }
+      const went: string[] = [];
+      launch();
+      await mountRelayShell(mountFor({ store: deviceStore([{ ...saved!, ...pc }]), checkPc: answering(), navigate: path => went.push(path) }));
+      expect({ failure: keptOpenFailure(pc.server_id), went }).toEqual({ failure: undefined, went: [`/s/${pc.server_id}/`] });
+    });
+
+    it("the failed row's Check again opens that PC and clears its failure only when its roster works", async () => {
+      const pc = keyFor(), [saved] = await pcs(pc.server_id), went: string[] = [];
+      keepOpenFailure(pc.server_id, "pc-unresponsive");
+      await mountRelayShell(mountFor({ store: deviceStore([{ ...saved!, ...pc }]), checkPc: answering(), navigate: path => went.push(path) }));
+      last().onCheckPc!(pc.server_id);
+      expect(went).toEqual([`/s/${pc.server_id}/`]);
+      expect(keptOpenFailure(pc.server_id)).toBe("pc-unresponsive");
+      const opened = openPage(new URL(went[0]!, "https://app.ovis.sh").href);
+      Object.defineProperty(opened.window, "localStorage", { configurable: true, value: localStorage });
+      document.head.insertAdjacentHTML("beforeend", '<meta name="ovis-shell" content="relay">');
+      function Working() { usePagePcWorking([{ id: "local", state: "connected" }]); return null; }
+      try { await opened.render(<Working />); } finally { await opened.close(); }
+      expect(keptOpenFailure(pc.server_id)).toBeUndefined();
+    });
+
+    it("forgetting a launch candidate does not hide No PC is online for the remaining off PC", async () => {
+      launch();
+      const [a, b] = ["a".repeat(32), "b".repeat(32)];
+      await mountRelayShell(mountFor({ store: deviceStore(await pcs(a, b)), checkPc: answering([a, b]) }));
+      expect(last().state).toMatchObject({ kind: "list", noneOnline: true });
+      last().onForgetSaved!(a);
+      await until(() => { const state = last().state; return state.kind === "list" && state.devices.length === 1; }, "the list without the forgotten pairing");
+      expect(last().state).toMatchObject({ kind: "list", noneOnline: true, devices: [{ server_id: b }] });
     });
 
     it("goes on to the front page when the PC a launch opened turns out off, and keeps the card for a PC a person opened", async () => {

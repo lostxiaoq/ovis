@@ -486,6 +486,16 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     }
     cancelAttempt(); navigate("/");
   };
+  const recheckRow = (id: string): void => {
+    if (left) return;
+    if (frontUp() && keptOpenFailure(id) !== undefined) {
+      // The handshake can answer even with herdr down. Retry the open, as a press on this row,
+      // not a launch: only its working roster clears the failure (usePagePcWorking).
+      if (launchJoinFor(id)) keepLaunchJoin(null);
+      left = true;
+      navigate(serverScopePath(id));
+    } else void sweep.checkOne(id);
+  };
   const show = (state: RelayShellState): void => {
     shown = state;
     const pcStatus = new Map(sweep.display);
@@ -493,7 +503,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     // call it offline once this page actually found no PC, not because the relay budget was full.
     let displayed = state;
     if (state.kind === "list" && state.noneOnline && launchSaved.some(id => {
-      if (keptOpenFailure(id) !== undefined) return false;
+      if (!state.devices.some(pc => pc.server_id === id) || keptOpenFailure(id) !== undefined) return false;
       const now = sweep.status.get(id), found = now?.kind === "checking" ? now.previous : now;
       return found?.kind !== "offline" || found.reason !== "pc";
     })) {
@@ -510,7 +520,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     shell ??= (mount.createRoot ?? createRoot)(mount.container);
     shell.render(createElement(StrictMode, null, createElement(SettingsProvider, null, createElement(RelayShell, {
       state: displayed, scoped, iosTab, wiped, addEntry: !scoped && entryHash === "#add", pcStatus, onCheckPcs: sweep.check, onFindPc: () => void findPc(), onPair: confirmed, onRetry: retry, onCancel: cancel, onBack: toFront, onForget: forget, onForgetSaved: forgetSaved,
-      onCheckPc: (id: string) => void sweep.checkOne(id), onUpdate: updates.update, onMatch: match, onCodeStart: codeStart, onCodeSubmit: codeSubmit, onCodeMatch: codeMatch, onOpenPc: openPc,
+      onCheckPc: recheckRow, onUpdate: updates.update, onMatch: match, onCodeStart: codeStart, onCodeSubmit: codeSubmit, onCodeMatch: codeMatch, onOpenPc: openPc,
       sheetJoin, launchJoin: entry.serverId !== null && launchJoinFor(entry.serverId), onWaitAgain: () => void waitAgain(),
       signedIn: account.state?.kind === "signed-in", onAskAgain: askAgain,
       ...(account.enabled ? { onSignIn: signInFirst ? signInToPair : unpaired !== null ? signInForPc : account.signIn,

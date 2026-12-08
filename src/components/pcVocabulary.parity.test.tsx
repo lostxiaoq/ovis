@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, expect, it, jest, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { act, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -28,7 +28,7 @@ import { MyPcs, relayTabPcs } from "./ConnectStart.tsx";
 import { RelayShell } from "./RelayShell.tsx";
 import { MachineSidebar } from "./MachineSidebar.tsx";
 import { RelayShellCardContent } from "./RelayShellScreens.tsx";
-import { PagePcs, usePagePcRow, usePagePcWorking } from "./PagePcs.tsx";
+import { PagePcs, useMachineRow, usePagePcRow, usePagePcWorking } from "./PagePcs.tsx";
 import { RelayAdmissionTimeoutError } from "../../shared/relay-channel.ts";
 import { exportPublicKey, generateKeyPair } from "../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
@@ -634,6 +634,25 @@ it("Your PCs remembers a snapshot error already shown before leaving the PC with
     expect(page.one(".my-pc-state").textContent).toBe("Could not reach this machine");
     expect(page.one(".my-pc-check").textContent).toBe("Check again");
   } finally { await page.render(null); dropKeptPcFacts(); }
+});
+
+it("the PC page shows and keeps a persistent roster failure at the same deadline, never during the grace", async () => {
+  page.window.history.replaceState({}, "", `/s/${id}/`);
+  document.head.insertAdjacentHTML("beforeend", '<meta name="ovis-shell" content="relay">');
+  const local: Machine = { ...machine, kind: "local", id: "local", state: "error", error: "cannot reach herdr: connection refused" };
+  function OwnRow() { return <output>{useMachineRow()(local).word}</output>; }
+  const ownPage = <PagePcs shown={false} machines={[local]}><OwnRow /></PagePcs>;
+  jest.useFakeTimers();
+  try {
+    await view(ownPage);
+    await act(async () => { jest.advanceTimersByTime(NO_ROSTER_MS - 1); });
+    expect([page.one("output").textContent, keptOpenFailure(id)]).toEqual(["reconnecting", undefined]);
+    await view(<MyPcs devices={[{ server_id: id, name: "Desk", outdated: false }]} checked={new Map([[id, answered]])} phone={phone} />);
+    expect(page.one(".my-pc-state").textContent).toBe("On");
+    await view(ownPage);
+    await act(async () => { jest.advanceTimersByTime(NO_ROSTER_MS); });
+    expect([page.one("output").textContent, keptOpenFailure(id)]).toEqual(["failed", "pc-unresponsive"]);
+  } finally { await page.render(null); jest.useRealTimers(); dropKeptPcFacts(); }
 });
 
 it("Your PCs after an upgrade lists a forgotten pairing from the old removal mark without admitting it", async () => {
