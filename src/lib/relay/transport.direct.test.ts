@@ -107,6 +107,40 @@ function routeBecomes(transport: RelayTransport, route: RelayTransport["route"])
   }));
 }
 
+/**
+ * A direct socket for `transport`: the PC's carrier while `reachable()`, else one that is refused. Each refused socket is
+ * in `refused` until it closes; `pickedAt` is when a probe made on the relay first reached the PC.
+ */
+function carrierThatComesBack(clock: TestClock, reachable: () => boolean, route: () => RelayTransport["route"] | undefined) {
+  const refused = new Set<Promise<void>>();
+  const seen: { pickedAt?: number } = {};
+  const socket = (url: string): WebSocket => {
+    if (reachable()) {
+      if (route() === "relay") seen.pickedAt ??= clock.now();
+      return new WebSocket(url.replace(`ws://${LAN}:`, "ws://127.0.0.1:"));
+    }
+    const opened = new WebSocket("ws://127.0.0.1:1/v1/ws?v=1");
+    const closed = new Promise<void>((resolve) => opened.addEventListener("close", () => resolve()));
+    refused.add(closed);
+    void closed.then(() => refused.delete(closed));
+    return opened;
+  };
+  return { socket, refused, seen };
+}
+
+/**
+ * Moves `clock` on a second at a time, for `seconds` or until `done` holds. A probe a second starts uses a real socket:
+ * it ends (refused) before the next second, so the timer it sets for the next probe is set when the transport sets it.
+ */
+async function secondsPass(clock: TestClock, seconds: number, refused: Set<Promise<void>>, done = (): boolean => false): Promise<void> {
+  const flush = async (): Promise<void> => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); };
+  for (let second = 0; second < seconds && !done(); second++) {
+    clock.advance(1_000);
+    await flush();
+    while (refused.size > 0) { await bounded(Promise.all(refused)); await flush(); }
+  }
+}
+
 async function transportFor(pc: Awaited<ReturnType<typeof pcFixture>>, store: MemoryStore, offer: RelayOffer, extra: Partial<Parameters<typeof openRelayTransport>[1]> = {}): Promise<RelayTransport> {
   const transport = await openRelayTransport(offer, { store, openChannel: pc.openChannel, directSocket: pc.directSocket, ...extra });
   cleanup.push(() => transport.close());
@@ -657,13 +691,74 @@ describe("a handover that ends the direct carrier", () => {
 
   it("keeps the settle window's probe times whatever probes run out of turn or start before it", () => {
     const fiveMinutes = 5 * 60_000;
-    // the page shown again probed at 40 s, between the 37 s and 67 s probes: the 67 s one still comes
-    expect(nextDirectProbeAt(40_000, 0, 1)).toBe(67_000);
+    // the page shown again probed at 42 s, between the 40 s and 45 s probes: the 45 s one still comes
+    expect(nextDirectProbeAt(42_000, 0, 1)).toBe(45_000);
     // the window began while a probe was running (a network change on a hidden page): its 2 s probe still comes
     expect(nextDirectProbeAt(-500, 0, 1)).toBe(2_000);
     // past the window, and outside any, every five minutes times the backoff
-    expect(nextDirectProbeAt(127_500, 0, 2)).toBe(127_500 + 2 * fiveMinutes);
+    expect(nextDirectProbeAt(180_500, 0, 2)).toBe(180_500 + 2 * fiveMinutes);
     expect(nextDirectProbeAt(1_000, -Infinity, 1)).toBe(1_000 + fiveMinutes);
+  });
+
+  it("probes within 5 s of any moment of the window's first minute, and within 10 s up to three minutes", () => {
+    for (let at = 0; at < 180_000; at += 250) {
+      expect(nextDirectProbeAt(at, 0, 1) - at).toBeLessThanOrEqual(at < 60_000 ? 5_000 : 10_000);
+    }
+  });
+
+  it("moves to a direct carrier that answers again 40 s after the handover within 10 s", async () => {
+    const pc = await pcFixture();
+    const clock = new TestClock();
+    let reachable = true;
+    let transport: RelayTransport | undefined;
+    const carrier = carrierThatComesBack(clock, () => reachable, () => transport?.route);
+    transport = await transportFor(pc, new MemoryStore(), pc.offer, { directSocket: carrier.socket, clock });
+    expect(transport.route).toBe("direct");
+    // the handover ends the direct carrier at 0 s, and the PC's carriers stay silent while the new network settles
+    reachable = false;
+    const onRelay = pc.opened();
+    pc.channels.at(-1)!.close();
+    clock.advance(1_000);
+    expect((await onRelay).direct).toBeUndefined();
+    await routeBecomes(transport, "relay");
+    await secondsPass(clock, 39, carrier.refused);
+    expect(clock.now()).toBe(40_000);
+    expect(transport.route).toBe("relay");
+    reachable = true;
+    const moved = pc.opened();
+    let movedYet = false;
+    void moved.then(() => { movedYet = true; });
+    await secondsPass(clock, 20, carrier.refused, () => carrier.seen.pickedAt !== undefined);
+    expect((carrier.seen.pickedAt ?? Infinity) - 40_000).toBeLessThanOrEqual(10_000);
+    await secondsPass(clock, 20, carrier.refused, () => movedYet);
+    expect((await bounded(moved)).direct).toBeDefined();
+    await routeBecomes(transport, "direct");
+  });
+
+  it("starts a settle window when a page loads onto the relay during the outage, and moves to direct back at 30 s within 10 s", async () => {
+    const pc = await pcFixture();
+    const store = new MemoryStore();
+    // paired, on the PC's direct carrier; the page then reloads while that carrier is silent (a handover)
+    (await transportFor(pc, store, pc.offer)).close();
+    const { code: _code, ...saved } = pc.offer;
+    const clock = new TestClock();
+    let reachable = false;
+    let transport: RelayTransport | undefined;
+    const carrier = carrierThatComesBack(clock, () => reachable, () => transport?.route);
+    transport = await transportFor(pc, store, saved, { directSocket: carrier.socket, clock });
+    expect(transport.route).toBe("relay");
+    // the probe it starts with, and every one until 30 s, finds nothing
+    await secondsPass(clock, 30, carrier.refused);
+    expect(transport.route).toBe("relay");
+    reachable = true;
+    const moved = pc.opened();
+    let movedYet = false;
+    void moved.then(() => { movedYet = true; });
+    await secondsPass(clock, 20, carrier.refused, () => carrier.seen.pickedAt !== undefined);
+    expect((carrier.seen.pickedAt ?? Infinity) - 30_000).toBeLessThanOrEqual(10_000);
+    await secondsPass(clock, 20, carrier.refused, () => movedYet);
+    expect((await bounded(moved)).direct).toBeDefined();
+    await routeBecomes(transport, "direct");
   });
 
   it("keeps probing at the settle pace when the relay drops while its first probe runs", async () => {

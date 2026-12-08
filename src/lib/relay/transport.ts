@@ -83,15 +83,21 @@ const RERACE_HEAD_START_MS = 300;
  */
 export const NETWORK_REPROBE_MIN_MS = 10_000;
 /**
- * After the network changed or the direct carrier was lost (a settle window), while the relay carries the connection:
- * when the PC's direct carriers are probed again, counted from the start of the window, besides the probe at its start;
- * then every DIRECT_PROBE_EVERY_MS as before. A handover leaves the new network unsettled for seconds (Wi-Fi joined and
- * not yet the default network, Tailscale reconnecting over it), so the reconnect and the probe right after it often find
- * no direct carrier; without these the relay kept a phone that had just joined the PC's Wi-Fi for five minutes or more.
- * Fixed times, not gaps a probe uses up: a probe run out of turn (the page shown again) or one its channel ended moves
- * none of them.
+ * After the network changed, the direct carrier was lost, or the page started on the relay (a settle window), while the
+ * relay carries the connection: when the PC's direct carriers are probed again, counted from the start of the window,
+ * besides the probe at its start; then every DIRECT_PROBE_EVERY_MS as before. A handover leaves the new network
+ * unsettled for seconds to a minute or more (Wi-Fi joined and not yet the default network, Tailscale reconnecting over
+ * it), so the reconnect and the probe right after it often find no direct carrier; without these the relay kept a phone
+ * that had just joined the PC's Wi-Fi for five minutes or more. 2 s, then every 5 s for a minute and every 10 s up to
+ * three: a carrier that answers again then is used within 10 s, at the cost of a socket or two per probe (one per
+ * carrier, and none once one answers). Fixed times, not gaps a probe uses up: a probe run out of turn (the page shown
+ * again) or one its channel ended moves none of them.
  */
-export const SETTLE_PROBES_AT_MS: readonly number[] = [2_000, 7_000, 17_000, 37_000, 67_000, 127_000];
+export const SETTLE_PROBES_AT_MS: readonly number[] = [
+  2_000,
+  ...Array.from({ length: 12 }, (_, step) => (step + 1) * 5_000),
+  ...Array.from({ length: 12 }, (_, step) => 70_000 + step * 10_000),
+];
 
 /**
  * When the next probe of the direct carriers is due: the first settle time after the last probe started, inside a
@@ -522,8 +528,12 @@ export class RelayTransport implements Transport {
     if (this.renewing.size > 0) { channel.close(); return; }
     if (this.options.directSocket) {
       this.directCarriers = channel.directCarriers ?? [];
-      if (channel.direct === undefined) this.upgrade(channel);
-      else this.settledFrom = -Infinity;
+      if (channel.direct === undefined) {
+        // a page or app that starts (or reloads) on the relay while the PC names direct carriers is most often in a
+        // handover too: its first channel, or its probe right after, can come seconds before the carriers answer
+        if (first && this.directCarriers.length > 0) this.settle();
+        this.upgrade(channel);
+      } else this.settledFrom = -Infinity;
     }
     // the PC named a relay this attempt did not race (a PC saved before it named any): raced now, not at the next start
     const named = channel.device.relays;
