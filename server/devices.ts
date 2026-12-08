@@ -1009,7 +1009,7 @@ export class DeviceStore {
       ((access.via === "tailscale" || access.via === "token") && this.accountError === null);
   }
 
-  /** Revoke is key-wide. Account membership replaces admission order only between rows of this account. */
+  /** Revoke is key-wide. Rows marked with this PC's account use membership, irrespective of how they were linked. */
   remoteRevoke(callerId: string | null, targetId: string): "allowed" | "older" | "unorderable" {
     if (this.accountError !== null) return "unorderable";
     const caller = callerId === null ? undefined : this.anyRow(callerId);
@@ -1030,15 +1030,18 @@ export class DeviceStore {
    * Legacy signed removes need a known target. The account members that could already sign them
    * can target any other member of that account without comparing their ages.
    */
-  removeAuthority(signer: string, key: string, account: string): boolean {
-    if (signer === key) return true;
+  removeRefusal(signer: string, key: string, account: string): "record_invalid" | "older_device" | null {
+    if (signer === key) return null;
     // an account-joined key signs only its own remove (P5, ruling 1): only devices.json member rows count here
-    if (!this.memberRows(signer, account).some((row) => this.devices.includes(row))) return false;
+    if (!this.memberRows(signer, account).some((row) => this.devices.includes(row))) return "record_invalid";
     const targets = this.rowsOfKey(key);
-    if (targets.length > 0 && targets.every(target => target.account === account)) return true;
+    if (targets.length === 0) return "record_invalid";
+    if (targets.every(target => target.account === account)) return null;
     // Outside the same-account case, keep the legacy signed-remove policy for paired rows.
     const signers = this.rowsOfKey(signer);
-    return signers.length > 0 && targets.length > 0 && targets.every((target) => signers.every((row) => compareAdmission(row, target) === "older"));
+    const verdicts = targets.flatMap(target => signers.map(row => compareAdmission(row, target)));
+    if (verdicts.length > 0 && verdicts.every(verdict => verdict === "older")) return null;
+    return targets.every(target => target.account === undefined) && verdicts.includes("newer") ? "older_device" : "record_invalid";
   }
 
   /** The origin of the row `id` in devices.json (P22), or null for a row this PC holds no origin of. */
@@ -3401,8 +3404,10 @@ export async function handleDeviceRequest(request: Request, pathname: string, st
     // and the revoke are one step here, so no link comes between them. Membership is what the row says: a first
     // member linked itself and named its account, which nothing here proves (docs/account.md, rule 4)
     const unless = request.headers.get("x-ovis-unless-account");
-    if (restrictedRevoke && store.has(id) && store.remoteRevoke(access.device?.id ?? null, id) !== "allowed") {
-      return jsonResponse({ error: { code: "local_required", message: "Remove this device at that PC" } }, 403);
+    if (restrictedRevoke && store.has(id)) {
+      const verdict = store.remoteRevoke(access.device?.id ?? null, id);
+      if (verdict === "older") return jsonResponse({ error: { code: "older_device", message: "removing an older device is done from that PC or from an older device" } }, 403);
+      if (verdict === "unorderable") return jsonResponse({ error: { code: "local_required", message: "Remove this device at that PC" } }, 403);
     }
     if (unless !== null && store.isMemberOf(id, unless)) return jsonResponse({ error: { code: "account_member", message: "that device is a member of the account by now" } }, 409);
     // a revoke takes the key's other rows too (DeviceStore.revoke): each one's cleanup runs, not the named row's alone

@@ -42,6 +42,6 @@ export function accountDispatchRefusal(request: Request, ctx: ServerContext): Re
     ?? (accountReadAllowed(request.method, localPath) ? { action: "read" as const } : null);
   if (action === null) return fail("account_route_denied");
   const verdict = accountRowMay({ rowId: row.id, key: row.key, state: row.state,
-    mayRevoke: target => ctx.services.devices.remoteRevoke(row.id, target) === "allowed" }, action);
+    revokeVerdict: target => ctx.services.devices.remoteRevoke(row.id, target) }, action);
   return "refused" in verdict ? fail(verdict.refused) : null;
 }

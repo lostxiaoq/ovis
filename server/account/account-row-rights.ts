@@ -8,7 +8,7 @@ export interface AccountCaller {
   readonly rowId: string;
   readonly key: string;
   readonly state: "live" | "hold" | "expired";
-  readonly mayRevoke: (targetId: string) => boolean;
+  readonly revokeVerdict: (targetId: string) => "allowed" | "older" | "unorderable";
 }
 
 export type RowAction =
@@ -17,7 +17,7 @@ export type RowAction =
   | { readonly action: "route"; readonly machine: string }
   | { readonly action: "drive" | "records" | "read" | "local_control" | "add" | "revoke_all" | "link" | "pair_start" | "pair_cancel" | "enroll" | "approve" | "relay_account" | "lock" | "unlock" | "leave_account" | "forget" | "confirm" | "push_subscribe" | "webhook" };
 
-export type RowRefusal = "not_yours" | "local_required" | "local_only" | "member_required" | "link_not_owner" | "join_hold";
+export type RowRefusal = "not_yours" | "local_required" | "local_only" | "older_device" | "member_required" | "link_not_owner" | "join_hold";
 
 export type RowVerdict = { readonly ok: true } | { readonly refused: RowRefusal };
 
@@ -31,7 +31,10 @@ export function accountRowMay(caller: AccountCaller, request: RowAction): RowVer
     // Each signed record is independently authorized at its production owner.
     case "records": return OK;
     case "remove": return request.key === caller.key ? OK : refuse("not_yours");
-    case "revoke": return caller.mayRevoke(request.rowId) ? OK : refuse("local_required");
+    case "revoke": {
+      const verdict = caller.revokeVerdict(request.rowId);
+      return verdict === "allowed" ? OK : refuse(verdict === "older" ? "older_device" : "local_required");
+    }
     case "label": return request.rowId === caller.rowId ? OK : refuse("not_yours");
     case "route": return request.machine === "local" ? OK : refuse("local_only");
     case "push_subscribe": return OK;

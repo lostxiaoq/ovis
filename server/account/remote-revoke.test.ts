@@ -80,7 +80,8 @@ describe("remote Revokes reach account rows regardless of age", () => {
     const middle = await member(devices);
     const second = devices.pairRelay(devices.startPairing().code, "New", shared.spki)!.device.id;
     const fromMiddle = await remote(f, middle);
-    expect((await fromMiddle("DELETE", `/api/devices/${second}`)).status).toBe(403);
+    expect((await fromMiddle("GET", "/api/devices")).body.devices).toContainEqual(expect.objectContaining({ id: second, remote_revoke: "older" }));
+    expect(await fromMiddle("DELETE", `/api/devices/${second}`)).toMatchObject({ status: 403, body: { error: { code: "older_device" } } });
     expect(devices.has(first) && devices.has(second)).toBe(true);
   });
 
@@ -199,7 +200,7 @@ describe("remote Revokes reach account rows regardless of age", () => {
     const signer = await member(devices);
     const target = await key();
 
-    expect(devices.removeAuthority(signer.spki, target.spki, ACCOUNT)).toBe(false);
+    expect(devices.removeRefusal(signer.spki, target.spki, ACCOUNT)).toBe("record_invalid");
   });
 
 
@@ -224,7 +225,7 @@ describe("remote Revokes reach account rows regardless of age", () => {
     devices.linkAccountKey(early, shared.spki, shared.spki, ACCOUNT);
     const signer = await member(devices);
     devices.pairRelay(devices.startPairing().code, "Late", shared.spki);
-    expect((await applyAccountRecords(devices, [await remove(shared.spki, signer)], SERVER_ID))[0]).toMatchObject({ outcome: "refused", code: "account_mismatch" });
+    expect((await applyAccountRecords(devices, [await remove(shared.spki, signer)], SERVER_ID))[0]).toMatchObject({ outcome: "refused", code: "record_invalid" });
     expect(devices.has(early)).toBe(true);
   });
 
