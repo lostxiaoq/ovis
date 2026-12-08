@@ -8,10 +8,10 @@ import { ACCOUNT_FEATURE, FrameType } from "../../shared/relay-mux.ts";
 import { DeviceStore, readDeviceRegistry } from "../devices.ts";
 import { mergeRegistries } from "../state-merge.ts";
 import { rotateRelayIdentity } from "../relay/identity.ts";
-import { bounded, deferred, relayAccountFixture, relayConnection, relayDevice, relayFixture } from "../relay/test-helpers.ts";
+import { bounded, deferred, relayAccountFixture, relayConnection, relayDevice, relayFixture, TestClock } from "../relay/test-helpers.ts";
 import { AccountHolds } from "./holds.ts";
 import { registerSnapshotPc } from "./listed-pc.test-helpers.ts";
-import { AccountMailbox, SIGN_IN_PULL_MS, SIGN_IN_PULL_RETRY_MS } from "./mailbox.ts";
+import { AccountMailbox, SIGN_IN_PULL_GAP_MS, SIGN_IN_PULL_MS } from "./mailbox.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../shared/relay-e2ee.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
@@ -843,9 +843,11 @@ test("a refused sign-in waits for a slow account service only so long, and joins
   await mailbox.pull();
 });
 
-test("a pull that could not read the mailbox does not spend the minute: the next refused sign-in may ask again 10 seconds on", async () => {
+test("a failed sign-in pull spends the shared gap, not that ID's successful-read minute", async () => {
   const { f, service, identity, leave, signer } = await accountPc();
   const devices = f.app.context.services.devices;
+  const clock = new TestClock();
+  devices.useClock(clock);
   let down = true;
   let calls = 0;
   const mailbox = new AccountMailbox({ devices, identity: () => identity, service: "https://account.test",
@@ -854,37 +856,86 @@ test("a pull that could not read the mailbox does not spend the minute: the next
   const victim = devices.pairRelay(devices.startPairing().code, "Victim", joining.spki);
   if (!victim) throw new Error("Missing pairing");
   await leave(await remove(signer, joining.spki));
-  const start = 1_000_000;
-  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start);
+  await mailbox.pullForRefusedSignIn("bad-id");
   expect(calls).toBe(1);
   expect(mailbox.error).not.toBeNull();
   down = false;
-  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start + SIGN_IN_PULL_RETRY_MS - 1);
+  const retry = mailbox.pullForRefusedSignIn("bad-id");
+  clock.advance(SIGN_IN_PULL_GAP_MS - 1);
   expect(calls).toBe(1);
   expect(devices.has(victim.device.id)).toBe(true);
-  await mailbox.pullForRefusedSignIn("bad-id", 1_000, start + SIGN_IN_PULL_RETRY_MS);
+  clock.advance(1);
+  await bounded(retry);
   expect(mailbox.error).toBeNull();
   expect(devices.has(victim.device.id)).toBe(false);
   const read = calls;
-  const again = start + SIGN_IN_PULL_RETRY_MS;
-  await mailbox.pullForRefusedSignIn("bad-id", 1_000, again + SIGN_IN_PULL_MS - 1);
+  clock.advance(SIGN_IN_PULL_MS - 1);
+  await mailbox.pullForRefusedSignIn("bad-id");
   expect(calls).toBe(read);
-  await mailbox.pullForRefusedSignIn("bad-id", 1_000, again + SIGN_IN_PULL_MS);
+  clock.advance(1);
+  await mailbox.pullForRefusedSignIn("bad-id");
   expect(calls).toBeGreaterThan(read);
 });
 
-test("a pull that fails after the sign-in stopped waiting for it gives the minute back too", async () => {
+test("a late failed pull also releases the ID for another read", async () => {
   const { f, identity } = await accountPc();
+  const devices = f.app.context.services.devices;
+  const clock = new TestClock();
+  devices.useClock(clock);
   const answer = deferred<Response>();
+  const asked = deferred<void>();
   let calls = 0;
-  const mailbox = new AccountMailbox({ devices: f.app.context.services.devices, identity: () => identity, service: "https://account.test",
-    fetch: () => { calls++; return calls === 1 ? answer.promise : Promise.resolve(new Response("{}", { status: 503 })); } });
-  const start = 1_000_000;
-  await mailbox.pullForRefusedSignIn("bad-id", 1, start);
+  const mailbox = new AccountMailbox({ devices, identity: () => identity, service: "https://account.test",
+    fetch: () => { asked.resolve(); return ++calls === 1 ? answer.promise : Promise.resolve(new Response("{}", { status: 503 })); } });
+  const gaveUp = mailbox.pullForRefusedSignIn("bad-id", 1);
+  await bounded(asked.promise);
+  clock.advance(1);
+  await gaveUp;
   answer.resolve(new Response("{}", { status: 503 }));
   await mailbox.pull();
-  await mailbox.pullForRefusedSignIn("bad-id", 1, start + SIGN_IN_PULL_RETRY_MS);
+  clock.advance(SIGN_IN_PULL_GAP_MS - 1);
+  await mailbox.pullForRefusedSignIn("bad-id");
   expect(calls).toBe(2);
+});
+
+test.each([200, 503, 429])("distinct refused IDs share the PC's read budget after service status %i", async (status) => {
+  const { f, service, identity } = await accountPc();
+  const devices = f.app.context.services.devices;
+  const clock = new TestClock();
+  devices.useClock(clock);
+  let challenges = 0;
+  let first = true;
+  const mailbox = new AccountMailbox({ devices, identity: () => identity, service: "https://account.test",
+    fetch: (request) => {
+      if (new URL(request.url).pathname === "/v1/pc/challenge") challenges++;
+      if (first && status !== 200) {
+        first = false;
+        return Promise.resolve(new Response("{}", { status, headers: { "retry-after": "30" } }));
+      }
+      return service.fetch(request);
+    } });
+  try {
+    await mailbox.pullForRefusedSignIn("initial");
+    expect(challenges).toBe(1);
+    if (status !== 200) {
+      clock.advance(SIGN_IN_PULL_GAP_MS);
+      await mailbox.pull();
+      expect(challenges).toBe(1);
+    }
+    for (let i = 0; i < 16; i++) {
+      const shortWait = mailbox.pullForRefusedSignIn(`early-${i}`, 1);
+      clock.advance(1);
+      await bounded(shortWait);
+    }
+    expect(challenges).toBe(1);
+    const gap = status === 200 ? SIGN_IN_PULL_GAP_MS : 30_000;
+    clock.advance(gap - clock.now() - 1);
+    const pending = mailbox.pullForRefusedSignIn("next");
+    expect(challenges).toBe(1);
+    clock.advance(1);
+    await bounded(pending);
+    expect(challenges).toBe(2);
+  } finally { mailbox.stop(); }
 });
 
 test("a v0.5.15 introduction write acknowledges the paired key without leaving an introduction for it to read", async () => {

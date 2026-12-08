@@ -6,7 +6,7 @@ import { accountDeviceId } from "../../shared/account-records.ts";
 import { importPublicKey } from "../../shared/relay-e2ee.ts";
 import { ACCOUNT_OPENS_ALL_FEATURE, FrameType, type MuxFrame } from "../../shared/relay-mux.ts";
 import { rotateRelayIdentity } from "../relay/identity.ts";
-import { bounded, relayAccountFixture, relayConnection, relayFixture } from "../relay/test-helpers.ts";
+import { bounded, deferred, relayAccountFixture, relayConnection, relayFixture, TestClock } from "../relay/test-helpers.ts";
 import { PcAccountState } from "./pc-binding.ts";
 
 const ACCOUNT = "acct_1";
@@ -87,19 +87,39 @@ test("a key with no row is refused once a read that began after it first asked f
   expect(await signIn(pc, device)).toMatchObject(REFUSED);
 });
 
-test("two newly registered keys each get a fresh mailbox read and sign in within the same minute", async () => {
-  testTime();
+test("two newly registered keys sign in after one shared read inside the sign-in window", async () => {
   const pc = await pcInAccount();
+  const clock = new TestClock();
+  pc.devices.useClock(clock);
   pc.ready();
+  expect(await signIn(pc, await stranger())).toMatchObject(REFUSED);
   const reads = mailboxReads(pc.fake);
+  const devices = [];
   for (const label of ["First phone", "Second phone"]) {
     const device = await stranger();
     pc.fake.registerDevice(ACCOUNT, device.publicKey, label);
     const id = accountDeviceId(pc.serverId, device.publicKey);
     expect(pc.devices.has(id)).toBe(false);
-    expect(await signIn(pc, { ...device, id })).toBe("ok");
+    devices.push({ ...device, id });
   }
-  expect(mailboxReads(pc.fake) - reads).toBe(2);
+  const both = deferred<void>();
+  const entered = deferred<void>();
+  const refresh = pc.mailbox.pullForRefusedSignIn.bind(pc.mailbox);
+  let arrivals = 0;
+  const restore = spyOn(pc.mailbox, "pullForRefusedSignIn").mockImplementation(async (...args) => {
+    if (++arrivals === 2) both.resolve();
+    await both.promise;
+    const pulled = refresh(...args);
+    if (--arrivals === 0) entered.resolve();
+    await pulled;
+  });
+  try {
+    const replies = Promise.all(devices.map(device => signIn(pc, device)));
+    await bounded(entered.promise);
+    clock.advance(4_000);
+    expect(await bounded(replies)).toEqual(["ok", "ok"]);
+    expect(mailboxReads(pc.fake) - reads).toBe(1);
+  } finally { restore.mockRestore(); }
 });
 
 test("repeat refused sign-ins by the same ID share one mailbox read in a minute", async () => {

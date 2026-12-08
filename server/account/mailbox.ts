@@ -55,10 +55,10 @@ export const ADMISSION_TTL_MS = 10 * 60_000;
 const ASKED_PULL_MS = 10_000;
 /** The least time between pulls for the same refused sign-in ID, once one read the mailbox. */
 export const SIGN_IN_PULL_MS = 60_000;
-/** The same after such a pull could not read the mailbox (the service was down, or did not answer): it found nothing out. */
-export const SIGN_IN_PULL_RETRY_MS = ASKED_PULL_MS;
+/** Minimum spacing between refused-sign-in reads, regardless of how many unproved IDs ask. */
+export const SIGN_IN_PULL_GAP_MS = 4_000;
 export const SIGN_IN_WAIT_MS = 5_000;
-/** Unproved IDs never grow the cooldown table without bound. */
+/** Optional per-ID suppression after a successful read. A full cache never keeps a new ID from sharing a read. */
 const SIGN_IN_IDS_MAX = 128;
 /** The least time between two reads of an account's admissions for links (vouch): a 429 may name a longer one. */
 export const VOUCH_READ_GAP_MS = ASKED_PULL_MS;
@@ -79,6 +79,16 @@ interface VouchWaiter {
   readonly firstLink: boolean;
   readonly arrivedAt: number;
   readonly answer: (vouch: Vouch) => void;
+}
+
+interface SignInBatch {
+  readonly account: string;
+  until: number;
+  readonly done: Promise<void>;
+  readonly finish: (read: boolean) => void;
+  holdUntil: number;
+  cancel?: (() => void) | undefined;
+  startedAt?: number;
 }
 
 /** `Retry-After` in whole seconds, as the account service sends it; null for none or another form. */
@@ -232,7 +242,10 @@ export class AccountMailbox {
   lastPullAt: string | null = null;
   private admissions = new Map<string, number>();
   private lastAskedPull = Number.NEGATIVE_INFINITY;
-  private readonly signInPulls = new Map<string, { nextAt: number; pull?: Promise<number> }>();
+  private readonly signInPulls = new Map<string, SignInBatch>();
+  private pendingSignIn: SignInBatch | undefined;
+  private signInNextAt = Number.NEGATIVE_INFINITY;
+  private pullRetryAt = Number.NEGATIVE_INFINITY;
   private drainedAt: number | null = null;
   private drainedScope: string | null = null;
   error: string | null = null;
@@ -337,10 +350,26 @@ export class AccountMailbox {
   private waiting(): unknown[] { return [...this.draining, ...this.pending]; }
 
   pull(): Promise<number> {
+    return this.pullNow();
+  }
+
+  private pullNow(signIn?: SignInBatch): Promise<number> {
     this.pulling ??= this.exclusively(async () => {
+      const clock = this.options.devices.waitClock();
+      const now = clock.now();
+      if (signIn) {
+        if (this.pendingSignIn !== signIn) return 0;
+        this.pendingSignIn = undefined;
+        if (this.stopped || this.options.devices.account() !== signIn.account || now > signIn.until) return 0;
+      }
+      if (now < this.pullRetryAt) { this.drainedAt = null; return 0; }
+      if (signIn) {
+        signIn.startedAt = now;
+        this.signInNextAt = now + SIGN_IN_PULL_GAP_MS;
+      }
       const applied = await this.drain();
       let adds = applied;
-      if (!this.unchangedSinceWholeRead(applied)) {
+      if (clock.now() >= this.pullRetryAt && !this.unchangedSinceWholeRead(applied)) {
         const version = this.drainedVersion;
         // the listing this pull's own mailbox named: a read rests on no other
         const read = await this.readSnapshotNow(this.drainedListing);
@@ -349,7 +378,7 @@ export class AccountMailbox {
         this.wholeRead = read.outcome?.committed && version !== undefined && key !== null && this.error === null
           ? { key, version, at: this.options.devices.waitClock().now(), wallAt: Date.now() } : null;
       }
-      await this.sendCompletion();
+      if (clock.now() >= this.pullRetryAt) await this.sendCompletion();
       return adds;
     }).finally(() => { this.pulling = undefined; });
     return this.pulling;
@@ -896,38 +925,67 @@ export class AccountMailbox {
    * A sign-in this PC could not accept: a member may have added the device on another PC a moment ago,
    * and its signed add then waits in the mailbox (docs/account.md, "Account service API"). On a PC in
    * an account this waits at most `waitMs` for a fresh pull. The AUTH ID stands for its key until a
-   * read lets us prove it. Repeat attempts share a pull and its cooldown, not another key's cooldown.
-   * A new ID gets a read after any pull already in flight, which may predate that key's registration.
-   * A service failure shortens only that ID's cooldown. The caller still proves the key afterwards.
+   * read lets us prove it. A new ID asks for a read that starts after it arrived; everyone waiting
+   * for that slot shares the read. Failed reads spend only the PC-wide gate, not an ID's minute.
    */
-  async pullForRefusedSignIn(deviceId: string, waitMs = SIGN_IN_WAIT_MS, now = Date.now()): Promise<void> {
+  async pullForRefusedSignIn(deviceId: string, waitMs = SIGN_IN_WAIT_MS): Promise<void> {
     const account = this.options.devices.account();
-    if (account === null) return;
+    if (account === null || this.stopped || this.options.service instanceof Error) return;
+    const clock = this.options.devices.waitClock();
+    const now = clock.now();
+    const until = now + waitMs;
     const id = `${account}\0${deviceId}`;
-    const waiting = this.signInPulls.get(id);
-    let pull = waiting?.pull;
-    if (!pull) {
-      if (waiting && now < waiting.nextAt) return;
-      if (!waiting && this.signInPulls.size >= SIGN_IN_IDS_MAX) {
-        for (const [key, entry] of this.signInPulls) {
-          if (!entry.pull && now >= entry.nextAt) this.signInPulls.delete(key);
-        }
-        if (this.signInPulls.size >= SIGN_IN_IDS_MAX) return;
+    const kept = this.signInPulls.get(id);
+    let batch = kept && now < kept.holdUntil ? kept : undefined;
+    if (batch === undefined) {
+      if (Math.max(this.signInNextAt, this.pullRetryAt) > until || waitMs <= 0) return;
+      if (this.pendingSignIn?.account !== account) {
+        this.pendingSignIn?.cancel?.();
+        this.pendingSignIn?.finish(false);
+        const { promise: done, resolve } = Promise.withResolvers<void>();
+        const queued: SignInBatch = { account, until, done, holdUntil: Infinity, finish: (read) => {
+          queued.holdUntil = read && queued.startedAt !== undefined ? queued.startedAt + SIGN_IN_PULL_MS : -Infinity;
+          resolve();
+        } };
+        this.pendingSignIn = queued;
       }
-      const prior = this.pulling;
-      const refresh = () => this.options.devices.account() === account ? this.pull() : 0;
-      pull = prior ? prior.then(refresh, refresh) : this.pull();
-      const entry = { nextAt: now + SIGN_IN_PULL_MS, pull };
-      this.signInPulls.set(id, entry);
-      const complete = (failed: boolean) => {
-        this.signInPulls.set(id, { nextAt: failed ? now + SIGN_IN_PULL_RETRY_MS : entry.nextAt });
-      };
-      void pull.then(() => complete(this.error !== null), () => complete(true));
+      batch = this.pendingSignIn;
+      batch.until = Math.max(batch.until, until);
+      if (this.signInPulls.size >= SIGN_IN_IDS_MAX) {
+        for (const [key, entry] of this.signInPulls) {
+          if (now >= entry.holdUntil) this.signInPulls.delete(key);
+        }
+      }
+      if (this.signInPulls.size < SIGN_IN_IDS_MAX) this.signInPulls.set(id, batch);
+      this.startSignInBatch(batch);
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); });
-    try { await Promise.race([pull.then(() => undefined, () => undefined), late]); }
-    finally { clearTimeout(timer); }
+    let cancel: (() => void) | undefined;
+    const late = new Promise<void>(resolve => { cancel = clock.setTimeout(resolve, waitMs); });
+    try { await Promise.race([batch.done, late]); }
+    finally { cancel?.(); }
+  }
+
+  private startSignInBatch(batch: SignInBatch): void {
+    if (this.pendingSignIn !== batch || batch.cancel !== undefined) return;
+    const clock = this.options.devices.waitClock();
+    const now = clock.now();
+    const startAt = Math.max(this.signInNextAt, this.pullRetryAt);
+    if (this.stopped || this.options.devices.account() !== batch.account || Math.max(now, startAt) > batch.until) {
+      this.pendingSignIn = undefined;
+      batch.finish(false);
+    } else if (this.pulling) {
+      const resume = () => { batch.cancel = undefined; this.startSignInBatch(batch); };
+      let waiting = true;
+      batch.cancel = () => { waiting = false; };
+      const settled = () => { if (waiting) resume(); };
+      void this.pulling.then(settled, settled);
+    } else if (startAt > now) {
+      batch.cancel = clock.setTimeout(() => { batch.cancel = undefined; this.startSignInBatch(batch); }, startAt - now);
+    } else {
+      // The pull may have to wait for the mailbox's other work. Keep accepting IDs until it actually starts.
+      batch.cancel = () => {};
+      void this.pullNow(batch).then(() => batch.finish(batch.startedAt !== undefined && this.error === null && clock.now() >= this.pullRetryAt), () => batch.finish(false));
+    }
   }
 
   /**
@@ -1013,6 +1071,9 @@ export class AccountMailbox {
 
   stop(): void {
     this.stopped = true;
+    this.pendingSignIn?.cancel?.();
+    this.pendingSignIn?.finish(false);
+    this.pendingSignIn = undefined;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
   }
@@ -1108,10 +1169,17 @@ export class AccountMailbox {
 
 
 
-  private post(path: string, body: unknown): Promise<Response> {
-    return (this.options.fetch ?? fetch)(new Request(String(this.options.service) + path, {
+  private async post(path: string, body: unknown): Promise<Response> {
+    const response = await (this.options.fetch ?? fetch)(new Request(String(this.options.service) + path, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000), redirect: "error",
     }));
+    if (response.status === 429 || response.status === 503) {
+      const header = response.headers.get("retry-after");
+      const seconds = retryAfterSeconds(header);
+      const delay = seconds === null ? (header === null ? NaN : Date.parse(header) - Date.now()) : seconds * 1000;
+      if (delay > 0) this.pullRetryAt = Math.max(this.pullRetryAt, this.options.devices.waitClock().now() + delay);
+    }
+    return response;
   }
 
   /** One POST to the account service; `gone` answers 410 with null instead of throwing. */
