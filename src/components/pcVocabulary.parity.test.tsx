@@ -151,7 +151,7 @@ it("the page heading for an offline or unresponsive PC matches the corresponding
       onCodeStart: noop, onCodeSubmit: noop, onCodeMatch: noop }} />, "h1", word, ["Check again"]);
   }
   // a failure that is not the PC's reach (a pairing nobody allowed, an account busy) is an action tried again, not a check
-  for (const failure of ["pair-unanswered", "account-busy", "admission-failed"] as const) {
+  for (const failure of ["pair-unanswered", "account-busy", "admission-failed", "not-added-yet"] as const) {
     const host = markup(<RelayShellCardContent props={{ state: { kind: "failed", failure, name: "Desk", detail: null }, scoped: true, iosTab: false,
       onPair: noop, onRetry: noop, onCancel: noop, onBack: noop, onForget: noop, onUpdate: noop, onMatch: noop,
       onCodeStart: noop, onCodeSubmit: noop, onCodeMatch: noop }} />);

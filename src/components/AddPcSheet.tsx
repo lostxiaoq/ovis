@@ -242,9 +242,12 @@ export function AddPcSheet({ mode, pc, state, onJoin, onPair, onMatch, onRetry, 
   const failureKind = state.kind === "failed" ? state.failure : null;
   // a first join waits on the PC alone: the number and its one line, no steps or subtitle about who else approves
   const waitsOnPc = phase === "approving" && state.kind === "compare" && state.approveOn !== undefined;
+  // an account sign-in has no number to compare: its wait for the PC to read this device's sign-in, and its end, say that alone
+  const accountSignIn = (state.kind === "connecting" && state.unseenRetryAt !== undefined) || (state.kind === "failed" && state.failure === "not-added-yet");
+  const alone = waitsOnPc || accountSignIn;
   const stepNumber = activeStepIndex(mode, phase, failureKind) + 1;
   const statuses = addPcSteps(mode, phase, failureKind);
-  const steps = waitsOnPc ? null : (mode === "new" ? [
+  const steps = alone ? null : (mode === "new" ? [
     [t("{name} signed in", { name }), t("It asked to join your account")],
     [t("Type the number {name} shows", { name }), t("Proves you are looking at that PC")],
     [t("Approve on {name}", { name }), t("The PC decides who gets in, not the account")],
@@ -258,12 +261,12 @@ export function AddPcSheet({ mode, pc, state, onJoin, onPair, onMatch, onRetry, 
 
   return createPortal(
     <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-      <div ref={surface} className="modal add-pc-sheet" lang={locale} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} {...(waitsOnPc ? {} : { "aria-describedby": `${id}-sub` })} tabIndex={-1} data-add-pc-mode={mode} data-add-pc-phase={phase}>
+      <div ref={surface} className="modal add-pc-sheet" lang={locale} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} {...(alone ? {} : { "aria-describedby": `${id}-sub` })} tabIndex={-1} data-add-pc-mode={mode} data-add-pc-phase={phase}>
         <header className="modal-header add-pc-head">
           {/* the thin bars alone say where it stands; the step's number is the bars' own, for a screen reader */}
           {steps && <div className="add-pc-bars" role="progressbar" aria-label={title} aria-valuemin={1} aria-valuemax={4} aria-valuenow={stepNumber} aria-valuetext={t("Step {n} of {total}", { n: stepNumber, total: 4 })}>{steps.map(({ status }, step) => <span key={step} data-bar={status} />)}</div>}
           <h2 className="modal-title" id={`${id}-title`}>{title}</h2>
-          {!waitsOnPc && <p className="add-pc-sub" id={`${id}-sub`}>{sub}</p>}
+          {!alone && <p className="add-pc-sub" id={`${id}-sub`}>{sub}</p>}
         </header>
         <div className="modal-body add-pc-body">
           {body}
