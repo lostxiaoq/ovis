@@ -21,7 +21,7 @@ import type { TailnetNodeView } from "../../shared/tailnet-nodes.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { ConnectionLine } from "./ConnectionLine.tsx";
 import { SettingsRow } from "./SettingsControls.tsx";
-import { currentLocale, useT } from "../lib/i18n.ts";
+import { currentLocale, useT, type Translate } from "../lib/i18n.ts";
 import { lastSeen } from "../lib/lastSeen.ts";
 import { pairThisBrowser, UnconfirmedPairing } from "../lib/pairing.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
@@ -69,6 +69,13 @@ export function olderSignIns(devices: readonly PairedDevice[], accountRow: (d: P
 export function usedWhen(d: Pick<PairedDevice, "last_seen_at">, row: Pick<RegisteredDevice, "lastUse">): string | null {
   const day = [row.lastUse, d.last_seen_at?.slice(0, 10) ?? null].filter((each): each is string => each !== null).sort().at(-1);
   return day === undefined ? null : new Date(`${day}T00:00:00.000Z`).toLocaleDateString(currentLocale(), { timeZone: "UTC" });
+}
+/**
+ * What the list says of its devices while it has no row to draw: not read yet, or read and none paired. The connection
+ * map over the list says the same while it has nothing to count (RelayOrbitMap `orbitSummary`).
+ */
+export function deviceListWords(devices: readonly PairedDevice[] | null, t: Translate): string | null {
+  return devices === null ? t("Loading…") : devices.length === 0 ? t("No devices paired yet.") : null;
 }
 const REFRESH_MS = 30_000;
 /** a Tailscale device of the owner's login seen this recently is offered in the removal dialog */
@@ -529,9 +536,9 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
   const pruningNow = pruning === null ? null : { ...pruning, older: pruning.older.map((each) => devices?.find((d) => d.id === each.id) ?? each) };
   return (
     <div className="devices-panel">
-      {devices === null ? <p className="settings-hint" role="status">{t("Loading…")}</p> : devices.length === 0 ? (
+      {devices === null ? <p className="settings-hint" role="status">{deviceListWords(devices, t)}</p> : devices.length === 0 ? (
         // with nothing paired and this browser in by the open gate, its own row below says so
-        auth?.via === "open" ? null : <p className="settings-hint">{t("No devices paired yet.")}</p>
+        auth?.via === "open" ? null : <p className="settings-hint">{deviceListWords(devices, t)}</p>
       ) : (
         <>
         {check !== null && (checkSlot !== null ? createPortal(check, checkSlot) : <div className="devices-check">{check}</div>)}
