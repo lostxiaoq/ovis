@@ -806,9 +806,7 @@ export function createServer(
   devices.onKeyRemoved((key, cause) => pendingRedemptions?.dropKey(key, cause));
   const askScreen = localConfirms && keyProofPairings ? (entry: PendingRedemption) => askScreenForKey(localConfirms, keyProofPairings, entry) : undefined;
   const stopBindingWatch = pcAccount?.onBindingChange(() => {
-    for (const entry of localConfirms?.pending() ?? []) {
-      if (entry.action.kind !== "unlock") localConfirms?.withdraw(entry.id);
-    }
+    for (const entry of localConfirms?.pending() ?? []) localConfirms?.withdraw(entry.id);
     for (const entry of pendingRedemptions?.list() ?? []) pendingRedemptions?.decline(entry.id);
     syncConfirmListener();
   });
