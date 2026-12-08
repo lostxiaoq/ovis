@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { handleRequest, type ServerContext } from "../dispatch.ts";
+import { writePrivateState } from "../private-state.ts";
 import { ACCOUNT, createListedPc } from "./listed-pc.test-helpers.ts";
 import { RELAY_CONTROLS, TAILSCALE_CONTROLS } from "../dispatch-routes.ts";
-import { relayConnection } from "../relay/test-helpers.ts";
+import { relayConnection, relayFixture } from "../relay/test-helpers.ts";
 import { ask, phone } from "./pairing.test-helpers.ts";
 
 const closes: (() => void)[] = [];
@@ -27,13 +30,18 @@ test("R1/T37: signed-in listed row can Revoke a newer listing but not its older 
   expect(older.body.error?.message).toBe("removing an older device is done from that PC or from an older device");
 });
 
-async function listedDispatcher() {
-  const { fixture, device, serverId } = await createListedPc(close => closes.push(close));
-  const ctx: ServerContext = {
-    ...fixture.app.context,
-    peer: { kind: "relay", device: { id: device.id, label: "Laptop", role: "drive" }, key: device.publicKey, sessionId: "test", serverId },
+/** The context dispatch gets for each request of a relay session that signed in as row `id` with `key`. */
+function relaySession(app: ReturnType<typeof relayFixture>["app"], id: string, key: string, serverId: string): ServerContext {
+  return {
+    ...app.context,
+    peer: { kind: "relay", device: { id, label: "Laptop", role: "drive" }, key, sessionId: "test", serverId },
     timeout() {}, requestIP: () => null, upgrade: () => false,
   };
+}
+
+async function listedDispatcher() {
+  const { fixture, device, serverId } = await createListedPc(close => closes.push(close));
+  const ctx = relaySession(fixture.app, device.id, device.publicKey, serverId);
   const request = (method: string, path: string) => handleRequest(new Request(`https://relay.ovis.invalid${path}`, {
     method, headers: { "x-herdr-machine": "1", "x-herdr-update": "1" }, ...(method === "POST" ? { body: "{}" } : {}),
   }), ctx);
@@ -41,6 +49,36 @@ async function listedDispatcher() {
   if (!rows) throw new Error("Listed PC has no account store");
   return { rows, device, request, fixture, serverId, ctx };
 }
+
+async function preferences(ctx: ServerContext) {
+  const response = await handleRequest(new Request("https://relay.ovis.invalid/api/preferences"), ctx);
+  return { status: response?.status, code: response?.status === 200 ? undefined : (await response?.json())?.error?.code };
+}
+
+// relay/session.ts checks a row's standing for each new stream but compares no keys: dispatch's membership check does
+test("membership: a session whose proven key is not the listed row's key is refused not_listed on its next request", async () => {
+  const { fixture, device, serverId } = await createListedPc(close => closes.push(close));
+  expect(await preferences(relaySession(fixture.app, device.id, device.publicKey, serverId))).toEqual({ status: 200, code: undefined });
+  // a row's id comes from its key, so the row cannot take another key in place: this session proved one the row does not name
+  const other = await phone();
+  expect(await preferences(relaySession(fixture.app, device.id, other.spki, serverId))).toEqual({ status: 403, code: "not_listed" });
+});
+
+test.each(["hold", "expired"] as const)("membership: a listed row in state %s is refused not_listed on its next request", async (state) => {
+  const { fixture, device, serverId } = await createListedPc(close => closes.push(close));
+  expect(await preferences(relaySession(fixture.app, device.id, device.publicKey, serverId))).toEqual({ status: 200, code: undefined });
+  fixture.app.stop();
+  const file = join(fixture.stateDir, "account-devices.json");
+  const cached = JSON.parse(readFileSync(file, "utf8"));
+  // an older release's cache holds the row in that state until a whole read replaces it
+  writePrivateState(file, { ...cached, v: 1, devices: cached.devices.map((row: object) => ({ ...row, state, hold_until: null })) });
+  // the account service never answers, so no whole read makes the row live again while the request is made
+  const reopened = relayFixture(false, { stateDir: fixture.stateDir, accountOpensAll: true,
+    accountService: { url: "https://account.test", fetch: () => new Promise<Response>(() => {}) } });
+  closes.unshift(() => reopened.app.stop());
+  expect(reopened.app.context.services.accountRows?.row(device.id)).toMatchObject({ key: device.publicKey, state });
+  expect(await preferences(relaySession(reopened.app, device.id, device.publicKey, serverId))).toEqual({ status: 403, code: "not_listed" });
+});
 
 test("R3: a signed-in account row renames devices on this PC as a paired device does", async () => {
   const { fixture, device, member, serverId } = await createListedPc(close => closes.push(close));

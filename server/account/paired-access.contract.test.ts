@@ -40,18 +40,34 @@ test("paired access: a listed device can reach an SSH machine through the PC", a
 });
 
 test.each([
-  ["/api/auth", 403, "device_key_required"],
-  ["/api/devices/tailnet-nodes/block", 403, "local_required"],
-  ["/api/devices/revoke-all", 403, "local_required"],
-  ["/api/devices/pair/start", 403, "account_required"],
-] as const)("paired access: a listed device reaches the same handler at %s", async (path, status, code) => {
+  ["POST", "/api/auth", 403, "device_key_required"],
+  ["POST", "/api/devices/tailnet-nodes/block", 403, "local_required"],
+  ["POST", "/api/devices/revoke-all", 403, "local_required"],
+  ["POST", "/api/devices/pair/start", 403, "account_required"],
+  ["POST", "/api/alerts/webhook", 400, "method_not_allowed"],
+  ["PUT", "/api/alerts/webhook", 400, "invalid_webhook"],
+  ["DELETE", "/api/alerts/webhook", 204, undefined],
+  ["GET", "/api/machines?verify_source_boot=ssh-remote", 404, "machine_not_found"],
+] as const)("paired access: a listed device gets the same answer to %s %s", async (method, path, status, code) => {
   const { account, paired } = await peers();
   const result = async (link: typeof paired) => {
-    const response = await ask(link, path, { method: "POST", body: {} });
+    const response = await ask(link, path, method === "GET" ? {} : { method, body: {} });
     return { status: response.status, code: response.body.error?.code };
   };
   expect(await result(paired)).toEqual({ status, code });
   expect(await result(account)).toEqual({ status, code });
+});
+
+test("paired access: a listed device opens the machine event stream as a paired device does", async () => {
+  const { account, paired } = await peers();
+  const opened = async (link: typeof paired) => {
+    const response = await link.open("/api/machines/events?compact_agents=1").response;
+    const answer = { status: response.status, type: response.headers.get("content-type") };
+    await response.body?.cancel();
+    return answer;
+  };
+  expect(await opened(paired)).toEqual({ status: 200, type: "text/event-stream" });
+  expect(await opened(account)).toEqual({ status: 200, type: "text/event-stream" });
 });
 
 test("paired access: a listed device receives the same remote roster over /ws", async () => {
