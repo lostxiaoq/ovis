@@ -16,6 +16,8 @@ import { unitHerdrOnly } from "../../../scripts/test-herdr.ts";
 import { encodeOffer } from "../../../shared/relay-offer.ts";
 import { deriveServerId } from "../../../shared/relay-server-proof.ts";
 import { RelayShell, type RelayShellProps } from "../../components/RelayShell.tsx";
+import { usePagePcWorking } from "../../components/PagePcs.tsx";
+import { openPage } from "../page.fixture.ts";
 import { shellAccountActions } from "../account/hostedSignIn.ts";
 import { beginSignIn } from "../account/signin.ts";
 import { memoryAccountStore, newKey, type AccountStore } from "../account/store.ts";
@@ -1476,6 +1478,62 @@ describe("the hosted shell's front page", () => {
       await browser.accountStore.set("last_pc", "b".repeat(32));
       await mountRelayShell(mountFor({ store: deviceStore(await pcs("a".repeat(32), "b".repeat(32))), navigate: (path) => { went.push(path); }, checkPc: async () => ({ kind: "offline", reason: "relay" }) }));
       expect(went).toEqual([`/s/${"b".repeat(32)}/`]);
+    });
+
+    it("a cold tab stays on the list instead of opening each pending saved PC at the launch deadline", async () => {
+      launch();
+      jest.useFakeTimers();
+      const ended = Promise.withResolvers<void>(), went: string[] = [], asked: string[] = [];
+      const mounted = mountRelayShell(mountFor({ store: deviceStore(await pcs("a".repeat(32), "b".repeat(32))), navigate: path => went.push(path),
+        checkPc: async pc => { asked.push(pc.server_id); await ended.promise; return { kind: "offline", reason: "pc" }; } }));
+      await until(() => asked.length === 2, "both saved checks in flight");
+      jest.advanceTimersByTime(8_000);
+      await mounted;
+      expect(last().state).not.toHaveProperty("noneOnline");
+      ended.resolve();
+      await drain();
+      expect(went).toEqual([]);
+      expect(last().state).toMatchObject({ kind: "list", noneOnline: true });
+    });
+
+    it("a cold tab with no relay budget neither probes nor auto-opens a saved PC on kept evidence", async () => {
+      launch();
+      const id = "a".repeat(32), asked: string[] = [], went: string[] = [];
+      localStorage.setItem("ovis-pc-check-opened", JSON.stringify(Array.from({ length: 8 }, (_, i) => [`pc${i}`, Date.now()])));
+      keepFinding(id, { kind: "answered", route: "relay", rttMs: 1 }, null);
+      await mountRelayShell(mountFor({ store: deviceStore(await pcs(id)), navigate: path => went.push(path),
+        checkPc: async pc => { asked.push(pc.server_id); return { kind: "answered", route: "relay", rttMs: 1 }; } }));
+      expect({ asked, went }).toEqual({ asked: [], went: [] });
+      expect(last().state.kind).toBe("list");
+      expect(last().state).not.toHaveProperty("noneOnline");
+    });
+
+    it("a fresh signed-out tab skips the PC whose own page reported a failure before closing, until Check again", async () => {
+      const hung = keyFor(), off = keyFor();
+      const [first, second] = await pcs(hung.server_id, off.server_id);
+      const store = deviceStore([{ ...first!, ...hung }, { ...second!, ...off }]);
+      await browser.accountStore.set("last_pc", hung.server_id);
+      const previous = openPage(`https://app.ovis.sh/s/${hung.server_id}/`);
+      // Two documents of one origin. Only profile storage is shared, not a tab marker, a hook or a live check.
+      Object.defineProperty(previous.window, "localStorage", { configurable: true, value: localStorage });
+      document.head.insertAdjacentHTML("beforeend", '<meta name="ovis-shell" content="relay">');
+      function FailedPc() {
+        const local = { id: "local", state: "error" as const, error: "herdr session.snapshot timed out after 10000ms" };
+        usePagePcWorking([local]);
+        return null;
+      }
+      try { await previous.render(<FailedPc />); } finally { await previous.close(); }
+
+      launch();
+      const went: string[] = [];
+      // The PC has recovered in between. Its probe would answer, but no person asked to retry it yet.
+      await mountRelayShell(mountFor({ store, accountService: SERVICE, accountFetch: directoryOf([]),
+        checkPc: answering([off.server_id]), navigate: path => went.push(path) }));
+      expect(went).toEqual([]);
+      expect(last().state).toMatchObject({ kind: "list", noneOnline: true, account: { kind: "signed-out" } });
+      last().onFindPc?.();
+      await until(() => went.length > 0, "the recovered pairing after the person's Check again");
+      expect(went).toEqual([`/s/${hung.server_id}/`]);
     });
 
     it("goes on to the front page when the PC a launch opened turns out off, and keeps the card for a PC a person opened", async () => {

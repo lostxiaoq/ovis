@@ -186,9 +186,10 @@ export function usePagePcDemand(shown: boolean): void {
  * waits for a roster (NO_ROSTER_MS), it is a failed open, as a tree of it on another page would have found. A session that
  * is only reconnecting says neither.
  */
-export function usePagePcWorking(machines: readonly Pick<Machine, "id" | "state">[], carrierLost = false): void {
+export function usePagePcWorking(machines: readonly (Pick<Machine, "id" | "state"> & Partial<Pick<Machine, "error">>)[], carrierLost = false): void {
   const own = machines.find((machine) => machine.id === "local");
   const word = own === undefined ? undefined : pcRow({ session: pcSession(own) }).word;
+  const reportedFailure = !!own?.error;
   // the page's own connection to its PC is lost: an answer kept of it is no longer what this browser knows (a PC that died
   // reads Unknown or Checking until a check says, never On)
   useEffect(() => {
@@ -200,9 +201,12 @@ export function usePagePcWorking(machines: readonly Pick<Machine, "id" | "state"
     if (serverId === null || carrierLost) return;
     if (word === "on") { forgetOpenFailure(serverId); return; }
     if (word !== "failed") return;
+    // refreshLocal already waited for the snapshot and reported the error shown on the tree.
+    // Leaving now must not cancel that observation along with this component's timer.
+    if (reportedFailure) { keepOpenFailure(serverId, "pc-unresponsive"); return; }
     const failing = setTimeout(() => keepOpenFailure(serverId, "pc-unresponsive"), NO_ROSTER_MS);
     return () => clearTimeout(failing);
-  }, [word, carrierLost]);
+  }, [word, reportedFailure, carrierLost]);
 }
 
 /**
