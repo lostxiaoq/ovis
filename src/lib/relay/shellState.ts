@@ -55,7 +55,6 @@ export function keyMismatch(serverId: string, keys: readonly { key: string; from
 export type RelayFailure = "pc-offline" | "pc-unresponsive" | "relay-unreachable" | "relay-refused" | "needs-update" | "revoked" | "identity-changed" | "code-expired" | "pair-declined" | "pair-unanswered" | "pair-unavailable" | "bad-offer"
   /** the relay closed a pairing device 4403: the PC's relay pass allows no new device sessions (account limits) */
   | "new-devices-refused"
-  | "not-added-yet"
   /**
    * a code that carries the mark stopped before the pairing, so it was not used: no sign-in, the PC could not be listed
    * in the account, or the account service did not take the admission (firstLink.ts AdmissionRefusedError)
@@ -302,12 +301,6 @@ export interface Attempt {
   readonly retriedAccountOpen?: true;
   /** this attempt is the one more try after the PC could have read this device's sign-in from the account (D5) */
   readonly retriedUnseenKey?: true;
-  /**
-   * the person's press on the join sheet of a PC inside its 24 hours in the account started this account sign-in: a
-   * refusal goes on to the join that press asked for, with no second press, and a key the PC does not list is one more
-   * refusal, never a removal
-   */
-  readonly pressed?: true;
   readonly holdRetryMs?: number;
   retryEnrollment?: boolean;
   retriedPending?: boolean;

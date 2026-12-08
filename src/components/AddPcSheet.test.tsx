@@ -461,7 +461,7 @@ describe("the Add-a-PC sheet", () => {
     for (const flow of ["new", "join"] as const) {
       expect(relayFailureText(id, "pair-unavailable", "desk2", null, flow).retry).toBe(true);
       expect(relayFailureText(id, "pair-declined", "desk2", null, flow).retry).toBe(true);
-      for (const failure of ["not-added-yet", "pc-offline", "pc-unresponsive", "relay-unreachable", "needs-update", "revoked", "identity-changed", "code-expired", "bad-offer"] as const) {
+      for (const failure of ["pc-offline", "pc-unresponsive", "relay-unreachable", "needs-update", "revoked", "identity-changed", "code-expired", "bad-offer"] as const) {
         expect(relayFailureText(id, failure, "desk2", "x", flow)).toEqual(relayFailureText(id, failure, "desk2", "x"));
       }
     }

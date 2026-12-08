@@ -731,6 +731,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       const said = await macWord.count() === 0 ? null : await macWord.textContent();
       assert.ok(said === null || said === "Seen recently" || said === "On", `Mac mini's word on My PCs: ${said}`);
       assert.equal(await front(a).getByText("Needs approval").count(), 0, "My PCs never says Needs approval");
+      // This PC has only listed itself, not completed its add: the ordinary digit pairing remains.
       const sheetNew = await joinFromFront(a, "Mac mini", pc2.id, "new");
       await settledSheet(a);
       await capture(a, "sheet-new-1440-dark");
@@ -788,6 +789,15 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await inApp(b);
       assert.equal((await saved(b, pc1.id))?.device_id, provedPhone.device_id, "account sign-in preserved the independent local pairing");
       log9("phone: paired Desk PC locally and signed in, then launched the paired PC");
+
+      // The second signed-in browser has no saved pairing for Mac mini: its row opens with the account key.
+      assert.equal(await saved(b, pc2.id), undefined);
+      await visitPcList(b);
+      await pcLink(b, "Mac mini").click();
+      await inApp(b);
+      assert.equal(new URL(b.url()).pathname, `/s/${pc2.id}/`);
+      assert.equal(new URL(b.url()).hash, "", "account-key open does not follow a pairing offer");
+      assert.equal(await b.locator("[data-add-pc-phase]").count(), 0, "account-key open does not ask to join");
 
       // the signed-in front page (My PCs) at both widths and themes, and the pairing dialog a code typed in its Add a PC's
       // relay tab opens (a code that does not read: no lookup goes out), whose Escape closes it and leaves no sheet entry
