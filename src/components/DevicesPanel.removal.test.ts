@@ -160,7 +160,7 @@ function signedInAccount(options: { readonly fresh?: boolean; readonly signIn?: 
   const signInsAgain: unknown[][] = [];
   signedInHere.mockImplementation(async () => me.session);
   spies.push(spyOn(AccountService.prototype, "session").mockImplementation(async () => me.session));
-  spies.push(spyOn(AccountService.prototype, "registeredDevices").mockImplementation(async () => ({ rows: accountRows({ no: me.key.no!, key: me.key.key.public_spki }), olderRemoval: true })));
+  spies.push(spyOn(AccountService.prototype, "registeredDevices").mockImplementation(async () => ({ rows: accountRows({ no: me.key.no!, key: me.key.key.public_spki }) })));
   spies.push(spyOn(indexedAccountStore, "get").mockImplementation((async (name: string) => name === "signin_key" ? me.key : name === "session" ? me.session : undefined) as typeof indexedAccountStore.get));
   // the fresh sign-in's key, registered with the account as its newest device
   spies.push(spyOn(SignInKey, "signInKey").mockImplementation(async (_store, _service, fresh) => { me = { session: fresh!, key: keyOf(fresh!.sign_in_id!, 7, "k-new") }; return me.key as Key & { no: number }; }));
@@ -244,6 +244,19 @@ it("offers the same Remove action in My devices and handles an old service's rea
     expect(signInsAgain.map((args) => args[2])).toEqual(["remove-older-device"]);
     expect(signers(block)).toEqual([["acct", "k-old", 2, 5], ["acct", "k-old", 2, 7]]);
     expect(dialog()).toBeNull();
+  } finally { keepShellAccount(null); }
+});
+
+it.each(["reauth_required", "older_device_removal_disabled"])("My devices keeps the dialog open with the service's %s message", async (code) => {
+  const { block } = signedInAccount({ fresh: true, signIn: null });
+  spies.push(spyOn(AccountSection, "useSignInAgainHere").mockReturnValue(undefined));
+  block.mockRejectedValue(new AccountServiceError(403, code, "This service refused the removal."));
+  try {
+    await page.render(createElement(SettingsProvider, null, createElement(RegisteredDevices, { account: "acct", pcHere: false, settling: false, legacy: null })));
+    await act(async () => { [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Remove")!.click(); });
+    await act(async () => { confirmButton().click(); });
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toBe("This service refused the removal.");
+    expect(confirmButton().disabled).toBe(false);
   } finally { keepShellAccount(null); }
 });
 

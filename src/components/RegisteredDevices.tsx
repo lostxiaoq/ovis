@@ -30,10 +30,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
   const t = useT();
   const [list, setList] = useState<List>("loading");
   const [asked, setAsked] = useState<{ row: RegisteredDevice; session: AccountSession } | null>(null);
-  const [again, setAgain] = useState<AccountSession | null>(null);
-  const [signing, setSigning] = useState(false);
   const [link, setLink] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
   const reads = useRef(0);
   const lastRead = useRef(0);
   const signInToRemove = useSignInAgainToRemove();
@@ -117,34 +114,18 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
         }
       }
       if (pcHere) void refreshConnectedPcs();
-      setAgain(null);
       setAsked(null);
       if (!row.current) await read();
     } catch (error) {
       if (error === signInFailed) throw error;
       if (error instanceof AccountServiceError) {
-        if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
+        if (error.code === "reauth_required" || error.code === "session_not_fresh" || error.code === "older_device_removal_disabled") throw error;
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
         if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));
-        if (error.code === "target_removed" || error.code === "session_has_key" || error.code === "older_device_removal_disabled") { setAsked(null); await read(); return; }
+        if (error.code === "target_removed" || error.code === "session_has_key") { setAsked(null); await read(); return; }
       }
       throw new Error(t("{name} could not be removed. Try again.", { name: name(row) }));
     }
-  };
-  const signIn = async (session: AccountSession) => {
-    if (signInToRemove === undefined) return;
-    const controller = new AbortController();
-    attempt.current = controller;
-    setSigning(true);
-    setFailed(false);
-    try {
-      const fresh = await signInToRemove(session, setLink, controller.signal);
-      if (fresh === "left") return;
-      if (fresh === null) { setFailed(true); return; }
-      setAgain(null);
-      await read();
-    } catch { setFailed(true); }
-    finally { setSigning(false); setLink(null); }
   };
   const canManage = !!shell || desktopAccount() !== null;
   const canRemove = (row: RegisteredDevice) => typeof list === "object" && list.signerNo !== null &&
@@ -162,7 +143,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
           <span className="account-manage-name">{name(row)}{row.current && <> · {t("This device")}</>}
             <small className="account-device-meta">{[row.os && ACCOUNT_OS_NAMES[row.os], row.lastUse ? t("Last used {date}", { date: row.lastUse }) : t("Last use unknown")].filter(Boolean).join(" · ")}</small>
           </span>
-          {row.current && leaveButton ? leaveButton : canRemove(row) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
+          {row.current && leaveButton ? leaveButton : canRemove(row) && <button type="button" className="btn account-head-btn" onClick={() => setAsked({ row, session: list.session })}>{t("Remove")}</button>}
         </li>)}
     </ul>
     {asked && <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
@@ -170,10 +151,5 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       onClose={() => { attempt.current?.abort(); setAsked(null); }} onConfirm={() => remove(asked.row, asked.session)}>
       {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
     </ConfirmDialog>}
-    {again && <div className="pc-removal-sign-in" role="status">
-      {failed ? t("The sign-in did not finish. Try again.") : signing ? t("Finish signing in in your browser.") : t("To remove an older device, sign in again on this device.")}
-      {!signing && signInToRemove !== undefined && <button className="btn" type="button" onClick={() => void signIn(again)}>{t("Sign in again")}</button>}
-      {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
-    </div>}
   </section>{typeof list === "object" && otherPairings?.(list.rows.filter(canRemove).map(row => row.key))}</>;
 }

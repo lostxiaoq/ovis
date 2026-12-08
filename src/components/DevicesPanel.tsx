@@ -279,7 +279,7 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
    */
   /**
    * Removes `row` from the account with this device's sign-in as stored now. An older account service can still ask
-   * for a fresh sign-in. An account refusal reads in the app's words. A removal called off
+   * for a fresh sign-in. An old policy refusal keeps the service's explanation. A removal called off
    * (the panel went) removes nothing more: "cancelled"; "left": the page left to sign in.
    */
   const removeFromAccount = async (row: RegisteredDevice, failed: Error, signal: AbortSignal): Promise<"blocked" | "left" | "cancelled"> => {
@@ -287,11 +287,11 @@ export function DevicesPanel({ onDevicePaired, auth, onPaired, onRevokedAll, onD
     try { outcome = await blockInAccount(row, { signInAgain: signInToRemove, signal, blocked: setSignInLink }); }
     catch (error) {
       if (error instanceof AccountServiceError) {
-        if (error.code === "reauth_required" || error.code === "session_not_fresh") throw new Error(t("To remove it from your account, sign in again in Settings → Account → Manage account → My devices."));
+        if (error.code === "reauth_required" || error.code === "session_not_fresh" || error.code === "older_device_removal_disabled") throw error;
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
         if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));
         // the account's list as read here is stale (another device removed it, or the service's rules moved): read again
-        if (error.code === "older_device_removal_disabled" || error.code === "unknown_target" || error.code === "signer_not_member") rereadAccount();
+        if (error.code === "unknown_target" || error.code === "signer_not_member") rereadAccount();
       }
       throw failed;
     } finally { setSignInLink(null); }

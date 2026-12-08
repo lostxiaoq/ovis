@@ -17,7 +17,6 @@ import { indexedAccountStore, type AccountSession, type AccountStore, type SignI
 export interface AccountDevices {
   readonly session: AccountSession;
   readonly rows: readonly RegisteredDevice[];
-  readonly olderRemoval: boolean;
   /** null while this sign-in holds no confirmed key of its own that the list names as this device */
   readonly signerNo: number | null;
 }
