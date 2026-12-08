@@ -946,6 +946,44 @@ async function memberSocket(f: Fixture, device: Awaited<ReturnType<typeof relayD
 const remotePairings = (count: number) => (message: { type: string; event?: { type: string; pairings?: unknown[] } }) =>
   message.type === "machine-event" && message.event?.type === "remote-pairings" && message.event.pairings?.length === count;
 
+test.each(["matching number", "wrong number", "PC screen"] as const)("an accountless PC can finish a pending relay comparison by %s", async (answer) => {
+  const f = fixture();
+  const existing = await relayDevice(f);
+  const link = await signedIn(f, existing);
+  const socket = await memberSocket(f, existing);
+  const { p } = await direct(f);
+  await p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_PC]);
+  const waiting = prompts(f, (list) => list.length === 1);
+  const digits = await compare(p);
+  const [request] = await waiting;
+  const listed = await remoteList(link);
+  expect(listed.status).toBe(200);
+  const [card] = listed.body.pairings ?? [];
+  expect(card).toMatchObject({ id: request!.id, intent: "pc", label: "New phone" });
+  expect(card).not.toHaveProperty("digits");
+  expect(card?.choices).toHaveLength(3);
+  expect(new Set(card?.choices).size).toBe(3);
+  expect(card?.choices).toContain(digits);
+  const pushed = await socket.until(remotePairings(1) as never);
+  expect(pushed).toMatchObject({ event: { pairings: [card] } });
+  await confirm(p);
+  if (answer === "PC screen") {
+    expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(true);
+  } else {
+    const picked = answer === "matching number" ? digits : card!.choices.find((choice) => choice !== digits)!;
+    const result = await post(link, "/api/relay/pairing", { id: request!.id, decision: "approve", digits: picked });
+    if (answer === "wrong number") {
+      expect(result.body.error?.code).toBe("wrong_digits");
+      expect(await sessionError(p)).toBe("auth_failed");
+      expect(f.app.context.services.devices.hasKey(p.publicKey)).toBe(false);
+      return;
+    }
+    expect(result.status).toBe(200);
+  }
+  expect((await p.inbox.next()).type).toBe(FrameType.AUTH_OK);
+  expect(f.app.context.services.devices.hasKey(p.publicKey)).toBe(true);
+});
+
 test("a watching account member's machine-event socket hears of no account join", async () => {
   const { f, member } = await accountFixture("watch");
   const socket = await memberSocket(f, member);
