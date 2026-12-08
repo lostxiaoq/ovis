@@ -121,6 +121,10 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
   const stripTab = (): HTMLElement | null => strip.current?.querySelector<HTMLElement>('.tab-strip-item.is-active [role="tab"]')
     ?? strip.current?.querySelector<HTMLElement>('[role="tab"]') ?? null;
   latest.current = { machineId, workspaceId: workspace.workspace_id, tabId: selectedPane.tab_id };
+  // A strip taken off the page (its open pane closed before the close was answered) no longer hears
+  // what opens after it: its last open tab is stale, and acting on it would undo a newer pick.
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const owner = JSON.stringify([machineId, workspace.workspace_id]);
   const draftKey = (tabId: string): string => JSON.stringify([owner, tabId]);
   const renameDrafts = { current: {
@@ -517,7 +521,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
       if (closed.current === focusAfterClose) closed.current = null;
       throw reason;
     } finally { closing.current.delete(key); }
-    if (latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
+    if (!mounted.current || latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
     if (!beside) { focusWorkspaceListToggle(); return; }
     const pane = paneFor(beside);
     if (latest.current.tabId === tab.tab_id && pane) onSelectPane(pane.pane_id);
