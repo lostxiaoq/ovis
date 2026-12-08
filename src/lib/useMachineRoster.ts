@@ -486,7 +486,6 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
         onPaneExited(machine, message, takeNotificationTargetRef);
       }
       if (message.type === "terminals-lost") onTerminalsLost(machine);
-      // C3 pin 1 (#16): herdr's focus selects nothing of a PC new in the account here
       if (message.type === "pane-focused" && followsHerdrFocus({
         enabled: followFocusRef.current, machineId: machine.id, paneId: message.pane_id, selection: selectionRef.current,
         splitOthers: splitShownRef.current ? otherTargets(splitRef.current) : [], linkPending: pendingLink.current !== null,

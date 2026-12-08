@@ -584,7 +584,6 @@ export function App() {
 
   const closeOffered = selectedPane !== null && auth?.role !== "watch" && !guideShown && !paneLocked(selectedPane.pane_id);
   const tabCloseOffered = selectedPane !== null && tabStripMounted && auth?.role !== "watch" && !guideShown;
-  // C3 pin 1 (#16): a PC new in the account here takes no keyboard jump into its sessions, only a tap on one
   // a sidebar row's Rename tab and Close tab: the pick leaves the inbox (useSelectTarget's onPick), and the request waits
   // for the tab row that pick mounts (useRenameRequest keeps a request aimed at the pane being selected). It is aimed at
   // the pane the pick shows: a pick of a zoomed tab's other pane lands on the zoomed one (useSelectedLayout). A picked

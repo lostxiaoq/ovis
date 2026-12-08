@@ -126,9 +126,8 @@ function launchOrder(devices: readonly RelayDevice[], opens: boolean, last: stri
 /**
  * The account's PCs a launch with no saved PC to open may go to, to ask to join one on its own page (approved on that PC
  * or a device already in): those this device has no pairing for, that have a way to join and were seen lately, the one
- * opened last first, then the one seen most recently. The launch asks the first its check does not find off. A PC new in the account (new_until) is asked
- * too (security-triage, #16): the request grants nothing, and its approval opens no session without a tap (App). One
- * with an account-key route is not asked: its sheet waits for a press, which can open by key or request a join.
+ * opened last first, then the one seen most recently. The launch asks the first its check does not find off.
+ * It tries the account-key routes before looking for a PC to ask to join.
  */
 export function accountLaunchPcs(pcs: readonly MyPc[], last: string | null = null): (MyPc & { readonly join: NonNullable<MyPc["join"]> })[] {
   const open = pcs.filter((pc): pc is MyPc & { readonly join: NonNullable<MyPc["join"]> } => !pc.paired && pc.join !== undefined && !accountLaunchOff(pc));
@@ -482,7 +481,8 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     }
     cancelAttempt(); navigate("/");
   };
-  const show = (state: RelayShellState): void => {
+  const show = (screen: RelayShellState, attempt?: Attempt | null): void => {
+    const state = attempt?.accountOpen === undefined ? screen : { ...screen, accountSignIn: true as const };
     shown = state;
     const pcStatus = new Map(sweep.display);
     if (ownOffline !== null && state.kind === "failed" && state.failure === "pc-offline") pcStatus.set(ownOffline.id, ownOffline.finding);
@@ -494,7 +494,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     }
     shell ??= (mount.createRoot ?? createRoot)(mount.container);
     shell.render(createElement(StrictMode, null, createElement(SettingsProvider, null, createElement(RelayShell, {
-      state, scoped, iosTab, wiped, addEntry: !scoped && entryHash === "#add", pcStatus, onCheckPcs: sweep.check, onFindPc: () => findPc(), onPair: confirmed, onRetry: retry, onCancel: cancel, onBack: toFront, onForget: forget, onForgetSaved: forgetSaved,
+      state, scoped, iosTab, wiped, addEntry: !scoped && entryHash === "#add", pcStatus, onCheckPcs: sweep.check, onFindPc: () => void findPc(), onPair: confirmed, onRetry: retry, onCancel: cancel, onBack: toFront, onForget: forget, onForgetSaved: forgetSaved,
       onCheckPc: (id: string) => void (keptOpenFailure(id) ? findPc(id) : sweep.checkOne(id)), onUpdate: updates.update, onMatch: match, onCodeStart: codeStart, onCodeSubmit: codeSubmit, onCodeMatch: codeMatch, onOpenPc: openPc,
       sheetJoin, launchJoin: entry.serverId !== null && launchJoinFor(entry.serverId), onWaitAgain: () => void waitAgain(),
       signedIn: account.state?.kind === "signed-in", onAskAgain: askAgain,
@@ -941,8 +941,8 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     }
     if (last !== attempt) return;
     const name = attempt.offer.name ?? null;
-    if (!wait) { show({ kind: "failed", failure: "not-added-yet", name, detail: null, server_id: attempt.offer.server_id }); return; }
-    show({ kind: "connecting", name, waiting: true, unseenRetryAt: Date.now() + UNSEEN_KEY_RETRY_MS });
+    if (!wait) { show({ kind: "failed", failure: "not-added-yet", name, detail: null, server_id: attempt.offer.server_id }, attempt); return; }
+    show({ kind: "connecting", name, waiting: true, unseenRetryAt: Date.now() + UNSEEN_KEY_RETRY_MS }, attempt);
     unseenWait = attempt;
     holdTimer = setTimeout(() => { unseenWait = null; if (last === attempt) void accountOpenAgain(attempt, tries + 1); }, UNSEEN_KEY_RETRY_MS);
   };
@@ -957,11 +957,11 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
    */
   const accountOpenAgain = async (attempt: Attempt, tries: number): Promise<void> => {
     const serverId = attempt.offer.server_id, name = attempt.offer.name ?? null;
-    show({ kind: "connecting", name });
+    show({ kind: "connecting", name }, attempt);
     const read = await readAccountWithin();
     if (last !== attempt) return;
     const again = read ? accountWayNow(serverId) : null;
-    if (again === null) { show({ kind: "failed", failure: read ? "not-added-yet" : "account-unreachable", name, detail: null, server_id: serverId }); return; }
+    if (again === null) { show({ kind: "failed", failure: read ? "not-added-yet" : "account-unreachable", name, detail: null, server_id: serverId }, attempt); return; }
     await connect({ ...again, unseenTries: tries });
   };
   const failed = async (error: unknown, attempt: Attempt): Promise<void> => {
@@ -1002,7 +1002,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
         await importAdmissions(decisions, attempt.accountOpen.account);
         seen = (await decisions.get("admitted_pcs"))?.[attempt.accountOpen.account]?.includes(endpointOf(attempt.offer)) === true;
       } catch {
-        if (last === attempt) show({ kind: "failed", failure: "account-unreachable", name: attempt.offer.name ?? null, detail: null });
+        if (last === attempt) show({ kind: "failed", failure: "account-unreachable", name: attempt.offer.name ?? null, detail: null, server_id: attempt.offer.server_id }, attempt);
         return;
       }
     }
@@ -1031,7 +1031,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
           });
           return;
         case "wait": {
-          show({ kind: "connecting", name: attempt.offer.name ?? null, waiting: true, ...(step.hold === undefined ? {} : { hold: step.hold }) });
+          show({ kind: "connecting", name: attempt.offer.name ?? null, waiting: true, ...(step.hold === undefined ? {} : { hold: step.hold }) }, attempt);
           const remainingMs = holdWaitMs(step.hold, Date.now()) ?? 0;
           const retryMs = attempt.holdRetryMs ?? HOLD_RETRY_MIN_MS;
           // The refusal closes the channel, so retry in case the PC starts accepting this device.
@@ -1124,7 +1124,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     if (finalFailure !== "pc-offline") ownOffline = null;
     show({ kind: "failed", ...(attempt.paired && attempt.fresh !== true ? {} : { pairing: true as const }),
       ...(attempt.approvalPending ? { keyApproval: attempt.codeTyped ? "typed-code" : "key-link" } as const : {}),
-      failure: finalFailure, name: attempt.offer.name ?? null, detail: null, server_id: attempt.offer.server_id, ...(mismatch ? { mismatch } : {}) });
+      failure: finalFailure, name: attempt.offer.name ?? null, detail: null, server_id: attempt.offer.server_id, ...(mismatch ? { mismatch } : {}) }, attempt);
   };
 
   const observeOwnAssignment = async (attempt: Attempt, controller: AbortController): Promise<void> => {
@@ -1138,7 +1138,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     const id = attempt.offer.server_id;
     ownOffline = { id, finding: { kind: "offline", reason: "pc", at: Date.now() } };
     // The final relay socket still listens for the PC: showing the finding is not a failed handshake.
-    show({ kind: "failed", failure: "pc-offline", name: attempt.offer.name ?? null, detail: null, server_id: id });
+    show({ kind: "failed", failure: "pc-offline", name: attempt.offer.name ?? null, detail: null, server_id: id }, attempt);
   };
 
   const connect = async (attempt: Attempt): Promise<void> => {
@@ -1154,7 +1154,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     ownOffline = null;
     const controller = new AbortController();
     opening = controller;
-    show({ kind: "connecting", name: attempt.offer.name ?? null, ...(attempt.paired && attempt.fresh !== true ? {} : { pairing: true as const }) });
+    show({ kind: "connecting", name: attempt.offer.name ?? null, ...(attempt.paired && attempt.fresh !== true ? {} : { pairing: true as const }) }, attempt);
     let opened: RelayTransport;
     try {
       // a saved pairing signs in with the row its record names: that row is the one this attempt may forget
@@ -1373,7 +1373,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     }
   };
   const updates = createUpdateFlow(mount.shellVersion ?? __APP_VERSION__, {
-    show, failed, reload: mount.reload ?? (() => reloadPage(entry.serverId)),
+    show: (state) => show(state, last), failed, reload: mount.reload ?? (() => reloadPage(entry.serverId)),
     // a marked pairing's first link has not passed: the record a refusal restores is kept in this page only
     holdsReload: (attempt) => markedPairings.has(attempt.offer.server_id),
     accepted: (opened, attempt) => {
@@ -1682,9 +1682,14 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
     show({ kind: "connecting", name: null });
     await account.load(null);
     if (entries !== loaded) return;
-    // If the directory offers no account-key way in, keep the ordinary pairing sheet.
     const joinable = rowToJoin(serverId);
     const fresh = joinable !== undefined && newPcs([joinable], Date.now()).length > 0;
+    // Finish an active invitation before trying to sign in to the added PC. A listing alone has not joined it.
+    if (fresh && joinable.joined !== true) {
+      await joinPc(joinable, { sheet: "new", alone: true, typed: true, pairingFallback: true });
+      return;
+    }
+    // If the directory offers no account-key way in, keep the ordinary pairing sheet.
     const open = accountOpenOf(serverId);
     if (open !== null) {
       await connect(open);

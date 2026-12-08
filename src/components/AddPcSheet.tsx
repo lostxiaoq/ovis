@@ -242,9 +242,7 @@ export function AddPcSheet({ mode, pc, state, onJoin, onPair, onMatch, onRetry, 
   const failureKind = state.kind === "failed" ? state.failure : null;
   // a first join waits on the PC alone: the number and its one line, no steps or subtitle about who else approves
   const waitsOnPc = phase === "approving" && state.kind === "compare" && state.approveOn !== undefined;
-  // an account sign-in has no number to compare: its wait for the PC to read this device's sign-in, and its end, say that alone
-  const accountSignIn = (state.kind === "connecting" && state.unseenRetryAt !== undefined) || (state.kind === "failed" && state.failure === "not-added-yet");
-  const alone = waitsOnPc || accountSignIn;
+  const alone = waitsOnPc || state.accountSignIn === true;
   const stepNumber = activeStepIndex(mode, phase, failureKind) + 1;
   const statuses = addPcSteps(mode, phase, failureKind);
   const steps = alone ? null : (mode === "new" ? [

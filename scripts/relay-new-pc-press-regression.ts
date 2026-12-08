@@ -7,6 +7,10 @@ import { visitPcList } from "./relay-qa-list.ts";
  * routed in for https://account.ovis.sh. Nothing leaves this machine.
  *
  * From the PC's own address, its row in My PCs and a fresh launch, without a Pair press or a join request.
+ *
+ *   bun run build:shell && bun run check run --build -- bun scripts/relay-new-pc-press-regression.ts
+ *
+ * UI_EVIDENCE_DIR=<dir> keeps a screenshot of each screen; without it the checks still run.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";

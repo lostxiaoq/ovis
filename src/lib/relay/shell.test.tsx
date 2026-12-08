@@ -2181,7 +2181,8 @@ describe("the hosted shell's front page", () => {
       if (state.kind !== "empty" || state.account?.kind !== "signed-in") throw new Error("Expected the signed-in PC list");
       expect(state.account.error).not.toBeNull();
       expect(state.account.pcs?.map((pc) => [pc.server_id, pc.accountOpen])).toEqual([[row.server_id, true]]);
-      await last().onFindPc?.();
+      last().onFindPc?.();
+      await until(() => went.length > 0, "the retained account route to open");
       expect({ went, checks, state: last().state.kind }).toEqual({ went: [`/s/${row.server_id}/`], checks: [row.server_id], state: "connecting" });
     });
 

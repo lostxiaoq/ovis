@@ -6,7 +6,7 @@ import { type PcOpenReason, pcOpenability, type PcOpenability, type PcOpenHere }
 import { pcReachability, type PcReachability } from "./pcReachability.ts";
 import type { PcFinding, PcStatus } from "./pcStatus.ts";
 
-type AccountFacts = Partial<Pick<MyPc, "server_id" | "paired" | "offline" | "outdated" | "listed" | "last_seen_at">>;
+type AccountFacts = Partial<Pick<MyPc, "paired" | "offline" | "outdated" | "listed" | "last_seen_at">>;
 
 export interface PcRowFacts {
   readonly pc?: AccountFacts | undefined;

@@ -221,7 +221,7 @@ describe("the Add-a-PC sheet", () => {
     ["waits for the PC to read this device's sign-in", { kind: "connecting", name: "desk2", waiting: true, unseenRetryAt: Date.now() + 65_000 }, "desk2 may not have seen your sign-in yet. Trying again in 65 s.", []],
     ["ends on the PC not having added this device", { kind: "failed", failure: "not-added-yet", name: "desk2", detail: null, server_id: SERVER_ID }, "desk2 has not added this device yet", ["Close", "Try again"]],
   ] as const)("an account sign-in that %s shows that line alone, with no number to compare and no pairing steps", async (_case, state, line, buttons) => {
-    await mount(props("join", pcOf(), state));
+    await mount(props("join", pcOf(), { ...state, accountSignIn: true }));
     expect(all()).toContain(line);
     expect({
       sub: elements(".add-pc-sub").map(text), steps: elements(".add-pc-steps li").length, digits: elements(".relay-shell-digits").length,
