@@ -1,5 +1,5 @@
 /** The + opens a shell tab at once, as herdr's own new tab does. */
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { ArrowLeft, ArrowRight, Bot, ChevronDown, Ellipsis, Folder, FolderInput, Pencil, Plus, Terminal, X } from "lucide-react";
 
 import { flushSync } from "react-dom";
@@ -53,6 +53,12 @@ export interface TabStripProps {
   workspace: WorkspaceInfo;
   selectedPane: PaneInfo;
   onSelectPane: (paneId: string) => void;
+  /**
+   * The user's picks of a pane so far, from anywhere on the page (App's `picks`). A close answered after one opens
+   * nothing: herdr can publish the tab's removal first, the page then takes this strip off and mounts another, and
+   * this strip's last open tab, the closed one, no longer says what is open.
+   */
+  picks?: RefObject<number>;
   onNewTab: () => void;
   onNewTerminal: () => Promise<void>;
   onMoveToWorkspace?: (tabId: string, workspaceId: string) => Promise<void>;
@@ -79,7 +85,7 @@ export const LONG_PRESS_SLOP = 8;
 /** the click a lifted long press still sends is the press's, not a pick; a later one (a key, a mouse) is a pick again */
 export const LONG_PRESS_CLICK_MS = 600;
 
-export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNewTab, onNewTerminal, onMoveToWorkspace, paneActions, panelId = PANE_TABPANEL_ID, splitDrag = false, renameRequest = null, onRenameHandled, closeRequest = null, onCloseHandled, end, inHeader = false, sheet = null, onSheetClose, browserTabs = false, closable = true, phoneRow = false }: TabStripProps) {
+export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, picks, onNewTab, onNewTerminal, onMoveToWorkspace, paneActions, panelId = PANE_TABPANEL_ID, splitDrag = false, renameRequest = null, onRenameHandled, closeRequest = null, onCloseHandled, end, inHeader = false, sheet = null, onSheetClose, browserTabs = false, closable = true, phoneRow = false }: TabStripProps) {
   const t = useT();
   const { settings } = useSettings();
   const machineId = useMachineId();
@@ -121,10 +127,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
   const stripTab = (): HTMLElement | null => strip.current?.querySelector<HTMLElement>('.tab-strip-item.is-active [role="tab"]')
     ?? strip.current?.querySelector<HTMLElement>('[role="tab"]') ?? null;
   latest.current = { machineId, workspaceId: workspace.workspace_id, tabId: selectedPane.tab_id };
-  // A strip taken off the page (its open pane closed before the close was answered) no longer hears
-  // what opens after it: its last open tab is stale, and acting on it would undo a newer pick.
-  const mounted = useRef(false);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const owner = JSON.stringify([machineId, workspace.workspace_id]);
   const draftKey = (tabId: string): string => JSON.stringify([owner, tabId]);
   const renameDrafts = { current: {
@@ -515,16 +517,17 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     // Herdr can publish the removal before the HTTP acknowledgement arrives. The removal
     // commit must already know where the disappearing tab's keyboard focus belongs.
     const focusAfterClose = beside ? { tabId: tab.tab_id, beside: beside.tab_id } : null;
+    const picked = picks?.current;
     if (focusAfterClose) closed.current = focusAfterClose;
     try { await closeTab(tab.tab_id); }
     catch (reason) {
       if (closed.current === focusAfterClose) closed.current = null;
       throw reason;
     } finally { closing.current.delete(key); }
-    if (!mounted.current || latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
+    if (latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
     if (!beside) { focusWorkspaceListToggle(); return; }
     const pane = paneFor(beside);
-    if (latest.current.tabId === tab.tab_id && pane) onSelectPane(pane.pane_id);
+    if (latest.current.tabId === tab.tab_id && picks?.current === picked && pane) onSelectPane(pane.pane_id);
     if (strip.current?.contains(document.activeElement) || document.activeElement === document.body) focusTab(beside.tab_id);
   };
   // every pane of the tab by id, the ones the strip leaves out of its list (a DAG viewer's) included

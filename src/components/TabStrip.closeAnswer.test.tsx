@@ -24,12 +24,15 @@ describe("a tab closed while it is open, answered after the strip moved on", () 
   // herdr's answers to the close requests, held until the test gives them
   let answers: Array<() => void>;
   let picked: string[];
+  // App's count of the user's picks: its selectPane adds one for each
+  let picks: { current: number };
   let onPick: (paneId: string) => void;
 
   beforeEach(() => {
     page = openPage();
     answers = [];
     picked = [];
+    picks = { current: 0 };
     onPick = () => {};
     Object.defineProperties(page.window, {
       matchMedia: { configurable: true, writable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
@@ -56,7 +59,7 @@ describe("a tab closed while it is open, answered after the strip moved on", () 
   });
 
   const draw = (shown: SessionSnapshot | null, open: string) => page.render(shown && createElement(SettingsProvider, null, createElement(AppLayoutContext.Provider, { value: TUI },
-    createElement(TabStrip, { snapshot: shown, workspace: shown.workspaces[0]!, selectedPane: pane(open), onSelectPane: (paneId: string) => { picked.push(paneId); onPick(paneId); }, onNewTab: () => {}, onNewTerminal: async () => {} }))));
+    createElement(TabStrip, { snapshot: shown, workspace: shown.workspaces[0]!, selectedPane: pane(open), onSelectPane: (paneId: string) => { picks.current++; picked.push(paneId); onPick(paneId); }, picks, onNewTab: () => {}, onNewTerminal: async () => {} }))));
   const pressDelete = (tabId: string) => act(async () => {
     const tab = page.one<HTMLButtonElement>(`[data-tab-id="${tabId}"]`);
     tab.focus();
@@ -64,7 +67,7 @@ describe("a tab closed while it is open, answered after the strip moved on", () 
   });
   const nextPick = () => new Promise<string>((resolve) => { onPick = resolve; });
 
-  it("opens the tab beside the closed one once herdr answers", async () => {
+  it("opens the tab after the closed one once herdr answers", async () => {
     await draw(roster(["t1", "t2", "t3", "t4"]), "t3");
     await pressDelete("t3");
     expect(answers).toHaveLength(1);
@@ -73,12 +76,24 @@ describe("a tab closed while it is open, answered after the strip moved on", () 
     expect(picked).toEqual(["t4:p"]);
   });
 
-  it("leaves a newer pick alone when the closed tab's pane left the page before herdr answered", async () => {
+  it("opens it too when herdr published the removal first and the page opened a tab of its own accord", async () => {
     await draw(roster(["t1", "t2", "t3", "t4"]), "t3");
     await pressDelete("t3");
-    // herdr publishes the removal before its answer: the open pane is gone, and the page takes this strip off
+    // the open pane is gone: the page takes this strip off, then opens the tab before (paneAfterClose) with no pick
     await draw(null, "t3");
-    // the page opens a tab again and the user picks the first one; then closes that too
+    await draw(roster(["t1", "t2", "t4"]), "t2");
+    const pick = nextPick();
+    await act(async () => { answers[0]!(); await pick; });
+    expect(picked).toEqual(["t4:p"]);
+  });
+
+  it("leaves the user's newer pick alone when herdr published the removal first", async () => {
+    await draw(roster(["t1", "t2", "t3", "t4"]), "t3");
+    await pressDelete("t3");
+    await draw(null, "t3");
+    await draw(roster(["t1", "t2", "t4"]), "t2");
+    // the user picks the first tab before herdr answers, then closes that one too
+    picks.current++;
     await draw(roster(["t1", "t2", "t4"]), "t1");
     await pressDelete("t1");
     expect(answers).toHaveLength(2);
