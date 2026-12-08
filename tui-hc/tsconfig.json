@@ -1,0 +1,8 @@
+{
+  "extends": "../tui/tsconfig.json",
+  "include": [
+    "**/*.ts",
+    "../tui/**/*.ts",
+    "../shared/ghostty/engine.ts"
+  ]
+}
