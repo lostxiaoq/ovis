@@ -19,9 +19,9 @@ mkdir "$scratch/v0515"
 claude=""
 if [ "${BENCH_WITH_CLAUDE:-1}" = 1 ]; then
   mkdir "$scratch/claude"
-  if (cd "$scratch/claude" && echo '{}' > package.json && bun add @anthropic-ai/claude-code >/dev/null 2>&1); then
-    bin=$(find "$scratch/claude/node_modules/@anthropic-ai/claude-code" -maxdepth 2 \( -name cli.js -o -name claude \) -type f | head -n 1)
-    [ -n "$bin" ] && claude="$bin"
+  if (cd "$scratch/claude" && echo '{}' > package.json && bun add --trust @anthropic-ai/claude-code >/dev/null 2>&1) \
+    && "$scratch/claude/node_modules/.bin/claude" --version >&2; then
+    claude="$scratch/claude/node_modules/.bin/claude"
   fi
   echo "claude code: ${claude:-not installed}" >&2
 fi

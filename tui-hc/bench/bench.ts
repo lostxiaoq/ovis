@@ -6,6 +6,8 @@
  *
  * `:tui` passes `tui` as the entry's first argument (scripts/plugin.ts); the prototype takes none.
  */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { coreFolder, IsolatedCore } from "../../scripts/test-hc.ts";
 import { median, p95, startTerm, tree, usage, type Term } from "./term.ts";
 
@@ -43,6 +45,9 @@ const stats = (values: number[]) => ({ median: round(median(values)), p95: round
 async function withCore<T>(work: (core: IsolatedCore, env: Record<string, string>, root: string) => Promise<T>): Promise<T> {
   const folder = coreFolder();
   const core = new IsolatedCore(hc, folder);
+  // hc holds `hc send` for 60 s after a key typed into the terminal (draft_wait); the scenes type and send in turn
+  mkdirSync(join(folder.env["XDG_CONFIG_HOME"]!, "herdr-core"), { recursive: true });
+  writeFileSync(join(folder.env["XDG_CONFIG_HOME"]!, "herdr-core", "config.toml"), "draft_wait = 0\nnotes = false\n");
   await core.start();
   try {
     for (const [name, space, label, marker] of [["alpha", "ws1", "proj-a", "ALPHA"], ["beta", "ws2", "proj-b", "BETA"]] as const) {
