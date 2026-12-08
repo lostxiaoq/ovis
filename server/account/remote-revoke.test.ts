@@ -227,6 +227,12 @@ describe("remote Revokes reach account rows regardless of age", () => {
     devices.pairRelay(devices.startPairing().code, "Late", shared.spki);
     expect((await applyAccountRecords(devices, [await remove(shared.spki, signer)], SERVER_ID))[0]).toMatchObject({ outcome: "refused", code: "record_invalid" });
     expect(devices.has(early)).toBe(true);
+    // An ordinary pairing that joined before the signer keeps the legacy order rule, with the same code as DELETE.
+    const paired = await key();
+    const ordinary = devices.pairRelay(devices.startPairing().code, "Paired", paired.spki)!.device.id;
+    const later = await member(devices);
+    expect((await applyAccountRecords(devices, [await remove(paired.spki, later)], SERVER_ID))[0]).toMatchObject({ outcome: "refused", code: "older_device" });
+    expect(devices.has(ordinary)).toBe(true);
   });
 
   test("T37: an existing paired member can Revoke a newer pairing and send a signed remove for an older member", async () => {
