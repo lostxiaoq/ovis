@@ -1816,41 +1816,31 @@ async function status(args: readonly string[] = []): Promise<number> {
 
 /** `ovis logout` (apps/cli/plugin-logout.ts runLogout): Revoke all over the local socket, after a typed yes. */
 async function logout(): Promise<number> {
-  const { runLogout } = await import("./plugin-logout.ts");
-  return await withLogoutIo((io) => runLogout({ ...io, label: hostname(), account: async () => {
-    const health = await appHealth();
-    if (health === null) return null;
-    if (serverDoor() !== null || !health.tokenRequired) return await accountOf();
-    // Liveness does not prove who holds the TCP port. Ask the same local socket that will revoke the devices.
-    const reply = await io.send({ act: "account_status" }, 2).catch(() => null);
-    if (typeof reply !== "object" || reply === null || !("account" in reply) || !("members" in reply)) return null;
-    const { account, members } = reply;
-    return (typeof account === "string" || account === null) && typeof members === "number" && Number.isSafeInteger(members) ? { account, members } : null;
-  }, leave: leaveListing }));
-}
-
-/**
- * Takes this PC off `account`'s list at the account service (POST /v1/pcs/{server_id}/leave), by the proof only the PC
- * itself makes (POST /api/account/pc-proof): no sign-in is needed, and for 30 days only the PC's own `ovis login` lists
- * it again. False where it did not happen: a service from before that route, the service off or away.
- */
-async function leaveListing(account: string): Promise<boolean> {
-  const service = accountServiceOrigin(env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE);
-  if (service === null) return false;
-  try {
-    const headers: Record<string, string> = { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: serverOrigin() };
-    if ((env["OVIS_TOKEN"] ?? "") !== "") headers["authorization"] = `Bearer ${env["OVIS_TOKEN"]}`;
-    const proved = await serverFetch("/api/account/pc-proof", { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(15_000) });
-    if (!proved.ok) return false;
-    const proof = await proved.json() as { server_id?: unknown; challenge_id?: unknown; proof?: unknown };
-    if (typeof proof.server_id !== "string" || !/^[0-9a-f]{32}$/.test(proof.server_id) || typeof proof.challenge_id !== "string" || typeof proof.proof !== "string") return false;
-    // never followed: a redirect would carry the proof to another origin
-    const left = await fetch(`${service}/v1/pcs/${proof.server_id}/leave`, {
-      method: "POST", redirect: "error", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({ server_id: proof.server_id, account, challenge_id: proof.challenge_id, proof: proof.proof }),
-    });
-    return left.status === 204;
-  } catch { return false; }
+  const { leaveAccountListing, parseAccountStatusReply, runLogout } = await import("./plugin-logout.ts");
+  return await withLogoutIo((io) => runLogout({
+    ...io,
+    label: hostname(),
+    account: async () => {
+      // Ask the same local recovery socket that will revoke the devices, so a conflicting PORT in plugin
+      // settings can never read one server's status and revoke another (#5608).
+      const reply = await io.send({ act: "account_status" }, 2).catch(() => null);
+      return parseAccountStatusReply(reply);
+    },
+    leave: (account, expectedServerId = null) => leaveAccountListing({
+      account,
+      service: accountServiceOrigin(env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE),
+      expectedServerId,
+      proofFromSocket: () => io.send({ act: "pc_proof" }, 15),
+      proofFromHttp: async () => {
+        const headers: Record<string, string> = { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: serverOrigin() };
+        if ((env["OVIS_TOKEN"] ?? "") !== "") headers["authorization"] = `Bearer ${env["OVIS_TOKEN"]}`;
+        const proved = await serverFetch("/api/account/pc-proof", { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(15_000) });
+        return proved.ok ? await proved.json() : null;
+      },
+      // never followed: a redirect would carry the proof to another origin
+      postLeave: (url, body) => fetch(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15_000), body }),
+    }),
+  }));
 }
 
 async function withLogoutIo(run: (io: Pick<import("./plugin-logout.ts").LogoutIo, "out" | "terminal" | "platform" | "ask" | "send">) => Promise<number>): Promise<number> {

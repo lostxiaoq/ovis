@@ -139,6 +139,7 @@ export type RecoveryAction =
   | { readonly act: "remove"; readonly targets: readonly string[] }
   | { readonly act: "revoke_all" }
   | { readonly act: "account_status" }
+  | { readonly act: "pc_proof" }
   | { readonly act: "lift"; readonly blocks: readonly string[] }
   | { readonly act: "admit"; readonly pending: string; readonly fingerprint: string }
   // adding this PC to its owner's account from another PC over SSH (docs/account.md, "Adding a PC over SSH")
@@ -187,7 +188,7 @@ export function parseRecoveryAction(value: unknown): RecoveryAction {
   const only = (...fields: string[]) => Object.keys(action).every((name) => name === "act" || fields.includes(name));
   const ok = (() => {
     switch (action.act) {
-      case "list": case "revoke_all": case "account_status": case "account_add_inspect": return only();
+      case "list": case "revoke_all": case "account_status": case "pc_proof": case "account_add_inspect": return only();
       case "account_add_take": return only("account", "server_id") && typeof action.account === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(action.account)
         && typeof action.server_id === "string" && HEX32.test(action.server_id);
       case "release": return only("rows") && ids(action.rows, ROW_ID);

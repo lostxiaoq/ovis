@@ -40,11 +40,18 @@ export function openPcAccountSocket(options: { readonly stateDir: string; readon
       throw error;
     }
     switch (action.act) {
-      case "account_status": return { account: devices.account(), members: devices.accountRows().members };
+      case "account_status": {
+        const serverId = relay.currentIdentity()?.server_id;
+        return { account: devices.account(), members: devices.accountRows().members, ...(serverId ? { server_id: serverId } : {}) };
+      }
       case "revoke_all": {
         const removed = devices.revokeAll();
         for (const id of removed) forgetPageMedia({ device: id });
         return { revoked: removed.length };
+      }
+      case "pc_proof": {
+        try { return await accountMailbox.listingProof(); }
+        catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
       }
       case "account_add_inspect": case "account_add_take": {
         const result = action.act === "account_add_inspect" ? accountAdd.inspect() : await accountAdd.take(action.account, action.server_id);
