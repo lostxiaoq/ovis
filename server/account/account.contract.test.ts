@@ -12,7 +12,6 @@ import { bounded, deferred, relayAccountFixture, relayConnection, relayDevice, r
 import { AccountHolds } from "./holds.ts";
 import { registerSnapshotPc } from "./listed-pc.test-helpers.ts";
 import { AccountMailbox, SIGN_IN_PULL_MS, SIGN_IN_PULL_RETRY_MS } from "./mailbox.ts";
-import { AccountIntroductions, INTRODUCTION_TTL_MS } from "./introductions.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../shared/relay-e2ee.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
@@ -889,25 +888,19 @@ test("a pull that fails after the sign-in stopped waiting for it gives the minut
   expect(calls).toBe(2);
 });
 
-function introducedPc(name = "nuc") {
-  const keys = generateKeyPair();
-  return { server_id: deriveServerId(keys.publicKey), server_public_key: exportPublicKey(keys.publicKey), relay: "wss://relay.ovis.sh", name };
-}
-
-test("introductions for a device merge by PC, outlast a restart, and go once they expire", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-introductions-"));
-  try {
-    const path = join(dir, "account-introductions.json");
-    let now = 0;
-    const [nuc, laptop] = [introducedPc(), introducedPc("laptop")];
-    const introductions = new AccountIntroductions(() => now, path);
-    introductions.set("k", [nuc]);
-    introductions.set("k", [laptop, { ...nuc, name: "nuc renamed" }]);
-    now = INTRODUCTION_TTL_MS - 1;
-    expect(new AccountIntroductions(() => now, path).get("k")).toEqual([laptop, { ...nuc, name: "nuc renamed" }]);
-    now = INTRODUCTION_TTL_MS;
-    expect(new AccountIntroductions(() => now, path).get("k")).toBeNull();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+test("a v0.5.15 introduction write acknowledges the paired key without leaving an introduction for it to read", async () => {
+  const f = fixture();
+  const { device, link } = await member(f);
+  const joining = await accountKey();
+  const { publicKey } = generateKeyPair();
+  const body = { key: joining.spki, pcs: [{ server_id: deriveServerId(publicKey), server_public_key: exportPublicKey(publicKey), relay: "wss://relay.ovis.sh", name: "Desk" }] };
+  expect(await post(link, "/api/account/introduce", body)).toMatchObject({ status: 404, body: { error: { code: "introduction_unknown_key" } } });
+  await listedDevice(f, joining, "New phone");
+  const paired = f.app.context.services.devices.pairRelayApproved("New phone", joining.spki, { path: "account", addedBy: device.id });
+  if (!paired) throw new Error("The joined phone has no row");
+  expect((await post(link, "/api/account/introduce", body)).status).toBe(204);
+  const joined = await signedIn(f, { id: paired.device.id, keys: joining.keys, publicKey: joining.spki });
+  expect((await joined.open("/api/account/introduction").response).status).toBe(404);
 });
 
 test("the device list shows account members' account and key to a driving device, and to a watching one nothing of it", async () => {

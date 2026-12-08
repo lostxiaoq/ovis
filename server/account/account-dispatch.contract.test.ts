@@ -101,13 +101,17 @@ test("R1-R10: every mutation registered by dispatch has an action or a proven ha
   }
 });
 
-test("R5, R6, R8: registered relay controls, introductions, the confirm page and the Tailscale controls refuse account-joined callers at their handler guards", async () => {
+test("R5, R6, R8: registered relay controls, the confirm page and the Tailscale controls refuse account-joined callers at their handler guards", async () => {
   const { rows, device, request, ctx } = await listedDispatcher();
   expect(rows.access(device.id)).toEqual({ ok: true });
-  for (const path of [...Object.values(RELAY_CONTROLS), "/api/account/introduce", "/api/account/confirm-page", ...Object.values(TAILSCALE_CONTROLS)]) {
+  for (const path of [...Object.values(RELAY_CONTROLS), "/api/account/confirm-page", ...Object.values(TAILSCALE_CONTROLS)]) {
     const response = await request("POST", path);
     expect(response?.status, path).toBe(403);
-    const code = path === RELAY_CONTROLS.pairing || path === "/api/account/introduce" ? "account_required" : "local_required";
+    const code = path === RELAY_CONTROLS.pairing ? "account_required" : "local_required";
+  const receipt = await request("POST", "/api/account/introduce");
+  expect(receipt?.status).toBe(403);
+  expect(await receipt?.json()).toMatchObject({ error: { code: "account_required" } });
+  expect((await request("GET", "/api/account/introduction"))?.status).toBe(404);
     expect(await response?.json(), path).toMatchObject({ error: { code } });
   }
   const peerPush = await handleRequest(new Request("https://relay.ovis.invalid/api/usage/peer", {
