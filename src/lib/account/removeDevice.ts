@@ -85,7 +85,8 @@ export async function blockAccountDevice(service: AccountService, account: strin
   try { await service.removeRegisteredDevice(record, proof); }
   catch (error) {
     // A retry can find the target already gone even though its PC pairings still exist.
-    if (compromised || !(error instanceof AccountServiceError && error.status === 409 && error.code === "target_removed")) throw error;
+    if (!(error instanceof AccountServiceError && error.status === 409 && error.code === "target_removed")
+      || (compromised && error.reason !== "compromised")) throw error;
   }
 }
 

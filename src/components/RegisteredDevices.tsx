@@ -124,6 +124,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     } catch (error) {
       if (error === signInFailed) throw error;
       if (error instanceof AccountServiceError) {
+        if (compromised && error.status === 409 && error.code === "target_removed") throw new Error(t("{name} was already removed. This request did not mark it as compromised.", { name: name(row) }));
         if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
         if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));

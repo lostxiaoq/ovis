@@ -14,6 +14,7 @@ export const DEVICES_JA: Record<string, string> = {
   "Last use unknown": "使用履歴なし",
   "No registered devices.": "登録済みのデバイスはありません。",
   "This signs the device out. Pairings outside the account stay.": "このデバイスからサインアウトします。アカウント外のペアリングは残ります。",
+  "{name} was already removed. This request did not mark it as compromised.": "{name} はすでに削除されています。今回の操作では侵害されたデバイスとしてマークされませんでした。",
   "Mark as compromised. Also disconnect devices it approved, directly or indirectly.": "侵害されたデバイスとして扱い、このデバイスが承認したデバイスと、それらが承認したデバイスも切断します。",
   "To remove an older device, sign in again on this device.": "先に登録したデバイスを削除するには、このデバイスでもう一度サインインしてください。",
   "Use a Google sign-in that confirms two-step verification to remove an older device.": "先に登録したデバイスを削除するには、2 段階認証を確認できる Google ログインが必要です。",

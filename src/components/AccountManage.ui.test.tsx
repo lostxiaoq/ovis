@@ -184,7 +184,7 @@ describe("Manage account's devices and PCs", () => {
     expect(deviceReads).toBe(0);
   });
 
-  it("signs the additional compromised removal only after the owner selects it", async () => {
+  it.each(["live", "plain", "compromised"])("signs the additional compromised removal only after the owner selects it; prior removal: %s", async prior => {
     compromisedRemoval = true;
     const target = await Store.memoryAccountStore().key();
     registered = [{ no: 1, key: MY_KEY, label: "Desktop", current: true, os: null, lastUse: null },
@@ -194,10 +194,14 @@ describe("Manage account's devices and PCs", () => {
     const sent = Promise.withResolvers<{ id: string; proof: string | undefined }>();
     const post = spyOn(Service.AccountService.prototype, "removeRegisteredDevice").mockImplementation(async (record, proof) => {
       sent.resolve({ id: record.id, proof });
+      if (prior !== "live") throw new Service.AccountServiceError(409, "target_removed", "That device is already removed", null, prior === "compromised" ? prior : null);
       return false;
     });
     try {
       await page.render(<SettingsProvider><AccountManageLists account="acct" pcHere={false} watching={false} /></SettingsProvider>);
+      await act(async () => one(body(), '[data-testid="account-devices"] li:first-child button').click());
+      expect(dialog(body()).querySelector('input[type="checkbox"]')).toBeNull();
+      await act(async () => press(body(), "Cancel"));
       const ask = () => act(async () => one(body(), '[data-testid="account-devices"] li:last-child button').click());
       await ask();
       const box = () => one<HTMLInputElement>(dialog(body()), 'input[type="checkbox"]');
@@ -211,6 +215,8 @@ describe("Manage account's devices and PCs", () => {
       const { id, proof } = await sent.promise;
       const key = await crypto.subtle.importKey("spki", Buffer.from(MY_KEY, "base64url"), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
       expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, Buffer.from(proof!, "base64url"), new TextEncoder().encode(`ovis-compromised-removal/1:${id}`))).toBe(true);
+      if (prior === "plain") expect(textOf(one(dialog(body()), '[role="alert"]'))).toBe("Phone was already removed. This request did not mark it as compromised.");
+      else expect(body().querySelector('[role="alertdialog"]')).toBeNull();
     } finally { post.mockRestore(); keepShellAccount(null); }
   });
 
@@ -272,6 +278,7 @@ describe("Manage account's devices and PCs", () => {
         const phoneRow = [...one(body(), '[data-testid="account-devices"]').querySelectorAll("li")].find((li) => textOf(li).startsWith("Phone"))!;
         await act(async () => { one(phoneRow, "button").click(); });
         expect(textOf(dialog(body()))).toContain("Remove Phone from your account?");
+        expect(dialog(body()).querySelector('input[type="checkbox"]')).toBeNull();
         accountUnavailable = true;
         await tick();
         expect(names()).toEqual(["Desk · This device", "Phone"]);
