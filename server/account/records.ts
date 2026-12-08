@@ -9,7 +9,7 @@ import type { PairedDevice } from "../../shared/protocol.ts";
 import type { Vouch } from "./mailbox.ts";
 
 
-export type RecordRefusal = "record_invalid" | "signature_invalid" | "account_mismatch" | "signer_not_member" | "tombstoned" | "link_not_owner" | "account_unavailable" | "enrolling" | "removal_pending" | "closed" | "older_device";
+export type RecordRefusal = "record_invalid" | "signature_invalid" | "account_mismatch" | "signer_not_member" | "tombstoned" | "link_not_owner" | "account_unavailable" | "enrolling" | "removal_pending" | "closed";
 
 /** What holds an `add` back on this PC (mailbox.ts `gates`, docs/account.md "Enrolling a PC"). */
 export interface AddGates {
@@ -45,7 +45,7 @@ function applyRemove(store: DeviceStore, record: AccountRecord, now: number): Re
   if (store.account() !== record.account && previous === null) return refused("account_mismatch");
   const signer = previous ?? store.accountSigner(record.signer, record.account, leaving);
   if (!signer) return refused("signer_not_member");
-  if (store.opensAll() && !store.removeAuthority(record.signer, record.key, record.account)) return refused("older_device");
+  if (store.opensAll() && !store.removeAuthority(record.signer, record.key, record.account)) return refused("account_mismatch");
   const removed = store.removeAccountKey(record.key, record.account, { id: record.id, issuedAt: record.issued_at,
     by: { device_id: signer.id, label: signer.label }, signed: record }, now);
   return { id: record.id, outcome: removed ? "applied" : "unchanged" };

@@ -5,7 +5,7 @@ import { keepAddPcWaiting } from "../lib/account/addThisPc.ts";
 import { desktopAccount } from "../lib/account/desktop.ts";
 import { shellAccountActions } from "../lib/account/hostedSignIn.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
-import { readAccountDevices, refreshConnectedPcs, removableInAccount, signsInAgainFirst, type AccountDevices } from "../lib/account/removeDevice.ts";
+import { readAccountDevices, refreshConnectedPcs, removableInAccount, type AccountDevices } from "../lib/account/removeDevice.ts";
 import { AccountServiceError, indexedAccountService, sameSignIn, SignedOutError } from "../lib/account/service.ts";
 import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
@@ -147,9 +147,8 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     finally { setSigning(false); setLink(null); }
   };
   const canManage = !!shell || desktopAccount() !== null;
-  // one added before this device goes after a sign-in again, so only where this page can sign in again (as a PC's list)
   const canRemove = (row: RegisteredDevice) => typeof list === "object" && list.signerNo !== null &&
-    (row.current || (removableInAccount(row, list, canManage, settling) && (!signsInAgainFirst(row, list) || signInToRemove !== undefined)));
+    (row.current || removableInAccount(row, list, canManage, settling));
   return <><section className="account-manage-part" aria-label={t("My devices")}>
     <h3 className="account-manage-h">{t("My devices")}</h3>
     <ul className="account-manage-list" data-testid="account-devices">
@@ -166,11 +165,11 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
           {row.current && leaveButton ? leaveButton : canRemove(row) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
         </li>)}
     </ul>
-    {asked && ((first) => <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
-      body={t("This signs the device out. Pairings outside the account stay.")} confirmLabel={first ? t("Sign in again to remove") : t("Remove")}
+    {asked && <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
+      body={t("This signs the device out. Pairings outside the account stay.")} confirmLabel={t("Remove")}
       onClose={() => { attempt.current?.abort(); setAsked(null); }} onConfirm={() => remove(asked.row, asked.session)}>
       {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
-    </ConfirmDialog>)(typeof list === "object" && signsInAgainFirst(asked.row, list) && signInToRemove !== undefined)}
+    </ConfirmDialog>}
     {again && <div className="pc-removal-sign-in" role="status">
       {failed ? t("The sign-in did not finish. Try again.") : signing ? t("Finish signing in in your browser.") : t("To remove an older device, sign in again on this device.")}
       {!signing && signInToRemove !== undefined && <button className="btn" type="button" onClick={() => void signIn(again)}>{t("Sign in again")}</button>}

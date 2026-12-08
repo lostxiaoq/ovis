@@ -329,7 +329,7 @@ export const DEVICES_JA: Record<string, string> = {
   "Remove older sign-ins": "以前のサインインを削除",
   "Remove the older sign-ins of {name}?": "{name} の以前のサインインを削除しますか?",
   "Each is signed out and removed from every PC of your account.": "それぞれサインアウトされ、アカウントのすべてのPCから削除されます。",
-  "{everywhere} of them are signed out and removed from every PC of your account, the others from this PC only: only an older device of your account can remove those from the account.": "うち {everywhere}件はサインアウトされアカウントのすべてのPCから削除され、残りはこのPCからだけ削除されます。残りをアカウントから削除できるのは、より前に登録したデバイスだけです。",
+  "{everywhere} of them are signed out and removed from every PC of your account. The others are removed from this PC only.": "うち {everywhere}件はサインアウトされ、アカウントのすべてのPCから削除されます。残りはこのPCからだけ削除されます。",
   "They are removed from this PC only and stay in your account and on your other PCs: only an older device of your account can remove them from the account.": "このPCからだけ削除され、アカウントと他のPCには残ります。アカウントから削除できるのは、より前に登録したデバイスだけです。",
   "They are removed from this PC only and stay in your account and on your other PCs. To remove them everywhere, open Settings → Account → Manage account on a device signed in to your account.": "このPCからだけ削除され、アカウントと他のPCには残ります。すべての場所から削除するには、アカウントにサインインしたデバイスで 設定 → アカウント → アカウント管理 を開いてください。",
   "Some of the older sign-ins were removed before one could not be.": "以前のサインインの一部を削除したあと、1件を削除できませんでした。",

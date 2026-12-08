@@ -329,7 +329,7 @@ export const DEVICES_KO: Record<string, string> = {
   "Remove older sign-ins": "예전 로그인 지우기",
   "Remove the older sign-ins of {name}?": "{name} 기기의 예전 로그인을 지울까요?",
   "Each is signed out and removed from every PC of your account.": "각각 로그아웃되고 계정의 모든 PC에서 빠집니다.",
-  "{everywhere} of them are signed out and removed from every PC of your account, the others from this PC only: only an older device of your account can remove those from the account.": "그중 {everywhere}개는 로그아웃되고 계정의 모든 PC에서 빠지며, 나머지는 이 PC에서만 빠집니다. 나머지는 더 먼저 등록한 기기만 계정에서 지울 수 있어요.",
+  "{everywhere} of them are signed out and removed from every PC of your account. The others are removed from this PC only.": "그중 {everywhere}개는 로그아웃되고 계정의 모든 PC에서 빠집니다. 나머지는 이 PC에서만 빠집니다.",
   "They are removed from this PC only and stay in your account and on your other PCs: only an older device of your account can remove them from the account.": "이 PC에서만 빠지고 계정과 다른 PC에는 남습니다. 계정에서 지우는 것은 더 먼저 등록한 기기만 할 수 있어요.",
   "They are removed from this PC only and stay in your account and on your other PCs. To remove them everywhere, open Settings → Account → Manage account on a device signed in to your account.": "이 PC에서만 빠지고 계정과 다른 PC에는 남습니다. 모든 곳에서 지우려면 계정에 로그인한 기기에서 설정 → 계정 → 계정 관리를 여세요.",
   "Some of the older sign-ins were removed before one could not be.": "예전 로그인 일부를 지운 뒤 하나를 지우지 못했어요.",

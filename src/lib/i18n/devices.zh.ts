@@ -329,7 +329,7 @@ export const DEVICES_ZH: Record<string, string> = {
   "Remove older sign-ins": "移除旧登录",
   "Remove the older sign-ins of {name}?": "要移除 {name} 的旧登录吗？",
   "Each is signed out and removed from every PC of your account.": "每个都会退出登录，并从你账号的所有电脑中移除。",
-  "{everywhere} of them are signed out and removed from every PC of your account, the others from this PC only: only an older device of your account can remove those from the account.": "其中 {everywhere} 个会退出登录并从你账号的所有电脑中移除，其余只从此电脑移除：只有更早登记的设备才能把它们从账号中移除。",
+  "{everywhere} of them are signed out and removed from every PC of your account. The others are removed from this PC only.": "其中 {everywhere} 个会退出登录并从你账号的所有电脑中移除。其余只会从此电脑移除。",
   "They are removed from this PC only and stay in your account and on your other PCs: only an older device of your account can remove them from the account.": "只会从此电脑移除，仍保留在你的账号和其他电脑中：只有更早登记的设备才能把它们从账号中移除。",
   "They are removed from this PC only and stay in your account and on your other PCs. To remove them everywhere, open Settings → Account → Manage account on a device signed in to your account.": "只会从此电脑移除，仍保留在你的账号和其他电脑中。要从所有地方移除，请在已登录账号的设备上打开 设置 → 账户 → 管理账号。",
   "Some of the older sign-ins were removed before one could not be.": "已移除部分旧登录，但有一个未能移除。",
