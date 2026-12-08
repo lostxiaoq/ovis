@@ -61,6 +61,8 @@ function rememberRelayWinner(winners: Set<string>, serverId: string): void {
 }
 /** Direct carriers tried at once: the apps' plugins open at most two sockets (OvisDirectPlugin MAX_SOCKETS). */
 export const DIRECT_SOCKETS = 2;
+/** The longest a probe waits for the plugin to let a closed socket go, its place taken till then (iOS: up to 5 s). */
+const DIRECT_RELEASE_MS = 5_000;
 const DIRECT_PROBE_EVERY_MS = 5 * 60_000;
 const DIRECT_IDLE_CHECK_MS = 5_000;
 const DIRECT_IDLE_CHECKS = 12;
@@ -89,8 +91,9 @@ export const NETWORK_REPROBE_MIN_MS = 10_000;
  * unsettled for seconds to a minute or more (Wi-Fi joined and not yet the default network, Tailscale reconnecting over
  * it), so the reconnect and the probe right after it often find no direct carrier; without these the relay kept a phone
  * that had just joined the PC's Wi-Fi for five minutes or more. 2 s, then every 5 s for a minute and every 10 s up to
- * three: a carrier that answers again then is used within 10 s, at the cost of a socket or two per probe (one per
- * carrier, and none once one answers). Fixed times, not gaps a probe uses up: a probe run out of turn (the page shown
+ * three: a carrier that answers again then is used within 10 s, at the cost of one socket per carrier the PC names (at
+ * most four, two at a time) per probe, and none once one answers. A probe that runs past the next time (silent carriers,
+ * a plugin slow to let sockets go) is followed by the next one at once, never by a burst of them. Fixed times, not gaps a probe uses up: a probe run out of turn (the page shown
  * again) or one its channel ended moves none of them.
  */
 export const SETTLE_PROBES_AT_MS: readonly number[] = [
@@ -745,17 +748,10 @@ export class RelayTransport implements Transport {
     this.upgradeAbort = ending;
     const current = (): boolean => !this.stopped && this.channel === channel && !ending.signal.aborted;
     void (async () => {
-      let proven = false;
-      for (const direct of carriers) {
-        if (!current()) return;
-        if (await probeDirect(this.offer, direct, socket, DIRECT_BUDGET_MS, ending.signal)) {
-          proven = true;
-          this.relayWinners.delete(this.offer.server_id);
-          this.directCarriers = [direct, ...carriers.filter((other) => other !== direct)];
-          break;
-        }
-      }
-      if (!proven) return;
+      const proven = await this.probeLanes(carriers, socket, ending.signal);
+      if (proven === undefined || !current()) return;
+      this.relayWinners.delete(this.offer.server_id);
+      this.directCarriers = [proven, ...carriers.filter((other) => other !== proven)];
       await this.closeWhenIdle(channel, current, ending.signal);
     })().finally(() => {
       this.upgrading = false;
@@ -765,6 +761,47 @@ export class RelayTransport implements Transport {
       const next = nextDirectProbeAt(this.probedAt, this.settledFrom, this.probeBackoff);
       this.cancelProbe = timers.setTimeout(() => { this.cancelProbe = undefined; this.upgrade(channel); }, Math.max(0, next - timers.now()));
     });
+  }
+
+  /**
+   * Probes the PC's direct `carriers` (upgrade) in two lanes at once, as a reconnect races them (openDirect): its
+   * Tailscale carriers and its LAN ones, one socket each. A lane opens its next socket only once the plugin let the last
+   * one go (its close; DIRECT_RELEASE_MS at most), and a probe that proves a carrier waits for all of its sockets so before
+   * the switch, unless `signal` ends it: silent LAN addresses never hold both of the plugin's sockets while the Tailscale
+   * carrier, or the reconnect a probe earned, waits for one. The first carrier that proves the PC, if any.
+   */
+  private async probeLanes(carriers: readonly string[], socket: (url: string) => RelaySocket, signal: AbortSignal): Promise<string | undefined> {
+    const timers = this.options.clock ?? clock;
+    const found = new AbortController();
+    const ended = AbortSignal.any([signal, found.signal]);
+    const releases: Promise<void>[] = [];
+    const release = (freed: Promise<void>): Promise<void> => new Promise((done) => {
+      if (signal.aborted) { done(); return; }
+      let cancel = (): void => {};
+      const stop = (): void => { cancel(); signal.removeEventListener("abort", stop); done(); };
+      cancel = timers.setTimeout(stop, DIRECT_RELEASE_MS);
+      signal.addEventListener("abort", stop, { once: true });
+      void freed.then(stop);
+    });
+    let proven: string | undefined;
+    const lane = async (queue: readonly string[]): Promise<void> => {
+      for (const [index, direct] of queue.entries()) {
+        if (ended.aborted || this.stopped) return;
+        let opened = false;
+        const freed = deferred();
+        const counted = (url: string): RelaySocket => { opened = true; return untilClosed(socket(url), freed.resolve); };
+        const answered = await probeDirect(this.offer, direct, counted, DIRECT_BUDGET_MS, ended);
+        if (answered && proven === undefined) { proven = direct; found.abort(); }
+        if (!opened) continue;
+        const released = release(freed.promise);
+        releases.push(released);
+        if (answered || index === queue.length - 1) return;
+        await released;
+      }
+    };
+    await Promise.all([carriers.filter((carrier) => isTailnetCarrier(carrier)), carriers.filter((carrier) => !isTailnetCarrier(carrier))].map(lane));
+    if (proven !== undefined) await Promise.all(releases);
+    return proven;
   }
 
   /** Starts a settle window: the next probe of the direct carriers runs at once, then at SETTLE_PROBES_AT_MS. */
