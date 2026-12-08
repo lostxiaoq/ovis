@@ -54,9 +54,10 @@ export interface TabStripProps {
   selectedPane: PaneInfo;
   onSelectPane: (paneId: string) => void;
   /**
-   * The user's picks of a pane so far, from anywhere on the page (App's `picks`). A close answered after one opens
-   * nothing: herdr can publish the tab's removal first, the page then takes this strip off and mounts another, and
-   * this strip's last open tab, the closed one, no longer says what is open.
+   * The user's picks of a pane so far, from anywhere on the page (App's `picks`), for the strip of the page's own
+   * selection: a split view's other halves pick without it. A close answered after one opens nothing: herdr can publish
+   * the tab's removal first, the page then takes this strip off and mounts another, and this strip's last open tab, the
+   * closed one, no longer says what is open.
    */
   picks?: RefObject<number>;
   onNewTab: () => void;
