@@ -144,29 +144,102 @@ describe("ovis logout", () => {
     }
   });
 
-  test.skipIf(process.platform === "win32")("refuses logout after another process rebinds the account during confirmation", async () => {
+  for (const phase of ["confirmation", "revoke"]) test.skipIf(process.platform === "win32")(`refuses logout after another process rebinds the account during ${phase}`, async () => {
     const pc = await pairingPc({ rows: [(await memberRow("acct_1")).row], server: { accountOpensAll: true } });
     try {
       const at = io();
       const send: LogoutIo["send"] = (request, timeoutSeconds) => askRecovery(pc.stateDir, request, timeoutSeconds);
       const status = async () => parseAccountStatusReply(await send({ act: "account_status" }, 2));
+      const move = (): void => {
+        const changed = Bun.spawnSync([process.execPath, "-e", `
+          import { PcAccountState } from "../host/account/pc-binding.ts";
+          const pc = PcAccountState.open(process.argv[1]);
+          pc.rebind(pc.binding().bind_id, { account: "acct_2", listing_id: "b".repeat(32), at: new Date().toISOString() });
+        `, pc.stateDir], { cwd: import.meta.dir });
+        expect(changed.exitCode, changed.stderr.toString()).toBe(0);
+      };
+      if (phase === "revoke") pc.closes.push(pc.devices.onRevokeAll(move));
+      const left: string[] = [];
       const result = await runLogout({
         ...at.value, label: "desk", account: status, send,
-        ask: async () => {
-          const changed = Bun.spawnSync([process.execPath, "-e", `
-            import { PcAccountState } from "../host/account/pc-binding.ts";
-            const pc = PcAccountState.open(process.argv[1]);
-            pc.rebind(pc.binding().bind_id, { account: "acct_2", listing_id: "b".repeat(32), at: new Date().toISOString() });
-          `, pc.stateDir], { cwd: import.meta.dir });
-          expect(changed.exitCode, changed.stderr.toString()).toBe(0);
-          return "yes";
-        },
-        leave: async () => true,
+        ask: async () => { if (phase === "confirmation") move(); return "yes"; },
+        leave: async (name) => { left.push(name); return true; },
       });
-      expect(pc.stored()).toHaveLength(1);
+      if (phase === "confirmation") expect(pc.stored()).toHaveLength(1);
+      expect(left).toEqual([]);
       expect((await status())?.account).toBe("acct_2");
       expect(result).toBe(1);
       expect(at.text()).toContain("changed");
+    } finally { await pc.close(); }
+  });
+
+  test.skipIf(process.platform === "win32")("a replacement PC does no proof work after the confirmed PC revoked", async () => {
+    const account = "acct_1";
+    const pc = await pairingPc({ rows: [(await memberRow(account)).row], server: { accountOpensAll: true } });
+    const other = await pairingPc({ rows: [(await memberRow(account)).row], server: { accountOpensAll: true } });
+    try {
+      const { devices, relay, accountMailbox } = other.app.context.services;
+      const challenges = () => other.account.requests.filter(line => line === "POST /v1/pc/challenge").length;
+      const before = challenges();
+      pc.closes.push(pc.devices.onRevokeAll(() => {
+        const socket = openPcAccountSocket({ stateDir: pc.stateDir, devices, relay, accountMailbox });
+        if (!socket) throw new Error("Could not switch the recovery socket");
+        pc.closes.push(() => socket.stop());
+      }));
+      let out = "";
+      let answered = false;
+      const child = Bun.spawn([process.execPath, "apps/cli/plugin.ts", "logout"], {
+        env: { PATH: process.env["PATH"], HOME: pc.stateDir, OVIS_STATE_DIR: pc.stateDir, HERDR_PLUGIN_CONFIG_DIR: pc.stateDir,
+          OVIS_ACCOUNT_SERVICE_URL: "https://account.test", PORT: String(pc.app.port) },
+        timeout: 6_000, killSignal: "SIGKILL",
+        terminal: { cols: 80, rows: 24, data(terminal, bytes) {
+          out += new TextDecoder().decode(bytes);
+          if (!answered && out.includes("Type yes:")) { answered = true; terminal.write("yes\n"); }
+        } },
+      });
+      try {
+        expect(await child.exited, out).toBe(0);
+        expect(pc.stored()).toHaveLength(0);
+        expect(other.stored()).toHaveLength(1);
+        expect(other.devices.account()).toBe(account);
+        expect(challenges()).toBe(before);
+        expect(out).toContain("Your account may still list this PC");
+      } finally { child.terminal?.close(); }
+    } finally { await other.close(); await pc.close(); }
+  }, 8_000);
+
+  test.skipIf(process.platform === "win32")("a logout proof requires the revoked account and PC, and can be requested only once", async () => {
+    const account = "acct_1";
+    const pc = await pairingPc({ rows: [(await memberRow(account)).row], server: { accountOpensAll: true } });
+    try {
+      const server_id = pc.app.context.services.relay.currentIdentity()!.server_id;
+      const proof = { act: "pc_proof", account, server_id };
+      const challenges = () => pc.account.requests.filter(line => line === "POST /v1/pc/challenge").length;
+      const before = challenges();
+      const send = (fields: object) => askRecovery(pc.stateDir, fields);
+      expect(await send(proof)).toHaveProperty("error");
+      expect(await send({ act: "revoke_all", account, server_id })).toEqual({ revoked: 1 });
+      for (const payload of [{ act: "pc_proof" }, { ...proof, server_id: "bad" }, { ...proof, server_id: "0".repeat(32) }, { ...proof, account: "acct_2" }]) {
+        expect(await send(payload)).toHaveProperty("error");
+      }
+      expect(challenges()).toBe(before);
+      expect(await send(proof)).toMatchObject({ server_id });
+      expect(await send(proof)).toHaveProperty("error");
+      expect(challenges()).toBe(before + 1);
+    } finally { await pc.close(); }
+  });
+
+  test.skipIf(process.platform === "win32")("a logout proof is refused if the PC has joined another account", async () => {
+    const account = "acct_1";
+    const pc = await pairingPc({ rows: [(await memberRow(account)).row], server: { accountOpensAll: true } });
+    try {
+      const server_id = pc.app.context.services.relay.currentIdentity()!.server_id;
+      expect(await askRecovery(pc.stateDir, { act: "revoke_all", account, server_id })).toEqual({ revoked: 1 });
+      pc.devices.bindByService("acct_2");
+      const before = pc.account.requests.length;
+      expect(await askRecovery(pc.stateDir, { act: "pc_proof", account, server_id })).toHaveProperty("error");
+      expect(pc.account.requests).toHaveLength(before);
+      expect(pc.devices.account()).toBe("acct_2");
     } finally { await pc.close(); }
   });
 
@@ -254,7 +327,7 @@ describe("leaveAccountListing", () => {
           account: acct,
           service: "https://account.test",
           expectedServerId,
-          proofFromSocket: () => send({ act: "pc_proof" }, 15),
+          proofFromSocket: () => send({ act: "pc_proof", account: acct, server_id: expectedServerId }, 15),
           postLeave: (url, body) => target.account.fetch(new Request(url, {
             method: "POST", headers: { "content-type": "application/json" }, body,
           })),
