@@ -33,6 +33,7 @@ export function openPcAccountSocket(options: { readonly stateDir: string; readon
       return "refused" in taken ? { refused: taken.refused.message, code: taken.refused.code } : taken;
     },
   };
+  const currentAccount = (): string | null => devices.opensAll() ? devices.standingAccountBinding()?.account ?? null : devices.account();
   const opened = openRecoverySocket({ stateDir, async handle(request) {
     let action;
     try { action = parseRecoveryAction(request); } catch (error) {
@@ -42,9 +43,12 @@ export function openPcAccountSocket(options: { readonly stateDir: string; readon
     switch (action.act) {
       case "account_status": {
         const serverId = relay.currentIdentity()?.server_id;
-        return { account: devices.account(), members: devices.accountRows().members, ...(serverId ? { server_id: serverId } : {}) };
+        return { account: currentAccount(), members: devices.accountRows().members, ...(serverId ? { server_id: serverId } : {}) };
       }
       case "revoke_all": {
+        if (currentAccount() !== action.account || relay.currentIdentity()?.server_id !== action.server_id) {
+          return { error: "The PC or account changed. Run ovis logout again to confirm." };
+        }
         const removed = devices.revokeAll();
         for (const id of removed) forgetPageMedia({ device: id });
         return { revoked: removed.length };

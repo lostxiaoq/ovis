@@ -1826,17 +1826,11 @@ async function logout(): Promise<number> {
       const reply = await io.send({ act: "account_status" }, 2).catch(() => null);
       return parseAccountStatusReply(reply);
     },
-    leave: (account, expectedServerId = null) => leaveAccountListing({
+    leave: (account, expectedServerId) => leaveAccountListing({
       account,
       service: accountServiceOrigin(env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE),
       expectedServerId,
       proofFromSocket: () => io.send({ act: "pc_proof" }, 15),
-      proofFromHttp: async () => {
-        const headers: Record<string, string> = { "content-type": "application/json", "x-herdr-machine": "1", "x-herdr-update": "1", origin: serverOrigin() };
-        if ((env["OVIS_TOKEN"] ?? "") !== "") headers["authorization"] = `Bearer ${env["OVIS_TOKEN"]}`;
-        const proved = await serverFetch("/api/account/pc-proof", { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(15_000) });
-        return proved.ok ? await proved.json() : null;
-      },
       // never followed: a redirect would carry the proof to another origin
       postLeave: (url, body) => fetch(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15_000), body }),
     }),
