@@ -1,9 +1,9 @@
 import { afterEach, expect, it } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HerdrCoreFacts } from "../../../packages/protocol/machines.ts";
-import { chooseRuntime, runtimeLock, runtimeService, runtimeTraces } from "./runtime-choice.ts";
+import { chooseRuntime, detectRuntime, runtimeLock, runtimeService, runtimeTraces } from "./runtime-choice.ts";
 import { readSavedRuntime, restoreRuntime, saveRuntime } from "./runtime-file.ts";
 
 let cleanup = () => {};
@@ -28,7 +28,7 @@ const core = { bin: "/stand-in/herdr-core", version: "0.1.17" };
 
 it("reads the PC's traces from files alone", () => {
   const { home, env, touch, root } = scratch();
-  expect(runtimeTraces({ env, home, platform: "darwin", systemAppDirs: [join(root, "Applications")] })).toEqual({ tuiInstalled: false, tuiRunning: false, appInstalled: false, coreRunning: false });
+  expect(runtimeTraces({ env, home, platform: "darwin", systemAppDirs: [join(root, "Applications")] })).toEqual({ tuiInstalled: false, tuiRunning: false, appInstalled: false, pluginInstalled: false });
   mkdirSync(join(root, "Applications", "Herdr.app"), { recursive: true });
   expect(runtimeTraces({ env, home, platform: "darwin", systemAppDirs: [join(root, "Applications")] }).appInstalled).toBe(true);
   rmSync(join(root, "Applications"), { recursive: true });
@@ -38,8 +38,8 @@ it("reads the PC's traces from files alone", () => {
   touch(join(home, ".config", "herdr", "config.toml"));
   touch(join(home, ".config", "herdr", "herdr.sock"));
   mkdirSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
-  touch(join(root, "run", "herdr-core", "test.sock"));
-  expect(runtimeTraces({ env, home, platform: "linux" })).toEqual({ tuiInstalled: true, tuiRunning: true, appInstalled: true, coreRunning: true });
+  mkdirSync(join(home, ".local", "state", "herdr", "plugins", "devswha.ovis"), { recursive: true });
+  expect(runtimeTraces({ env, home, platform: "linux" })).toEqual({ tuiInstalled: true, tuiRunning: true, appInstalled: true, pluginInstalled: true });
 });
 
 it("reads herdr's traces where herdr keeps them on Windows", () => {
@@ -71,8 +71,6 @@ it("finds a herdr.exe on the Windows Path, whose key Windows spells Path", () =>
 
 it("keeps herdr wherever herdr's TUI left a trace, without looking for hc", async () => {
   const { home, state, env, touch, root } = scratch();
-  mkdirSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
-  touch(join(root, "run", "herdr-core", "test.sock"));
   let looked = 0;
   const find = async () => { looked += 1; return core; };
   for (const trace of [join(home, ".config", "herdr", "config.toml"), join(home, ".local", "bin", "herdr"), join(home, ".config", "herdr", "herdr.sock")]) {
@@ -90,16 +88,27 @@ it("keeps herdr wherever herdr's TUI left a trace, without looking for hc", asyn
   expect(looked).toBe(0);
 });
 
-it("chooses herdr-core on a PC with no TUI, a verified hc and the Herdr app or its running core", async () => {
+it("chooses herdr-core on a Linux or macOS PC with no trace of herdr's TUI where an hc answers, and herdr where none does", async () => {
   const { home, state, env, touch, root } = scratch();
-  let looked = 0;
-  const find = async () => { looked += 1; return core; };
-  expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr" });
-  expect(looked).toBe(0);
-  mkdirSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
-  expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr-core", source: "detected" });
-  expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find: async () => null })).toMatchObject({ runtime: "herdr" });
-  rmSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
+  const find = async () => core;
+  for (const platform of ["linux", "darwin"] as const) {
+    expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform, systemAppDirs: [], find })).toMatchObject({ runtime: "herdr-core", source: "detected" });
+    expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform, systemAppDirs: [], find: async () => null })).toMatchObject({ runtime: "herdr", source: "detected" });
+  }
+  // the Herdr app (macOS's system folder too) runs herdr-core: its core where an hc answers, herdr where none does;
+  // an Ovis that ran as a herdr plugin was a herdr TUI user's and keeps herdr whether or not hc answers
+  const apps = join(root, "Applications");
+  const markers: [string, NodeJS.Platform, "herdr" | "herdr-core"][] = [[join(home, ".local", "share", "herdr-app"), "linux", "herdr-core"],
+    [join(apps, "Herdr.app"), "darwin", "herdr-core"], [join(home, ".local", "share", "ovis", "plugin"), "linux", "herdr"],
+    [join(home, ".local", "state", "herdr", "plugins", "devswha.herdr-web-ui"), "darwin", "herdr"]];
+  for (const [marker, platform, withHc] of markers) {
+    mkdirSync(marker, { recursive: true });
+    for (const [answer, runtime] of [[core, withHc], [null, "herdr"]] as const) {
+      expect({ marker, answer: answer !== null, ...(await chooseRuntime({ stateDir: state, port: 7, env, home, platform, systemAppDirs: [apps], find: async () => answer })) })
+        .toMatchObject({ marker, answer: answer !== null, runtime, source: "detected" });
+    }
+    rmSync(marker, { recursive: true });
+  }
   touch(join(root, "run", "herdr-core", "test.sock"));
   expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr-core", source: "detected" });
 });
@@ -136,6 +145,55 @@ it("takes OVIS_RUNTIME first, then the choice saved in Settings, then the PC's f
   expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr", source: "detected" });
 });
 
+it("keeps a PC an install set up on herdr-core there after herdr's TUI appears, unlocked, until Settings switches it", async () => {
+  const { home, state, env, touch } = scratch();
+  const find = async () => core;
+  // what install.sh saves on a fresh PC it set up on herdr-core: Settings' own choice, which every server reads
+  saveRuntime(state, 7, { runtime: "herdr-core", previous: null });
+  touch(join(home, ".config", "herdr", "config.toml"));
+  expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr-core", source: "saved" });
+  expect(runtimeLock({ ...env, OVIS_MANAGED: "1", OVIS_RUNTIME_SWITCH: "1" }, "linux", undefined, true)).toBeNull();
+  saveRuntime(state, 7, { runtime: "herdr", previous: "herdr-core" });
+  expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find })).toMatchObject({ runtime: "herdr", source: "saved" });
+});
+
+it("saves OVIS_FIRST_RUNTIME as Settings' choice where none is saved, once, and serves it over the PC's traces", async () => {
+  const { home, state, env, touch } = scratch();
+  touch(join(home, ".config", "herdr", "config.toml"));
+  const first = { ...env, OVIS_FIRST_RUNTIME: "herdr-core" };
+  const find = async () => core;
+  expect(await chooseRuntime({ stateDir: state, port: 7, env: first, home, platform: "linux", find })).toMatchObject({ runtime: "herdr-core", source: "saved" });
+  expect(readSavedRuntime(state, 7)).toEqual({ runtime: "herdr-core", previous: null });
+  // a later start with the variable still set changes nothing
+  const file = join(state, "runtime-7.json");
+  const before = statSync(file);
+  expect(await chooseRuntime({ stateDir: state, port: 7, env: first, home, platform: "linux", find })).toMatchObject({ runtime: "herdr-core", source: "saved" });
+  expect(statSync(file).mtimeMs).toBe(before.mtimeMs);
+  expect(statSync(file).ino).toBe(before.ino);
+});
+
+it("leaves a saved choice, OVIS_RUNTIME and an OS that does not serve herdr-core as they are, whatever OVIS_FIRST_RUNTIME says", async () => {
+  const { home, state, env } = scratch();
+  const first = { ...env, OVIS_FIRST_RUNTIME: "herdr-core" };
+  const find = async () => core;
+  saveRuntime(state, 7, { runtime: "herdr", previous: "herdr-core" });
+  expect(await chooseRuntime({ stateDir: state, port: 7, env: first, home, platform: "linux", find })).toMatchObject({ runtime: "herdr", source: "saved" });
+  expect(readSavedRuntime(state, 7)).toEqual({ runtime: "herdr", previous: "herdr-core" });
+  expect(await chooseRuntime({ stateDir: state, port: 8, env: { ...first, OVIS_RUNTIME: "herdr" }, home, platform: "linux", find })).toMatchObject({ runtime: "herdr", source: "env" });
+  expect(readSavedRuntime(state, 8)).toBeNull();
+  expect(await chooseRuntime({ stateDir: state, port: 9, env: first, home, platform: "freebsd", find })).toMatchObject({ runtime: "herdr" });
+  expect(readSavedRuntime(state, 9)).toBeNull();
+});
+
+it("takes no runtime from a setting the installer could write, on Windows or elsewhere", async () => {
+  const { home, state, env, touch } = scratch();
+  touch(join(home, ".config", "herdr", "config.toml"));
+  const start = { ...env, OVIS_DEFAULT_RUNTIME: "herdr-core" };
+  for (const platform of ["linux", "win32"] as const) {
+    expect(await chooseRuntime({ stateDir: state, port: 7, env: start, home, platform, find: async () => core })).toMatchObject({ runtime: "herdr", source: "detected" });
+  }
+});
+
 it("keeps each port's choice to itself, and a failed switch from the PC's facts goes back to the facts", async () => {
   const { home, state, env, touch } = scratch();
   touch(join(home, ".config", "herdr", "config.toml"));
@@ -145,6 +203,84 @@ it("keeps each port's choice to itself, and a failed switch from the PC's facts 
   expect(restoreRuntime(state, 7, "mine")).toBe(true);
   expect(readSavedRuntime(state, 7)).toBeNull();
   expect(await chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find: async () => core })).toMatchObject({ runtime: "herdr", source: "detected" });
+});
+
+it("tells Settings the runtime the PC's facts pick by themselves, whatever the saved choice serves", async () => {
+  const { home, state, env, touch } = scratch();
+  const facts = async (start: Record<string, string>, platform: NodeJS.Platform = "linux") => {
+    const choice = await chooseRuntime({ stateDir: state, port: 7, env: start, home, platform, find: async () => core });
+    // as the server does: a saved choice reads the PC's facts after start
+    const detected = await choice.detected;
+    const service = runtimeService({ stateDir: state, port: 7, serving: choice.runtime, source: choice.source, detected, env: start, core: () => ({ version: core.version, session: "test", running: false }), restart: () => {}, platform, managed: true, systemAppDirs: [] });
+    return service.facts();
+  };
+  // nothing of herdr or the Herdr app on the PC, and an hc that answers
+  expect(await facts(env)).toMatchObject({ serving: "herdr-core", source: "detected", default_runtime: "herdr-core" });
+  // herdr chosen in Settings: herdr-core stays the default
+  saveRuntime(state, 7, { runtime: "herdr", previous: null });
+  expect(await facts(env)).toMatchObject({ serving: "herdr", source: "saved", default_runtime: "herdr-core" });
+  // an Ovis that ran as a herdr plugin: herdr is the default
+  mkdirSync(join(home, ".local", "share", "ovis", "plugin"), { recursive: true });
+  expect(await facts(env)).toMatchObject({ serving: "herdr", source: "saved", default_runtime: "herdr" });
+  rmSync(join(home, ".local", "share", "ovis", "plugin"), { recursive: true });
+  // the Herdr app and its answering hc: herdr-core is the default
+  mkdirSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
+  expect(await facts(env)).toMatchObject({ serving: "herdr", source: "saved", default_runtime: "herdr-core" });
+  rmSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
+  // Windows keeps herdr by itself
+  expect(await facts(env, "win32")).toMatchObject({ source: "saved", default_runtime: "herdr" });
+  // herdr's TUI left a trace: herdr, though herdr-core is chosen in Settings
+  touch(join(home, ".config", "herdr", "config.toml"));
+  saveRuntime(state, 7, { runtime: "herdr-core", previous: "herdr" });
+  expect(await facts(env)).toMatchObject({ serving: "herdr-core", source: "saved", default_runtime: "herdr" });
+});
+
+it("starts on the saved choice without waiting for hc, and names the default only once the PC's facts are read after start", async () => {
+  const { home, state, env } = scratch();
+  // nothing of herdr: the facts ask hc --version, which answers only when the test lets it
+  saveRuntime(state, 7, { runtime: "herdr", previous: null });
+  let answer: (found: typeof core) => void = () => {};
+  const hcAnswers = new Promise<typeof core>((resolve) => { answer = resolve; });
+  let probed: (marker: "probed hc") => void = () => {};
+  const probe = new Promise<"probed hc">((resolve) => { probed = resolve; });
+  const find = () => { probed("probed hc"); return hcAnswers; };
+  const choice = await Promise.race([chooseRuntime({ stateDir: state, port: 7, env, home, platform: "linux", find }), probe]);
+  expect(choice).toMatchObject({ runtime: "herdr", source: "saved" });
+  const detection = detectRuntime({ env, home, platform: "linux", find, traces: runtimeTraces({ env, home, platform: "linux" }) }).then((found) => found.runtime);
+  const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "saved", detected: detection, env, core: () => ({ version: core.version, session: "test", running: false }), restart: () => {}, platform: "linux", managed: true, systemAppDirs: [] });
+  service.up?.();
+  expect(service.facts()).toMatchObject({ serving: "herdr", source: "saved" });
+  expect(service.facts().default_runtime).toBeUndefined();
+  answer(core);
+  await detection;
+  expect(service.facts()).toMatchObject({ serving: "herdr", source: "saved", default_runtime: "herdr-core" });
+});
+
+it("judges the default from the PC as it was before this start, not by the socket the start made", async () => {
+  const { home, env, touch, root } = scratch();
+  const before = runtimeTraces({ env, home, platform: "linux" });
+  // the saved herdr-core's start points HERDR_SOCKET at its own adapter, which then exists
+  const started = { ...env, HERDR_SOCKET: join(root, "run", "adapter.sock") };
+  touch(started.HERDR_SOCKET);
+  expect(runtimeTraces({ env: started, home, platform: "linux" }).tuiRunning).toBe(true);
+  expect(await detectRuntime({ env: started, home, platform: "linux", find: async () => core, traces: before })).toMatchObject({ runtime: "herdr-core" });
+});
+
+it("takes as the default the runtime OVIS_RUNTIME names, which that server never leaves", async () => {
+  const { home, state, env, touch } = scratch();
+  const facts = async (runtime: "herdr" | "herdr-core") => {
+    const start = { ...env, OVIS_RUNTIME: runtime };
+    const choice = await chooseRuntime({ stateDir: state, port: 7, env: start, home, platform: "linux", find: async () => core });
+    const detected = await choice.detected;
+    return runtimeService({ stateDir: state, port: 7, serving: choice.runtime, source: choice.source, detected, env: start, core: () => ({ version: core.version, session: "test", running: false }), restart: () => {}, platform: "linux", managed: true, systemAppDirs: [] }).facts();
+  };
+  // the desktop app's herdr-core on a PC where herdr's TUI left a trace
+  touch(join(home, ".config", "herdr", "config.toml"));
+  expect(await facts("herdr-core")).toMatchObject({ serving: "herdr-core", source: "env", default_runtime: "herdr-core" });
+  // herdr named on a PC whose facts pick herdr-core
+  rmSync(join(home, ".config", "herdr", "config.toml"));
+  mkdirSync(join(home, ".local", "share", "herdr-app"), { recursive: true });
+  expect(await facts("herdr")).toMatchObject({ serving: "herdr", source: "env", default_runtime: "herdr" });
 });
 
 it("takes a launcher that does not say it restarts on a switch for no launcher", () => {
@@ -172,7 +308,7 @@ it("switches only to a runtime the PC has, saves it with the one it replaces, an
   touch(join(home, ".config", "herdr", "config.toml"));
   const restarts: string[] = [];
   let coreFacts: HerdrCoreFacts | undefined = { version: null, session: "test", running: false };
-  const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", env, core: () => coreFacts, restart: (id) => { restarts.push(id); }, platform: "linux", managed: true, systemAppDirs: [] });
+  const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", detected: "herdr", env, core: () => coreFacts, restart: (id) => { restarts.push(id); }, platform: "linux", managed: true, systemAppDirs: [] });
   expect(service.facts()).toMatchObject({ serving: "herdr", switch_to: null, locked: null, tui: { installed: true, running: false } });
   expect(service.request("herdr-core")).toMatchObject({ ok: false, status: 409, code: "runtime_unavailable" });
   expect(service.request("tmux")).toMatchObject({ ok: false, status: 400 });
@@ -195,7 +331,7 @@ it("refuses a switch, and saves nothing, where something else decides the runtim
   touch(join(home, ".config", "herdr", "config.toml"));
   const core = () => ({ version: "0.1.17", session: "test", running: true });
   for (const [options, lock] of [[{ env: { ...env, OVIS_RUNTIME: "herdr" }, managed: true }, "env"], [{ env, managed: false }, "unmanaged"]] as const) {
-    const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", core, restart: () => { throw new Error("no restart"); }, platform: "linux", ...options });
+    const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", detected: "herdr", core, restart: () => { throw new Error("no restart"); }, platform: "linux", ...options });
     expect(service.facts()).toMatchObject({ switch_to: null, locked: lock });
     expect(service.request("herdr-core")).toMatchObject({ ok: false, status: 409, code: "runtime_locked" });
   }
@@ -207,7 +343,7 @@ it("saves no switch over a start the launcher has not taken yet, which it may st
   touch(join(home, ".config", "herdr", "config.toml"));
   let accepted = false;
   const restarts: string[] = [];
-  const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", env, core: () => ({ version: "0.1.17", session: "test", running: true }), restart: (id) => { restarts.push(id); }, platform: "linux", managed: true, systemAppDirs: [], accepted: () => accepted });
+  const service = runtimeService({ stateDir: state, port: 7, serving: "herdr", source: "detected", detected: "herdr", env, core: () => ({ version: "0.1.17", session: "test", running: true }), restart: (id) => { restarts.push(id); }, platform: "linux", managed: true, systemAppDirs: [], accepted: () => accepted });
   expect(service.request("herdr-core")).toMatchObject({ ok: false, status: 409, code: "runtime_switching" });
   expect(readSavedRuntime(state, 7)).toBeNull();
   expect(restarts).toEqual([]);

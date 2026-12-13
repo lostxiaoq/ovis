@@ -1,8 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as herdr from "../../herdr/client.ts";
+import { ovisWriter } from "../../terminal/input-ledger.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { OPENCODE_SKILL_ACCEPT_KEY, OPENCODE_SKILL_ACCEPT_WAIT_MS, OPENCODE_SKILL_ROW_WAIT_MS, skillAccepted, skillRowSelected, skillTokens, typeWithSkills, type SkillAttachIo } from "./opencode-skill-attach.ts";
+import { herdrSkillAttachIo, OPENCODE_SKILL_ACCEPT_KEY, OPENCODE_SKILL_ACCEPT_WAIT_MS, OPENCODE_SKILL_ROW_WAIT_MS, skillAccepted, skillRowSelected, skillTokens, typeWithSkills, type SkillAttachIo } from "./opencode-skill-attach.ts";
 
 const fixture = (width: "narrow" | "wide") => readFileSync(join(import.meta.dir, "../../fixtures", `opencode-autocomplete-2.0.32-skill-${width}.txt`), "utf8");
 /** OpenCode 2.0.32 recorded with its colours: three rows (@effect, @effect-two, effect.ts) with one selected, then accepted or closed */
@@ -463,5 +465,21 @@ describe("typeWithSkills", () => {
     const io = pane(() => fixture("wide"));
     await expect(typeWithSkills("@effect apply it", ["effect"], () => false, io, async () => {})).rejects.toMatchObject({ code: "cancelled" });
     expect(io.writes).toEqual([]);
+  });
+});
+
+describe("herdrSkillAttachIo", () => {
+  afterEach(() => mock.restore());
+
+  it("records each piece and key in the input ledger as the writer that is sending, a queued send's included", async () => {
+    const text = spyOn(herdr, "paneSendText").mockResolvedValue();
+    const keys = spyOn(herdr, "paneSendKeys").mockResolvedValue();
+    const io = herdrSkillAttachIo("w:p1", ovisWriter("pending", "conn-1"));
+    await io.sendText("@effect", () => true);
+    await io.sendKeys([OPENCODE_SKILL_ACCEPT_KEY], () => true);
+    expect([text.mock.calls[0]?.[6], keys.mock.calls[0]?.[6]]).toEqual([
+      expect.objectContaining({ paneId: "w:p1", writer: ovisWriter("pending", "conn-1") }),
+      expect.objectContaining({ paneId: "w:p1", writer: ovisWriter("pending", "conn-1") }),
+    ]);
   });
 });

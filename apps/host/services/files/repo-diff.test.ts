@@ -9,22 +9,20 @@ import type { ApiError, RepoBranchComparison, RepoDiffFileList, RepoDiffFilePatc
 import { DeviceStore } from "../access/devices.ts";
 import { createServer } from "../../index.ts";
 import { REPO_DIFF_CONTEXT_LINES, REPO_DIFF_MAX_FILES, REPO_DIFF_MAX_LIST_BYTES, REPO_DIFF_MAX_PATCH_BYTES, REPO_DIFF_MAX_REFS, repoDiffFile, repoDiffFiles, repoDiffRefs } from "./repo-diff.ts";
-
-process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
-process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+import { testGitEnv } from "../../../../scripts/test-git.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "herdr-repo-diff-")));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 function git(cwd: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { env: testGitEnv(), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
   return result.stdout.toString();
 }
 
 /** `git update-ref --stdin`: many refs made or dropped in one process. */
 function updateRefs(cwd: string, commands: string[]): void {
-  const result = Bun.spawnSync(["git", "-C", cwd, "update-ref", "--stdin"], { stdin: Buffer.from(`${commands.join("\n")}\n`), stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(["git", "-C", cwd, "update-ref", "--stdin"], { env: testGitEnv(), stdin: Buffer.from(`${commands.join("\n")}\n`), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`git update-ref --stdin failed: ${result.stderr.toString()}`);
 }
 
@@ -47,7 +45,7 @@ async function withEnvironment<T>(name: string, value: string, body: () => Promi
     else process.env[name] = inherited;
   }
 }
-const parsed = (patch: string | null) => parsePatchFiles(patch ?? "", undefined, true).flatMap((entry) => entry.files);
+const parsed = (patch: string | null) => parsePatchFiles(patch ?? "", { throwOnError: true }).flatMap((entry) => entry.files);
 
 const UNICODE = "dir with space/ünï 文件.txt";
 
@@ -523,7 +521,7 @@ describe("a branch against a base", () => {
     const h1 = git(repoA, "rev-parse", "HEAD").trim();
 
     const repoB = join(scratch, "symlink-race-b");
-    expect(Bun.spawnSync(["git", "clone", "-q", repoA, repoB]).exitCode).toBe(0);
+    expect(Bun.spawnSync(["git", "clone", "-q", repoA, repoB], { env: testGitEnv() }).exitCode).toBe(0);
     expect(git(repoB, "rev-parse", "HEAD").trim()).toBe(h1);
 
     const link = join(scratch, "symlink-race-link");
@@ -745,7 +743,7 @@ describe("repositories in an unusual state", () => {
     git(root, "checkout", "-q", "main");
     writeFileSync(join(root, "c.txt"), "main\n");
     git(root, "commit", "-q", "-a", "-m", "main");
-    expect(Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-C", root, "merge", "side"], { stdout: "ignore", stderr: "ignore" }).exitCode).toBe(1);
+    expect(Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-C", root, "merge", "side"], { env: testGitEnv(), stdout: "ignore", stderr: "ignore" }).exitCode).toBe(1);
     expect((await repoDiffFiles(root, query())).files).toEqual([{ path: "c.txt", old_path: null, status: "unmerged", additions: null, deletions: null, binary: null, revision: expect.any(String) }]);
     expect(await repoDiffFile(root, query({ path: "c.txt" }))).toMatchObject({ patch: null, unavailable: "unmerged", truncated: false });
   });

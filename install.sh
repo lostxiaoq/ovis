@@ -4,7 +4,9 @@
 #   curl -fsSL https://ovis.sh/install.sh | sh
 #
 # 1. Installs what is missing, for this user only and without sudo: herdr (its own installer, into
-#    ~/.local/bin), and the release's compiled server into ~/.local/share/ovis: ovis-server for this
+#    ~/.local/bin) where herdr or an earlier Ovis plugin is, or the Herdr app with no herdr-core answering, and the
+#    release's compiled server into
+#    ~/.local/share/ovis: ovis-server for this
 #    platform and the built client (ovis-dist.tar.gz), taken only once the release's ovis-server.json
 #    carries a valid signature by the key pinned below (RELEASE_PUBLIC_KEY) and each file has the size
 #    and SHA-256 it names, then made the one that runs by a single rename (install_binary). No Bun or
@@ -42,10 +44,15 @@
 #
 #   curl -fsSL https://ovis.sh/install.sh | sh -s -- --add --account <id>
 #
-# On a PC with herdr-core (hc, the core the Herdr app runs on) and no herdr, steps 1 and 2 are instead:
-# the compiled server alone (from source: Bun, and Ovis in its own checkout, ~/.local/share/ovis/app),
-# started on herdr-core (OVIS_RUNTIME=herdr-core) as a user service that starts again at login
-# (systemd's on Linux, launchd's on macOS).
+# On a PC with no trace of herdr and no earlier Ovis plugin (pick_runtime), steps 1 and 2 are instead:
+# herdr-core (hc), the one already here (the Herdr app's included; the Herdr app with none answering keeps herdr
+# and downloads nothing) or the pinned one (HC_VERSION, checked against its SHA-256) installed into ~/.local/bin,
+# and the compiled server alone (from source: Bun, and Ovis in its own checkout, ~/.local/share/ovis/app), started
+# once by this install and then as a user service that starts again at login (systemd's on Linux, launchd's on
+# macOS; none with --no-service). On supported releases (FIRST_RUNTIME_SINCE on) that first start has the server
+# save herdr-core as Settings > Runtime's choice (OVIS_FIRST_RUNTIME, core_first_start), which Settings changes; an
+# earlier release is told OVIS_RUNTIME=herdr-core, as before. A PC set up on herdr-core by an earlier install stays on
+# it when a herdr trace appears later: the traces are the fresh-install rule.
 #
 #   OVIS_REF=<branch or tag>   install that ref instead of the latest release (a branch: from source)
 #   OVIS_RELEASES_URL=<https:// address or file:// folder>   where releases are downloaded from,
@@ -56,8 +63,8 @@
 #   OVIS_TAILSCALE_HTTPS_PORT=<port>   serve the app on that HTTPS port only, keeping 443 free
 #   OVIS_ADD=1   the same as --add, for where the installer's arguments cannot be given
 #   OVIS_ADD_ACCOUNT=<id>   the same as --account <id>
-#   OVIS_NO_SERVICE=1   the same as --no-service: where herdr is not running, start it once and set up no service or
-#     lingering, so it starts again only when you open it
+#   OVIS_NO_SERVICE=1   the same as --no-service: start herdr (where it is not running) or Ovis on herdr-core once and
+#     set up no service or lingering, so it starts again only when you open it
 set -eu
 
 REPO="ovis-sh/ovis"
@@ -92,6 +99,10 @@ RELEASE_PUBLIC_KEY="C8+dOD0gpFHoy008ZqHO89vXutaLqlt5uWyIh250OiY="
 VECTOR_KEY="PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="
 VECTOR_SIG="kqAJqfDUyrhyDoILX2QlQKKye1QWUD+Ps3YiI+vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA=="
 INSTALL_LOCK_WAIT_SECONDS=600
+# the herdr-core a PC with no herdr gets (hc_pin), the one Ovis's own install pins: apps/host/herdr-core/install.ts HC_RELEASE
+HC_VERSION="0.1.23"
+# the first release whose server saves OVIS_FIRST_RUNTIME as Settings' choice (core_first_start); one before it is told OVIS_RUNTIME
+FIRST_RUNTIME_SINCE="0.5.17"
 
 say() { printf '%s\n' "Ovis: $*"; }
 
@@ -531,7 +542,7 @@ find_add_name() {
 # typed during the minutes of its sign-in would approve the first device that asks: nothing this
 # installer discards before the add starts covers those. The reader that takes a line only when it
 # was typed under the request shown, and approves only with that request's own digits, is `answerOf`
-# (apps/cli/plugin-link.ts), a name only releases with that reader have.
+# (apps/cli/plugin-link-answers.ts), a name only releases with that reader have.
 add_reads_answers() {
   [ "${binary:-0}" != 1 ] || return 0
   grep -qs 'export function answerOf' "${code:-$root}/scripts/plugin-link.ts"
@@ -636,7 +647,7 @@ add_pc() {
   (exec 3<>/dev/tty) 2>/dev/null || return 0
   in_foreground || return 0
   trap ':' INT
-  # what is typed from here on is the add step's own to tell from an answer (apps/cli/plugin-link.ts)
+  # what is typed from here on is the add step's own to tell from an answer (apps/cli/plugin-link-answers.ts)
   if ! discard_typed; then
     trap - INT
     return 0
@@ -1213,15 +1224,17 @@ install_binary() {
   say "installed Ovis $version (ovis-server-$platform, checked against the signed ovis-server.json) in $OVIS_HOME"
 }
 
-# Whether $1 is herdr-core: it exits 0 from `--version` within 5 s and its first line is `hc <version>`.
-# Only `--version` is run: any other hc command starts a core, and other programs are called hc too.
+# Whether $1 is herdr-core: it exits 0 from `--version` within 5 s and its first line is `hc X.Y.Z...`, a full version as
+# the server's hcVersion (apps/host/herdr-core/discovery.ts) takes it. Only `--version` is run: any other hc command
+# starts a core, and other programs are called hc too.
 is_core() {
   [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] || return 1
   # into a file for the same reason as server_arch's
   core_file=$(mktemp 2>/dev/null) || return 1
   core_status=0
   bounded 5 "$1" --version </dev/null >"$core_file" 2>/dev/null || core_status=$?
-  core_answer=$(sed -n '1s/^hc [0-9][0-9]*\.[0-9][0-9.]*.*/yes/p' "$core_file" 2>/dev/null || true)
+  core_answer=no
+  if sed -n 1p "$core_file" 2>/dev/null | grep -Eq '^hc [0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*([[:space:]]|$)'; then core_answer=yes; fi
   rm -f "$core_file"
   [ "$core_status" = 0 ] && [ "$core_answer" = yes ]
 }
@@ -1239,19 +1252,166 @@ saved_setting() {
     | tail -n 1 | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']\$//"
 }
 
+# Where herdr-core gets installed, as the server's usualHcDirs lists it: its own installer, Homebrew, mise, Nix, cargo.
+usual_hc_dirs() {
+  printf '%s\n' "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin "$HOME/.local/share/mise/shims" "$HOME/.nix-profile/bin" \
+    /run/current-system/sw/bin "$HOME/.cargo/bin"
+}
+
+# The hc Ovis would run, as the server's findHc looks for it: the one named or saved, then in the usual folders and in
+# every PATH folder after them, `herdr-core` before `hc` in each, the first that answers (some window managers ship
+# an unrelated `hc`, which a folder later on the PATH does not hide).
 find_core() {
   core=""
-  for core_candidate in "${OVIS_HC_BIN:-}" "$(saved_setting OVIS_HC_BIN)" "$(command -v herdr-core 2>/dev/null || true)" "$(command -v hc 2>/dev/null || true)"; do
+  for core_candidate in "${OVIS_HC_BIN:-}" "$(saved_setting OVIS_HC_BIN)"; do
     if is_core "$core_candidate"; then core=$core_candidate; return 0; fi
   done
-  for core_dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin "$HOME/.local/share/mise/shims" "$HOME/.nix-profile/bin" "$HOME/.cargo/bin"; do
+  core_folders=$(usual_hc_dirs; printf '%s\n' "$PATH" | tr ':' '\n')
+  core_ifs=$IFS
+  IFS='
+'
+  for core_dir in $core_folders; do
+    [ -n "$core_dir" ] || continue
     for core_name in herdr-core hc; do
-      if is_core "$core_dir/$core_name"; then core="$core_dir/$core_name"; return 0; fi
+      if is_core "$core_dir/$core_name"; then IFS=$core_ifs; core="$core_dir/$core_name"; return 0; fi
+    done
+  done
+  IFS=$core_ifs
+  return 1
+}
+
+# Whether a regular file named $1 is in a folder on the PATH: its existence, not whether it runs, as the server reads it.
+on_path() {
+  path_ifs=$IFS
+  IFS=:
+  for path_dir in $PATH; do
+    if [ -n "$path_dir" ] && [ -f "$path_dir/$1" ]; then IFS=$path_ifs; return 0; fi
+  done
+  IFS=$path_ifs
+  return 1
+}
+
+# Whether herdr's TUI left a trace on this PC: the traces the server reads to keep herdr
+# (apps/host/herdr-core/runtime-choice.ts runtimeTraces, tuiInstalled or tuiRunning), a file's existence being one.
+herdr_here() {
+  on_path herdr && return 0
+  [ -f "$HOME/.local/bin/herdr" ] && return 0
+  case "${OVIS_HERDR_BIN:-}" in
+    "") ;;
+    */*) [ -f "$OVIS_HERDR_BIN" ] && return 0 ;;
+    *) on_path "$OVIS_HERDR_BIN" && return 0 ;;
+  esac
+  [ -n "${HERDR_CONFIG_PATH:-}" ] && [ -f "$HERDR_CONFIG_PATH" ] && return 0
+  [ -n "${HERDR_SOCKET:-}" ] && [ -e "$HERDR_SOCKET" ] && return 0
+  [ -n "${HERDR_SOCKET_PATH:-}" ] && [ -e "$HERDR_SOCKET_PATH" ] && return 0
+  for herdr_dir in "${XDG_CONFIG_HOME:-$HOME/.config}/herdr" "$HOME/.config/herdr"; do
+    { [ -f "$herdr_dir/config.toml" ] || [ -e "$herdr_dir/herdr.sock" ]; } && return 0
+    for herdr_sock in "$herdr_dir"/sessions/*/herdr.sock; do
+      [ -e "$herdr_sock" ] && return 0
     done
   done
   return 1
 }
 
+# where macOS keeps apps for every user
+system_apps() { echo /Applications; }
+
+# Whether the Herdr app is installed, where the server looks for it (runtimeTraces, appInstalled).
+herdr_app_here() {
+  for app_dir in "$HOME/.local/share/herdr-app" "$HOME/Applications/Herdr.app" "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app"; do
+    [ -e "$app_dir" ] && return 0
+  done
+  [ "${os:-}" = darwin ] && [ -e "$(system_apps)/Herdr.app" ] && return 0
+  return 1
+}
+
+# Whether Ovis ran here as a herdr plugin (runtimeTraces, pluginInstalled): the compiled plugin's folder, or the state
+# folder herdr keeps for it under either id, which a source plugin has too and which outlives herdr.
+ovis_plugin_here() {
+  [ -e "$OVIS_HOME/plugin" ] && return 0
+  for plugin_id in "$PLUGIN" "$LEGACY_PLUGIN"; do
+    [ -e "${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/$plugin_id" ] && return 0
+  done
+  return 1
+}
+
+# herdr-core's release for this platform, "<archive name> <SHA-256>" (releases.herdr.dev/core/<version>/manifest.json),
+# equal to HC_RELEASE's; nothing (and status 1) where it has no build.
+hc_pin() {
+  case "$platform" in
+    linux-x64) echo "linux-x86_64 c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d" ;;
+    linux-arm64) echo "linux-aarch64 7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d" ;;
+    darwin-x64) echo "macos-x86_64 e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33" ;;
+    darwin-arm64) echo "macos-aarch64 42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09" ;;
+    *) return 1 ;;
+  esac
+}
+
+# herdr-core for a PC with no herdr, as Settings installs it (apps/host/herdr-core/install.ts): the pinned release,
+# checked against its SHA-256, its herdr-core asked --version and linked into BIN_DIR where nothing has that name,
+# and hc linked to it where no hc is. Sets core.
+install_hc() {
+  hc_archive=$(hc_pin | awk '{ print $1 }')
+  hc_sha=$(hc_pin | awk '{ print $2 }')
+  hc_dest="$BIN_DIR/herdr-core"
+  if [ -e "$hc_dest" ] || [ -L "$hc_dest" ]; then
+    fail "$hc_dest is there but does not answer as herdr-core; move it away and run this again, or run it with OVIS_RUNTIME=herdr"
+  fi
+  say "no herdr on this PC, so Ovis runs on herdr-core: installing herdr-core $HC_VERSION into $BIN_DIR"
+  hc_work=$(mktemp -d) || fail "could not make a folder to download herdr-core into"
+  if ! curl -fsSL --max-time 120 "https://releases.herdr.dev/core/$HC_VERSION/herdr-core-$hc_archive.tar.gz" -o "$hc_work/hc.tar.gz"; then
+    rm -rf "$hc_work"
+    fail "could not download herdr-core $HC_VERSION from releases.herdr.dev. Check the connection and run this again, or run it with OVIS_RUNTIME=herdr"
+  fi
+  if [ "$(sha256 "$hc_work/hc.tar.gz")" != "$hc_sha" ]; then
+    rm -rf "$hc_work"
+    fail "the herdr-core download does not match its pinned checksum, so nothing was installed"
+  fi
+  # the member named, nothing else: the archive's other files are its license and notices
+  if ! (cd "$hc_work" && tar -xzf hc.tar.gz herdr-core) </dev/null >/dev/null 2>&1; then
+    rm -rf "$hc_work"
+    fail "the herdr-core download could not be unpacked, so nothing was installed"
+  fi
+  [ -d "$BIN_DIR" ] && hc_bin_was=1 || hc_bin_was=0
+  mkdir -p "$BIN_DIR"
+  # asked only where it will run, beside its place (a temporary folder mounted noexec runs nothing), then linked: never
+  # over one; a folder made for it goes again with a refusal
+  hc_staged="$BIN_DIR/.herdr-core.ovis-$$"
+  cp "$hc_work/herdr-core" "$hc_staged" && chmod 755 "$hc_staged" || { rm -rf "$hc_work" "$hc_staged"; fail "could not copy herdr-core into $BIN_DIR"; }
+  rm -rf "$hc_work"
+  if ! hc_is "$hc_staged"; then
+    rm -f "$hc_staged"
+    [ "$hc_bin_was" = 1 ] || rmdir "$BIN_DIR" 2>/dev/null || true
+    fail "the downloaded herdr-core is not herdr-core $HC_VERSION that runs from $BIN_DIR on this PC, so nothing was installed"
+  fi
+  if ! ln "$hc_staged" "$hc_dest" 2>/dev/null; then
+    rm -f "$hc_staged"
+    fail "another herdr-core appeared in $BIN_DIR, so nothing was installed"
+  fi
+  rm -f "$hc_staged"
+  if [ ! -e "$BIN_DIR/hc" ] && [ ! -L "$BIN_DIR/hc" ] && ! command -v hc >/dev/null 2>&1; then
+    ln -s herdr-core "$BIN_DIR/hc" 2>/dev/null || true
+  fi
+  core=$hc_dest
+}
+
+# Whether $1 is herdr-core HC_VERSION: asked `--version` once, bounded, it exits 0 and its first line is `hc HC_VERSION`.
+hc_is() {
+  [ -n "$1" ] && [ -f "$1" ] && [ -x "$1" ] || return 1
+  hc_answer=$(mktemp) || return 1
+  hc_status=0
+  bounded 5 "$1" --version </dev/null >"$hc_answer" 2>/dev/null || hc_status=$?
+  hc_first=$(sed -n 1p "$hc_answer")
+  rm -f "$hc_answer"
+  [ "$hc_status" = 0 ] || return 1
+  case "$hc_first" in "hc $HC_VERSION" | "hc $HC_VERSION "*) return 0 ;; *) return 1 ;; esac
+}
+
+# The runtime: OVIS_RUNTIME, else herdr-core for an earlier install on it; herdr wherever herdr left a trace or Ovis ran
+# as a herdr plugin, whether or not hc answers; herdr-core where an hc answers (the Herdr app's included); herdr with
+# the Herdr app and no answering hc, whose hc this never installs; and elsewhere on Linux and macOS the pinned
+# herdr-core installed (install_hc). The server picks the same by itself (runtime-choice.ts detectRuntime), except that
+# it installs nothing: where no hc answers it keeps herdr.
 pick_runtime() {
   case "${OVIS_RUNTIME:-}" in
     herdr) runtime=herdr; return 0 ;;
@@ -1259,8 +1419,14 @@ pick_runtime() {
     "")
       if [ -d "$APP_DIR/.git" ] || [ "$(cat "$OVIS_HOME/runtime" 2>/dev/null || true)" = herdr-core ]; then
         runtime=herdr-core
-      elif ! command -v herdr >/dev/null 2>&1 && find_core; then
+      elif herdr_here || ovis_plugin_here; then
+        runtime=herdr
+        return 0
+      elif find_core; then
         runtime=herdr-core
+      elif ! herdr_app_here && hc_pin >/dev/null; then
+        runtime=herdr-core
+        install_hc
       else
         runtime=herdr
         return 0
@@ -1277,23 +1443,31 @@ pick_runtime() {
 
 # The settings file of Ovis on herdr-core (core_dirs), which its service hands apps/cli/plugin.ts as
 # HERDR_PLUGIN_CONFIG_DIR, so a herdr plugin's settings found later are not read in its place; owner-only,
-# as the token in it needs.
+# as the token in it needs. It names the hc found. For a release that saves the first runtime (reads_first_runtime) the
+# runtime is Settings' choice the first start saves, and an OVIS_RUNTIME an earlier install wrote here is left as it
+# is; for one from before, OVIS_RUNTIME=herdr-core in place of any runtime a file named, as before.
 core_settings() {
   core_dirs
   mkdir -p "$settings_dir"
+  [ -e "$settings_dir/env" ] || (umask 077 && : >"$settings_dir/env")
+  settings_lines='OVIS_HC_BIN|HERDR_WEB_HC_BIN'
+  settings_runtime=""
+  reads_first_runtime || { settings_lines='OVIS_RUNTIME|OVIS_HC_BIN|HERDR_WEB_RUNTIME|HERDR_WEB_HC_BIN'; settings_runtime=OVIS_RUNTIME=herdr-core; }
   for settings_file in "$settings_dir/env" "$settings_dir/.env"; do
-    grep -Eqs '^[[:space:]]*(OVIS_RUNTIME|OVIS_HC_BIN|HERDR_WEB_RUNTIME|HERDR_WEB_HC_BIN)[[:space:]]*=' "$settings_file" || continue
-    if grep -Es '^[[:space:]]*(OVIS_RUNTIME|HERDR_WEB_RUNTIME)[[:space:]]*=' "$settings_file" | grep -qv '=[[:space:]]*["'\'']*herdr-core["'\'']*[[:space:]]*$'; then
+    if [ -z "$settings_runtime" ] && grep -Eqs '^[[:space:]]*(OVIS_RUNTIME|HERDR_WEB_RUNTIME)[[:space:]]*=' "$settings_file"; then
+      say "$settings_file names OVIS_RUNTIME, which decides the runtime, so Settings > Runtime cannot change it while it is there"
+    elif [ -n "$settings_runtime" ] && grep -Es '^[[:space:]]*(OVIS_RUNTIME|HERDR_WEB_RUNTIME)[[:space:]]*=' "$settings_file" | grep -qv '=[[:space:]]*["'\'']*herdr-core["'\'']*[[:space:]]*$'; then
       say "$settings_file named another runtime; Ovis runs on herdr-core now"
     fi
+    grep -Eqs "^[[:space:]]*($settings_lines)[[:space:]]*=" "$settings_file" || continue
     # a copy with the file's own mode, then moved over it: an interrupted run leaves the file whole
     cp -p "$settings_file" "$settings_file.new" || fail "could not write $settings_file"
-    grep -Ev '^[[:space:]]*(OVIS_RUNTIME|OVIS_HC_BIN|HERDR_WEB_RUNTIME|HERDR_WEB_HC_BIN)[[:space:]]*=' "$settings_file" >"$settings_file.new" || true
+    grep -Ev "^[[:space:]]*($settings_lines)[[:space:]]*=" "$settings_file" >"$settings_file.new" || true
     mv -f "$settings_file.new" "$settings_file" || fail "could not write $settings_file"
   done
   # a last line without its newline would run into the new one
   if [ -s "$settings_dir/env" ] && [ -n "$(tail -c 1 "$settings_dir/env")" ]; then echo >>"$settings_dir/env"; fi
-  (umask 077 && printf '%s\n' "OVIS_RUNTIME=herdr-core" >>"$settings_dir/env")
+  [ -z "$settings_runtime" ] || (umask 077 && printf '%s\n' "$settings_runtime" >>"$settings_dir/env")
   [ -z "${core:-}" ] || printf '%s\n' "OVIS_HC_BIN=$core" >>"$settings_dir/env"
   for settings_name in HC_SESSION HC_SOCKET; do
     eval "settings_value=\${${settings_name}:-}"
@@ -1301,6 +1475,28 @@ core_settings() {
     ! grep -qs "^[[:space:]]*${settings_name}[[:space:]]*=" "$settings_dir/env" "$settings_dir/.env" || continue
     printf '%s=%s\n' "$settings_name" "$settings_value" >>"$settings_dir/env"
   done
+}
+
+# Whether the Ovis this installs saves OVIS_FIRST_RUNTIME as Settings' choice (runtime-choice.ts firstRuntime): the
+# release downloaded, or the checkout's package.json, against the first release that does.
+reads_first_runtime() {
+  if [ "${binary:-0}" = 1 ]; then
+    first_version=${version:-}
+  else
+    first_version=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${root:-$APP_DIR}/package.json" 2>/dev/null | head -n 1)
+  fi
+  [ -n "$first_version" ] && at_least "$FIRST_RUNTIME_SINCE" "$first_version"
+}
+
+# Ovis's first start on herdr-core, made by this install itself before any service is set up: a server that reads
+# OVIS_FIRST_RUNTIME saves herdr-core as Settings' choice in its own state folder for the port it serves on, where none
+# is saved, so the service's starts after it find the choice. One from before is told OVIS_RUNTIME instead (core_settings).
+core_first_start() {
+  if reads_first_runtime; then
+    (OVIS_FIRST_RUNTIME=herdr-core; export OVIS_FIRST_RUNTIME; "$@" start </dev/null)
+  else
+    "$@" start </dev/null
+  fi
 }
 
 # A value for a plist <string>, with &, < and > as XML entities.
@@ -1322,6 +1518,10 @@ core_service() {
   bun_bin=${1:-$(command -v bun)}
   service_entry=${2:-$APP_DIR/scripts/plugin.ts}
   start_line="HERDR_PLUGIN_CONFIG_DIR=$settings_dir HERDR_PLUGIN_STATE_DIR=$state_dir ${1:-bun} $service_entry start"
+  if [ "${no_service:-0}" = 1 ]; then
+    say "--no-service: Ovis starts now and sets up no service, so after a restart it starts only with: $start_line"
+    return 0
+  fi
   if [ "$os" = darwin ]; then
     agent="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
     mkdir -p "$(dirname "$agent")" "$HOME/Library/Logs/Ovis"
@@ -1712,9 +1912,10 @@ install_core() {
   export_core_settings
   code=$(running_code "$root")
   install_native_helpers "$code"
+  core_started=0
+  core_first_start bun "$root/scripts/plugin.ts" || core_started=1
   core_service
-  bun "$root/scripts/plugin.ts" start </dev/null \
-    || say "Ovis did not start; what it said is above. Start it again with: $start_line"
+  [ "$core_started" = 0 ] || say "Ovis did not start; what it said is above. Start it again with: $start_line"
 }
 
 install_plugin() {
@@ -1871,9 +2072,10 @@ pick_install() {
   esac
 }
 
-# The platform of the binary to install: the machine's, also from a Rosetta shell on an arm64 Mac, where
-# uname -m says x86_64
-binary_platform() {
+# The machine's platform, which the binaries this installs (herdr-core, the compiled server) are for: also from a
+# Rosetta shell on an arm64 Mac, where uname -m says x86_64. Set before the runtime is picked, so hc and the server
+# are for one platform; a source install's helpers follow Bun's arch instead (server_arch).
+native_platform() {
   if [ "$os" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then arch=arm64; fi
   platform="$os-$arch"
 }
@@ -1945,21 +2147,47 @@ install_core_binary() {
   code=$OVIS_HOME
   export_core_settings
   if [ "$binary_changed" = 1 ]; then ovis_cli stop </dev/null >/dev/null 2>&1 || true; fi
-  core_service "$OVIS_HOME/bin/ovis-server" plugin
   [ "$binary_changed" = 0 ] || new_install=1
-  ovis_cli start </dev/null || say "Ovis did not start; what it said is above. Start it again with: $start_line"
+  core_started=0
+  core_first_start ovis_cli || core_started=1
+  core_service "$OVIS_HOME/bin/ovis-server" plugin
+  [ "$core_started" = 0 ] || say "Ovis did not start; what it said is above. Start it again with: $start_line"
+}
+
+# How to put BIN_DIR on the PATH where the shell that ran this has none of it: on herdr for what this run installed
+# there (herdr, Bun), on herdr-core for the ovis command (and hc), which a shell otherwise does not find.
+path_advice() {
+  case ":$original_path:" in *":$BIN_DIR:"*) return 0 ;; esac
+  if [ "$runtime" = herdr-core ]; then
+    path_what="the ovis command is in $BIN_DIR"
+  elif [ -n "$installed_here" ]; then
+    path_what="installed$installed_here into $BIN_DIR"
+  else
+    return 0
+  fi
+  echo
+  if grep -qs '\.local/bin' "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.zprofile" "$HOME/.zshrc"; then
+    if [ "$runtime" = herdr-core ]; then say "$path_what. Open a new terminal, so your shell finds it."; else say "$path_what. Open a new terminal before running herdr, so it finds them."; fi
+    return 0
+  fi
+  say "$path_what, which your shell does not put on its PATH. Add it, for example:"
+  # shellcheck disable=SC2016 # the line to paste, $HOME and $PATH unexpanded
+  printf '    echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.profile\n'
+  # a herdr started here has them on its PATH already
+  if [ "$runtime" = herdr-core ] || [ -n "$herdr_kept" ]; then say "then open a new terminal, so your shell finds them."; else say "and start herdr from a new terminal, so it and the app find them."; fi
 }
 
 usage_help() {
   cat <<EOF
 $USAGE
 
-Installs Ovis for this user (and herdr where it is missing), and leaves it running.
+Installs Ovis for this user, and leaves it running: on herdr where herdr or an earlier Ovis plugin is;
+elsewhere on herdr-core (the Herdr app's, or installed where none is). Settings > Runtime changes it.
 
   --add               end with \`ovis add\`: this PC signs in to your Ovis account, at a terminal you answer at
   --account <id>      your Ovis account's id (ovis status on a PC already in it shows it): the add asks nothing
                       (alone, it means --add)
-  --no-service        where herdr is not running, start it once and set up no service or lingering
+  --no-service        start herdr (where it is not running) or Ovis on herdr-core once, and set up no service
   --help              this text
 
 Where arguments cannot be given, the same as variables: OVIS_ADD=1, OVIS_ADD_ACCOUNT=<id>,
@@ -2004,7 +2232,7 @@ main() {
     aarch64 | arm64) arch=arm64 ;;
     *) fail "runs on x64 and arm64; this is $(uname -m)" ;;
   esac
-  platform="$os-$arch"
+  native_platform
   terminal=0
   [ ! -t 1 ] || terminal=1
   if [ "$os" = linux ] && ldd --version 2>&1 | grep -qi musl; then
@@ -2041,15 +2269,13 @@ main() {
       || fail "needs herdr 0.9.0 or newer; this is ${herdr_version:-unknown}. Update it (https://herdr.dev/docs/install/), restart herdr, and run this again."
   fi
 
-  if [ "$binary" = 1 ]; then
-    binary_platform
-  elif command -v bun >/dev/null 2>&1; then
+  if [ "$binary" = 0 ] && command -v bun >/dev/null 2>&1; then
     bun_version=$(bun --version)
     if ! at_least 1.4.0 "$bun_version"; then
       say "updating Bun $bun_version to the latest"
       bun upgrade </dev/null || fail "could not update Bun $bun_version; update it to 1.4 or newer and run this again"
     fi
-  else
+  elif [ "$binary" = 0 ]; then
     need unzip
     say "installing Bun (https://bun.sh) into ~/.bun"
     curl -fsSL https://bun.sh/install | bash
@@ -2095,24 +2321,7 @@ main() {
   open_app
   add_pc
 
-  case ":$original_path:" in
-    *":$BIN_DIR:"*) ;;
-    *)
-      if [ -z "$installed_here" ] || [ "$runtime" = herdr-core ]; then
-        :
-      elif grep -qs '\.local/bin' "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.zprofile" "$HOME/.zshrc"; then
-        echo
-        say "installed$installed_here into $BIN_DIR. Open a new terminal before running herdr, so it finds them."
-      else
-        echo
-        say "installed$installed_here into $BIN_DIR, which your shell does not put on its PATH. Add it, for example:"
-        # shellcheck disable=SC2016 # the line to paste, $HOME and $PATH unexpanded
-        printf '    echo '\''export PATH="$HOME/.local/bin:$PATH"'\'' >> ~/.profile\n'
-        # a herdr started here has them on its PATH already
-        if [ -n "$herdr_kept" ]; then say "then open a new terminal, so your shell finds them."; else say "and start herdr from a new terminal, so it and the app find them."; fi
-      fi
-      ;;
-  esac
+  path_advice
 
   closing_lines
 

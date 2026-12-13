@@ -22,7 +22,7 @@ import { agentDisplayLabel, formatTokens } from "../lib/compose.ts";
 import { formatElapsed, taskResultMarkdown } from "../lib/omoTasks.ts";
 import { extractCommandExitCode, summarizeTaskBatch, workLogPreview } from "../lib/taskResultSummary.ts";
 import { shouldFoldUserMessage } from "../lib/userMessageFold.ts";
-import { outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomeResultText, type OutcomeState } from "../lib/outcomeChip.ts";
+import { outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomePath, outcomeResultText, type OutcomeState } from "../lib/outcomeChip.ts";
 import type { CommandOutcome, ConversationPart, ConversationTurn, OmoTaskResult } from "../../../../packages/protocol/protocol.ts";
 import { TurnTime } from "./TurnTime.tsx";
 import { currentLocale, useT } from "../lib/i18n.ts";
@@ -186,9 +186,10 @@ export function OutcomeChip({ outcome, actions, snapshot }: { outcome: CommandOu
   const result = recorded !== null && resultShown(recorded) ? null : recorded;
   const command = snapshot !== undefined ? outcome.text.trim().split("\n", 1)[0] ?? "" : "";
   const note = outcomeNote(t, outcome);
+  const path = outcomePath(t, outcome);
   return <div className="chat-outcome" data-outcome-state={chip.state}>
     <div className="chat-outcome-row">
-      <span className="chat-outcome-state" role="status"><Icon aria-hidden="true" />{outcomeLabel(t, chip)}</span>
+      <span className="chat-outcome-state" role="status" {...(path !== null && { title: path })}><Icon aria-hidden="true" />{outcomeLabel(t, chip)}</span>
       {command !== "" && <span className="chat-outcome-command" title={outcome.text}>{command}</span>}
       {action !== null && <button type="button" className="chat-outcome-action" onClick={action}>{chip.action === "answer" ? t("Answer") : t("Open Terminal")}</button>}
     </div>

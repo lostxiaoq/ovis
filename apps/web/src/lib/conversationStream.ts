@@ -16,11 +16,11 @@ export interface LiveStreamOverlay {
   readonly baseLastEndTs?: string;
   readonly text: string;
   readonly thinking: string;
-  readonly textItemId?: string;
-  readonly thinkingItemId?: string;
+  readonly textItemId?: string | undefined;
+  readonly thinkingItemId?: string | undefined;
   readonly settling: boolean;
-  readonly recoverText?: boolean;
-  readonly recoverThinking?: boolean;
+  readonly recoverText?: boolean | undefined;
+  readonly recoverThinking?: boolean | undefined;
 }
 
 function recordedToolSteps(turn: ConversationTurn | undefined): number {
@@ -49,7 +49,7 @@ export function applyConversationDelta(
   context: {
     readonly historyId: string | undefined;
     readonly turnCount: number;
-    readonly lastTurn?: ConversationTurn;
+    readonly lastTurn?: ConversationTurn | undefined;
   },
 ): LiveStreamOverlay | null {
   if (frame.reset === true) {

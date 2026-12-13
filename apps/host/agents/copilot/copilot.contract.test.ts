@@ -8,12 +8,14 @@ import { testConfigHome } from "../../../../scripts/test-herdr.ts";
 import { createServer } from "../../index.ts";
 import * as herdrClient from "../../herdr/client.ts";
 import { herdrRpc, paneProcessInfo, sessionSnapshot, subscribeEvents, type Subscription, workspaceClose, workspaceCreate } from "../../herdr/client.ts";
-import { agentProcesses, forgetTranscriptState, paneConversation, paneTranscript } from "../../panes/conversation.ts";
+import { paneConversation } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
+import { agentProcesses, paneTranscript } from "../../panes/transcript-paths.ts";
 import { CopilotActivity } from "../../panes/copilot-activity.ts";
 import { copilotHandoffSession, copilotProcessSession } from "./copilot-store.ts";
 import * as omo from "../omo/omo.ts";
 import { readCopilotForeground } from "./copilot-foreground.ts";
-import { processEnviron } from "../omo/omo.ts";
+import { processEnviron } from "../../platform/process-env.ts";
 import * as processOwner from "../../platform/process-owner.ts";
 
 const id = "12aa83d8-48bc-41f2-a498-7055c5c44a01";
@@ -266,10 +268,10 @@ const handoffTest = async (initialRegistration: boolean) => {
     const fields = statText.slice(statText.lastIndexOf(") ") + 2).split(" ");
     fields[1] = "1";
     const changedParent = statText.slice(0, statText.lastIndexOf(") ") + 2) + fields.join(" ");
-    function alteredStat(path: fs.PathOrFileDescriptor, options?: { encoding?: null; flag?: string } | null): Buffer<ArrayBuffer>;
-    function alteredStat(path: fs.PathOrFileDescriptor, options: { encoding: BufferEncoding; flag?: string } | BufferEncoding): string;
-    function alteredStat(path: fs.PathOrFileDescriptor, options?: (fs.ObjectEncodingOptions & { flag?: string }) | BufferEncoding | null): Buffer<ArrayBuffer> | string;
-    function alteredStat(path: fs.PathOrFileDescriptor, options?: (fs.ObjectEncodingOptions & { flag?: string }) | BufferEncoding | null): Buffer<ArrayBuffer> | string {
+    function alteredStat(path: fs.PathOrFileDescriptor, options?: { encoding?: null | undefined; flag?: string | undefined } | null): Buffer<ArrayBuffer>;
+    function alteredStat(path: fs.PathOrFileDescriptor, options: { encoding: BufferEncoding; flag?: string | undefined } | BufferEncoding): string;
+    function alteredStat(path: fs.PathOrFileDescriptor, options?: (fs.ObjectEncodingOptions & { flag?: string | undefined }) | BufferEncoding | null): Buffer<ArrayBuffer> | string;
+    function alteredStat(path: fs.PathOrFileDescriptor, options?: (fs.ObjectEncodingOptions & { flag?: string | undefined }) | BufferEncoding | null): Buffer<ArrayBuffer> | string {
       if (path === childStat) return typeof options === "string" || options?.encoding ? changedParent : Buffer.from(changedParent);
       return realRead(path, options);
     }

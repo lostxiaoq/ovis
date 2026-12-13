@@ -181,7 +181,7 @@ describe("the launcher on Windows", () => {
     desktopJson: "C:\\Users\\Ann\\AppData\\Roaming\\Ovis\\desktop.json",
     stateDir: "C:\\Users\\Ann\\AppData\\Roaming\\Ovis 100%\\server",
     configDir: "C:\\Users\\Ann\\AppData\\Roaming\\Ovis\\cli-settings",
-    coreSession: "ovis",
+    coreSession: "default",
     accountService: "https://account-staging.example/?a=1&b=2",
   };
 
@@ -191,13 +191,22 @@ describe("the launcher on Windows", () => {
     const lines = text.split("\r\n");
     expect(lines).toContain(`if exist "${at.desktopJson}" for /f "usebackq tokens=2 delims=:,}" %%p in ("${at.desktopJson}") do if not defined PORT set "PORT=%%p"`);
     expect(lines).toContain('set "OVIS_STATE_DIR=C:\\Users\\Ann\\AppData\\Roaming\\Ovis 100%%\\server"');
-    expect(lines).toContain('set "HC_SESSION=ovis"');
+    expect(lines).toContain('set "HC_SESSION=default"');
     expect(lines).toContain('set "OVIS_DESKTOP_COMMAND=1"');
     expect(lines).toContain(`set "OVIS_DESKTOP_COMMAND_RECORD=${at.desktopJson}"`);
     expect(lines).toContain(`set "HERDR_PLUGIN_CONFIG_DIR=${at.configDir}"`);
     expect(lines).toContain('set "OVIS_ACCOUNT_SERVICE_URL=https://account-staging.example/?a=1&b=2"');
     expect(lines).toContain(`"${at.serverBinary}" plugin %*`);
     expect(launcherText("win32", { ...at, accountService: null })).not.toContain("OVIS_ACCOUNT_SERVICE_URL");
+  });
+
+  it("carries an HC_SESSION override hc takes", () => {
+    expect(launcherText("win32", { ...at, coreSession: "work.2" }).split("\r\n")).toContain('set "HC_SESSION=work.2"');
+  });
+
+  it.each([["a quote", 'a" & calc & "'], ["a line break", "a\r\nexit /b 0"], ["a percent sign", "a%PATH%"], ["a space", "a b"]] as const)("writes no launcher for a session hc would not take (%s), on Windows and elsewhere", (_, session) => {
+    expect(() => launcherText("win32", { ...at, coreSession: session })).toThrow();
+    expect(() => launcherText("linux", { ...at, coreSession: session })).toThrow();
   });
 });
 

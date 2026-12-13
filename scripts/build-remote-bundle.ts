@@ -42,7 +42,7 @@ async function archive(): Promise<void> {
   const sha256 = digest(readFileSync(temporaryArchive));
   renameSync(temporaryArchive, archive);
   const manifest = join(output, `manifest-${platform}.json`);
-  writeFileSync(manifest + ".tmp", JSON.stringify({ version: REMOTE_BUNDLE_VERSION, assets: { [platform]: { url: filename, sha256 } } }, null, 2));
+  writeFileSync(manifest + ".tmp", JSON.stringify({ version: REMOTE_BUNDLE_VERSION, assets: { [platform]: { url: filename, sha256 } }, bridge_channel: true }, null, 2));
   renameSync(manifest + ".tmp", manifest);
   console.log(`${filename} sha256:${sha256}`);
 }
@@ -58,7 +58,7 @@ try {
   if (ptySidecar && !architectures(ptySidecar).includes(want)) throw new Error(`${ptySidecar} has no ${want} code: ${architectures(ptySidecar).join(", ")}`);
   // the bundle's only PTY host: without it no terminal of the PC could attach
   if (!ptySidecar && !windows) throw new Error(`${platform}: set HERDR_BUNDLE_PTY_SIDECAR to the Rust PTY host for it (bun scripts/pty-sidecar.ts build <asset> <dir> builds one, or take ovis-pty-sidecar-<asset> from a release)`);
-  // nothing native on Windows: without a PTY host the server mirrors panes (apps/host/pty/sidecar.ts)
+  // nothing native on Windows: without a PTY host the server mirrors panes (apps/host/herdr/legacy/sidecar.ts)
   await stageServerArtifact({
     platform: serverPlatform, dir: stage,
     ...(ptySidecar ? { ptySidecar: { binary: ptySidecar } } : {}),

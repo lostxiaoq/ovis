@@ -11,7 +11,7 @@ import { type LayoutNode, neighbour, type PaneDirection } from "../../../package
 export interface PaneNode { readonly id: string; readonly name: string; readonly created?: number; readonly agent?: string }
 /** `zoomed`: the pane the tab's zoom shows alone (the layout document's, shared with the browser); none when not zoomed */
 /** `passthrough`: the panes whose right press goes to the program that asked for the mouse (the layout document's) */
-export interface TabNode { readonly id: string; readonly name: string; readonly panes: readonly PaneNode[]; readonly root?: LayoutNode; readonly zoomed?: string; readonly passthrough?: readonly string[] }
+export interface TabNode { readonly id: string; readonly name: string; readonly panes: readonly PaneNode[]; readonly root?: LayoutNode | undefined; readonly zoomed?: string; readonly passthrough?: readonly string[] }
 /**
  * `branch`: the workspace works in a git checkout (its branch row); `parent`: a linked worktree's workspace grouped under its
  * repository's workspace; `group`: a repository's workspace with worktree workspaces under it, and whether it is folded

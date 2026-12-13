@@ -1,5 +1,6 @@
-import type { PaneLayoutRect, PaneLayoutSplit } from "../protocol/herdr-api.generated.ts";
-import { isRecord } from "./snapshot.ts";
+import type { PaneLayoutRect, PaneLayoutSplit } from "../protocol/runtime-api.ts";
+import { isRecord } from "./record.ts";
+import { AdapterError } from "./errors.ts";
 
 /**
  * Which tab a terminal is in stays in its `herdr.space` and `herdr.tab` labels, so a Herdr app
@@ -21,7 +22,7 @@ export type LayoutNode = { leaf: string } | { split: SplitDirection; ratio: numb
  * terminal screen's menu (herdr's "Send right-clicks to pane"); absent when none. The browser reads nothing of it. The
  * setting is the pane's: `reconcile` lists it under whichever tab holds the pane now.
  */
-export interface TabLayout { id: string; root: LayoutNode; zoomed: string | null; passthrough?: string[] }
+export interface TabLayout { id: string; root: LayoutNode; zoomed: string | null; passthrough?: string[] | undefined }
 /** `collapsed`: a repository's workspace whose worktree workspaces the terminal screen's sidebar folds; absent when not. */
 export interface WorkspaceLayout { id: string; tabs: TabLayout[]; collapsed?: true }
 export interface OvisLayout { schema: typeof OVIS_LAYOUT_SCHEMA; workspaces: WorkspaceLayout[] }
@@ -160,7 +161,15 @@ export function splitLeaf(root: LayoutNode, target: string, made: string, direct
     }
     return { ...node, first: walk(node.first), second: walk(node.second) };
   };
-  const without = prune(root, (leaf) => leaf !== made);
+  // Reconciliation already placed the new shell by its labels. On a retry it
+  // may have closed or moved to another tab. Never put it back from a stale edit.
+  let shared = false;
+  const without = prune(root, (leaf) => {
+    if (leaf !== made) return true;
+    shared = true;
+    return false;
+  });
+  if (!shared) throw new AdapterError("conflict", `pane ${made} no longer shares a tab with ${target}`);
   const next = without ? walk(without) : null;
   return found ? next : null;
 }

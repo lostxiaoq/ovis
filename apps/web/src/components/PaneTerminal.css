@@ -494,9 +494,21 @@
 .pane-terminal .ghostty-layer > * { position: absolute; inset: 0; }
 .pane-terminal :is(.ghostty-row, .ghostty-row-buffer, .ghostty-edge) { position: relative; height: var(--ghostty-ch); line-height: var(--ghostty-ch); white-space: pre; font-variant-ligatures: none; contain: layout style; }
 .pane-terminal :is(.ghostty-row, .ghostty-row-buffer, .ghostty-edge) > span { position: absolute; top: 0; height: 100%; }
+/* typing drawn before the PC echoed it (lib/terminalInput/predict.ts): a faint line under it until the echo comes */
+.pane-terminal .ghostty-predicted { text-decoration: underline 1px color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 2px; }
 /* the row over the view's first, shown a strip of while the view is scrolled part of a row (terminal.ts subRow) */
 .pane-terminal .ghostty-edge { position: absolute; left: 0; right: 0; top: calc(-1 * var(--ghostty-ch)); }
 .pane-terminal .ghostty-edge[hidden] { display: none; }
+/* the WebGL2 text layer: a see-through canvas one row taller than the grid (the row over the first on top), over its rows
+   kept as plain text for screen readers and scripts, which take no ink */
+/* The WebGL2 text layer draws on one backdrop under the pane grid (webgl/host.ts): every pane element stays above it and
+   takes the pointer. The grid's own background is the terminal's, so the frames over it let the backdrop show through
+   (the viewport of a pane drawn this way is see-through too, terminal.ts paintViewport). */
+.pane-canvas > .ghostty-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.pane-canvas[data-backdrop] > .pane-frame[data-backdrop-pane] { background: transparent; }
+/* the backdrop draws the selection under the text itself (webgl/rows.ts): the DOM selection layer would sit over it */
+.pane-canvas:not([data-backdrop-lost]) .pane-terminal[data-renderer-kind="webgl2"] .xterm-selection { visibility: hidden; }
+.pane-terminal .ghostty-text.is-mirror .ghostty-row { color: transparent; }
 /* Browser-native compositor scrolling for touch local history (nativeScroller.ts). Its rows take touches, so the
    terminal is a stacking context of its own there: Jump to bottom, drawn after it, stays over them. */
 .pane-terminal[data-native-scroll] { touch-action: pan-y; isolation: isolate; }

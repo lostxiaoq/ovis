@@ -96,7 +96,7 @@ function verifier() {
   return { verify, next, count: () => asks.length };
 }
 const entry = (id: string, ids: readonly string[], epoch?: string, seq?: number, extra: Record<string, unknown> = {}): OrderRosterEntry =>
-  ({ id, snapshot: { workspaces: ids.map((workspace_id) => ({ workspace_id })), ...(epoch === undefined ? {} : { order_epoch: epoch, read_seq: seq }) }, ...extra });
+  ({ id, snapshot: { workspaces: ids.map((workspace_id) => ({ workspace_id })), ...(epoch === undefined ? {} : { order_epoch: epoch, ...(seq === undefined ? {} : { read_seq: seq }) }) }, ...extra });
 const event: RosterSource = { kind: "event" };
 const O = ["a", "b", "c"];
 const A = ["b", "c", "a"];

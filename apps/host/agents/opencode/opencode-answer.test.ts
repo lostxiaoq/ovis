@@ -5,14 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { HerdrPane, InteractivePrompt, PromptAnswer } from "../../../../packages/protocol/protocol.ts";
-import { handlePromptRequest, OpenCodePromptState, promptWaitEnded, shownPromptText } from "../../panes/prompt.ts";
+import { OpenCodePromptState } from "./opencode-prompt.ts";
+import { promptWaitEnded } from "../../panes/prompt-askings.ts";
+import { shownPromptText } from "../../panes/prompt-read.ts";
+import { handlePromptRequest } from "../../panes/prompt.ts";
 import * as service from "./opencode-service.ts";
 import type { OpenCodeFormInfo } from "./opencode-service.ts";
 
 const deferred = <T>() => Promise.withResolvers<T>();
 let serial = 0;
 
-const refusal = async (response: Response): Promise<{ status: number; code?: string; message?: string }> => {
+const refusal = async (response: Response): Promise<{ status: number; code?: string | undefined; message?: string | undefined }> => {
   const { error } = await response.json() as { error?: { code: string; message: string } };
   return { status: response.status, code: error?.code, message: error?.message };
 };
@@ -26,14 +29,14 @@ async function fixture(run: (f: {
   version: string;
   permissions: unknown[];
   permissionReplies: { path: string; body: unknown }[];
-  permissionReply?: () => Response;
-  permissionListing?: () => Promise<Response>;
+  permissionReply?: (() => Response) | undefined;
+  permissionListing?: (() => Promise<Response>) | undefined;
   /** GET /api/session/{id}/message/{messageID} answers, by message id */
   messages: Record<string, unknown>;
   messageReads: number;
-  listing?: () => Promise<Response>;
-  replying?: () => Promise<Response>;
-  snapshot?: () => Promise<void>;
+  listing?: (() => Promise<Response>) | undefined;
+  replying?: (() => Promise<Response>) | undefined;
+  snapshot?: (() => Promise<void>) | undefined;
   serviceFile: string;
   working(): void;
   readResponse(): Promise<Response>;
@@ -89,7 +92,7 @@ async function fixture(run: (f: {
     },
     async answer(prompt: InteractivePrompt, choice: Omit<PromptAnswer, "pane_id" | "prompt_id">, signal?: AbortSignal) {
       const response = await handlePromptRequest(new Request(answerUrl, {
-        method: "POST", signal, body: JSON.stringify({ pane_id: paneId, prompt_id: prompt.id, ...choice }),
+        method: "POST", signal: signal ?? null, body: JSON.stringify({ pane_id: paneId, prompt_id: prompt.id, ...choice }),
       }), answerUrl, options);
       expect(response).not.toBeNull();
       const text = await response!.clone().text();

@@ -5,7 +5,8 @@ import "./UsageMeters.css";
 
 import type { ProviderUsage, UsageCredits, UsageWindow } from "../../../../packages/protocol/protocol.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
-import { useSettings, type UsageCount, type UsageGlance } from "../lib/settings.ts";
+import { useSettings } from "../lib/settings.ts";
+import type { UsageCount, UsageGlance } from "../lib/settings-model.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { canSignInAgain, creditsText, formatPercent, formatResetAt, formatResetIn, glanceWindow, HIGH_PERCENT, meterPercent, meterText, orderProviders, PROVIDER_MARK, PROVIDER_NAME, recordedNote, startedOver, usageName, useStatuslineSwitch, useUsage, windowLabel, type ShownUsage } from "../lib/usage.ts";
 import { AgentMark } from "./AgentMark.tsx";
@@ -164,7 +165,7 @@ function Provider({ usage, now, count, onLocalLogin, onFollow, watching }: { usa
 }
 
 /** `watching`: a watching device is not offered what it cannot turn on or sign in to */
-export function UsageMeters({ onLocalLogin, watching = false }: { /** opens a sign-in tab; a watching device has none */ readonly onLocalLogin?: (paneId: string) => void; readonly watching?: boolean }) {
+export function UsageMeters({ onLocalLogin, watching = false }: { /** opens a sign-in tab; a watching device has none */ readonly onLocalLogin?: ((paneId: string) => void) | undefined; readonly watching?: boolean | undefined }) {
   const t = useT();
   const { settings } = useSettings();
   const { report, loading, refresh } = useUsage(settings.showUsage);

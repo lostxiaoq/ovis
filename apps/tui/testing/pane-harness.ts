@@ -15,7 +15,8 @@ import { describeFrame, type FakeHcCore, INPUT_KINDS } from "../../../packages/h
 import type { TerminalAttachParams } from "../../../packages/hc/hc-api.generated.ts";
 import { connectCoreSocket } from "../../../packages/hc/socket-transport.ts";
 import { type CoreLink, type LinkNotice, openLink } from "../core/link.ts";
-import { createPanes, type InputResult, type PaneInput, type PaneLink, type PaneNotice, type Panes, type PaneView } from "../core/pane.ts";
+import type { InputResult, PaneInput, PaneLink, PaneNotice, Panes, PaneView } from "../core/pane.ts";
+import { createPanes } from "../core/pane-set.ts";
 import { createEmulator } from "../emulator/ghostty.ts";
 import type { Emulator, EmulatorError, EmulatorOptions, EmulatorResult } from "../emulator/index.ts";
 import { type Mods, typedKey } from "../input/decode.ts";
@@ -117,7 +118,7 @@ export class Screen {
   readonly calls: ChannelCall[] = [];
   readonly faults: Faults = { attach: null, holdReplies: false, holdCloses: false, holdCalls: false, holdSizes: false, linkState: null, stripMark: false, create: false, write: null, resize: null, encode: null };
   /** called as each thing happens, for a test that checks rules at that very moment */
-  hooks: { call?: (call: ChannelCall) => void; attach?: (record: AttachRecord) => void; write?: (record: EmulatorRecord, bytes: Uint8Array) => void; notice?: (notice: PaneNotice) => void; link?: (notice: LinkNotice) => void } = {};
+  hooks: { call?: (call: ChannelCall) => void; attach?: ((record: AttachRecord) => void) | undefined; write?: (record: EmulatorRecord, bytes: Uint8Array) => void; notice?: ((notice: PaneNotice) => void) | undefined; link?: (notice: LinkNotice) => void } = {};
   /** work of this screen that has not come back yet */
   inflight = 0;
   /** the `input` call in progress */

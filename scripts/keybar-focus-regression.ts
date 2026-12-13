@@ -8,6 +8,7 @@ import { paneSendText, workspaceClose, workspaceCreate } from "../apps/host/herd
 import { KEY_BAR_FULL_ITEMS } from "../apps/web/src/lib/keyBar.ts";
 import { chromePath } from "./chrome-path.ts";
 import { shownRows } from "./shown-rows.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 type InputWindow = Window & { typed_: { pane: string; text: string }[] };
 
@@ -124,12 +125,13 @@ export async function checkKeyBarKeepsKeyboardDown(browser: Browser, origin: str
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("keybar-focus-regression");
   await import("./test-herdr.ts");
   const { chromium } = await import("playwright-core");
   const { createServer } = await import("../apps/host/index.ts");
   const { UsageService } = await import("../apps/host/services/usage/usage.ts");
   const state = mkdtempSync(join(tmpdir(), "ovis-keybar-focus-state-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   try {
     await checkKeyBarKeepsKeyboardDown(browser, `http://127.0.0.1:${server.port}`);

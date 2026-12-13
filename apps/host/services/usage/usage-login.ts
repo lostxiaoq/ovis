@@ -5,20 +5,24 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { UsageProviderId } from "../../../../packages/protocol/protocol.ts";
 import type { UsageLoginFollowed, UsageLoginPrompt, UsageLoginStarted } from "../../../../packages/protocol/usage-login.ts";
 import { knownUsageProviders } from "../../../../packages/protocol/usage.ts";
-import { paneClose, paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, tabCreate, workspaceCreate } from "../../herdr/client.ts";
+import { paneClose, paneProcessInfo, sessionSnapshot, tabCreate, workspaceCreate } from "../../herdr/client.ts";
+import { ovisWriter, admitted, inputController } from "../../terminal/input-ledger.ts";
 import { loginPrompt, screenText, type PromptProvider } from "./usage-login-prompt.ts";
 import { homeBefore, loginAccount, type LoginAccount, type LoginTarget } from "./usage-login-account.ts";
 import { isSecureRequest, parseCookies } from "../access/auth.ts";
-import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse } from "../../platform/http.ts";
+import { badRequest, conflictResponse, isJsonObject, jsonResponse } from "../../platform/http.ts";
+import { errorResponse } from "../../herdr/worded-errors.ts";
 import { psQuote } from "../../platform/powershell.ts";
 import { withOwnerGuard } from "../../platform/owner-guard.ts";
 import { writePrivateState } from "../../platform/private-state.ts";
 import { PtySession } from "../../pty/session.ts";
 import { newOwnerRecord, ownerGone, parseBirth, type ProcessBirth } from "../../platform/process-owner.ts";
 import { processAlive } from "../../platform/process-start.ts";
-import { paneShell, shellCommandLine, type PaneShell } from "../../agents/common/shell-agent.ts";
-import { localSignInPlace, systemUsageContext, USAGE_PROVIDERS } from "./usage.ts";
+import { paneShell } from "../../agents/common/shell-agent.ts";
+import { shellCommandLine, type PaneShell } from "../../platform/shell-quote.ts";
+import { localSignInPlace, USAGE_PROVIDERS } from "./usage.ts";
 import type { UsageContext } from "./usage-read.ts";
+import { systemUsageContext } from "./usage-system.ts";
 
 const LOGIN = {
   claude: { cli: "claude", binaries: ["claude"], args: ["auth", "login"] },
@@ -646,14 +650,20 @@ export class UsageLoginService {
       if (this.logins.get(home) === launch) this.logins.set(home, opened);
       // All variable argv are quoted by the bridge's existing POSIX shell encoder.
       if (process.platform === "win32") {
-        const info = await paneProcessInfo(paneId);
-        const shell = paneShell(info?.foreground_processes?.[0]?.argv?.[0] ?? "powershell.exe");
-        const command = `${place || asDefault ? credentialHomePrefix(shell, homeVariable, againHome) : ""}${shellCommandLine(shell, executable, args)}`;
-        await paneSendText(paneId, `${command}${shell === "cmd" ? " & exit" : "; exit $LASTEXITCODE"}`);
-        unusedCredentialHome = null;
-        await paneSendKeys(paneId, ["Enter"]);
+        // the look at the tab's shell runs once the pane's write gate admitted the line, held until it is typed
+        // (apps/host/terminal/input-ledger.ts)
+        let shell: ReturnType<typeof paneShell> | null = null;
+        await admitted(paneId, ovisWriter("agent"), async () => {
+          shell = paneShell((await paneProcessInfo(paneId))?.foreground_processes?.[0]?.argv?.[0] ?? "powershell.exe");
+          return undefined;
+        }, async () => {
+          const command = `${place || asDefault ? credentialHomePrefix(shell!, homeVariable, againHome) : ""}${shellCommandLine(shell!, executable, args)}`;
+          await inputController.sendText(ovisWriter("agent"), paneId, `${command}${shell === "cmd" ? " & exit" : "; exit $LASTEXITCODE"}`);
+          unusedCredentialHome = null;
+          await inputController.sendKeys(ovisWriter("agent"), paneId, ["Enter"]);
+        });
       } else {
-        await paneSendText(paneId, `${manual ? "printf 'Type /login in Claude to sign in.\\n'; " : ""}exec ${place || asDefault ? credentialHomePrefix("posix", homeVariable, againHome) : ""}${shellCommandLine("posix", executable, args)}\r`);
+        await inputController.sendText(ovisWriter("agent"), paneId, `${manual ? "printf 'Type /login in Claude to sign in.\\n'; " : ""}exec ${place || asDefault ? credentialHomePrefix("posix", homeVariable, againHome) : ""}${shellCommandLine("posix", executable, args)}\r`);
         unusedCredentialHome = null;
       }
       reserved = null;

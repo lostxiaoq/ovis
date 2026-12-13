@@ -3,7 +3,7 @@ import "./RelayShell.css";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ACCOUNT_PCS_CHANGED_EVENT, type MyPc } from "../lib/account/myPcs.ts";
-import type { AccountProvider } from "../lib/account/store.ts";
+import type { AccountProvider } from "../../../../packages/account/store.ts";
 import { useT } from "../lib/i18n.ts";
 import { hasNativePlugin } from "../lib/nativeApp.ts";
 import { serverIdOfPath } from "../lib/shellMode.ts";
@@ -361,7 +361,7 @@ function pairingStep(state: RelayShellState): 1 | 2 | 3 | null | undefined {
     case "connecting": return state.pairing ? (state.approved ? 3 : 2) : undefined;
     case "failed": return state.pairing ? null : undefined;
     case "app-outdated": case "code-compare": case "code-entry": case "code-looking": case "empty": case "forged":
-    case "forgotten": case "list": case "outdated": case "ready":
+    case "forgotten": case "list": case "offer-changed": case "outdated": case "ready":
     default: return undefined;
   }
 }

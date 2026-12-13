@@ -16,6 +16,12 @@ function accountPc(over: Partial<MyPc> = {}): MyPc {
   };
 }
 
+/** `pc` with no `key` at all, as the myPcs read leaves a row it has none for. */
+function without(pc: MyPc, key: "join" | "accountOpen" | "joined"): MyPc {
+  const { [key]: _dropped, ...rest } = pc;
+  return rest;
+}
+
 async function saved(over: Partial<RelayDevice> = {}): Promise<RelayDevice> {
   const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
   return { server_id: ID, server_public_key: KEY, relay: RELAY, device_id: "paired", private_key: key.privateKey, public_spki: "fixture", label: "Phone", ...over };
@@ -31,7 +37,7 @@ describe("pcOpenability: the one rule for opening an account PC by the account k
 
   // change 8: the account key first for the account's PCs, a pairing saved here or not
   it("opens a PC a finished pairing here also opens by the account key, by the route the account vouches for", () => {
-    const paired = accountPc({ paired: true, join: undefined, accountRoute: { server_public_key: KEY, relay: RELAY } });
+    const paired = without(accountPc({ paired: true, accountRoute: { server_public_key: KEY, relay: RELAY } }), "join");
     expect(pcOpenability(paired, open)).toEqual({ open: true, target: { server_id: ID, server_public_key: KEY, relay: RELAY, name: "Desk", lastSeenAt: SEEN_AT } });
   });
 
@@ -41,10 +47,10 @@ describe("pcOpenability: the one rule for opening an account PC by the account k
   });
 
   it.each<[string, () => Promise<{ pc: MyPc; devices: RelayDevice[]; fresh?: boolean; keyed?: boolean }>, PcOpenReason]>([
-    ["a PC paired here whose account row has no key its id vouches for", async () => ({ pc: accountPc({ paired: true, join: undefined }), devices: [await saved()] }), "not_trusted"],
+    ["a PC paired here whose account row has no key its id vouches for", async () => ({ pc: without(accountPc({ paired: true }), "join"), devices: [await saved()] }), "not_trusted"],
     ["this device has no account key registered", async () => ({ pc: accountPc(), devices: [], keyed: false }), "no_key"],
-    ["the PC does not take the account's devices for this key", async () => ({ pc: accountPc({ accountOpen: undefined }), devices: [] }), "not_trusted"],
-    ["the row has no key its id vouches for", async () => ({ pc: accountPc({ join: undefined }), devices: [] }), "not_trusted"],
+    ["the PC does not take the account's devices for this key", async () => ({ pc: without(accountPc(), "accountOpen"), devices: [] }), "not_trusted"],
+    ["the row has no key its id vouches for", async () => ({ pc: without(accountPc(), "join"), devices: [] }), "not_trusted"],
   ])("refuses when %s", async (_case, make, reason) => {
     const { pc, keyed = true } = await make();
     expect(pcOpenability(pc, { keyed })).toEqual({ open: false, reason });
@@ -63,18 +69,18 @@ describe("pcOpenability: the one rule for opening an account PC by the account k
   it("carries the account's check-in on a joined PC's target, none on a PC that has not joined", () => {
     const target = (pc: MyPc) => { const opened = pcOpenability(pc, open); return opened.open ? opened.target : null; };
     expect([target(accountPc())?.lastSeenAt, target(accountPc({ last_seen_at: null }))?.lastSeenAt]).toEqual([SEEN_AT, null]);
-    expect(target(accountPc({ joined: undefined, last_seen_at: null }))).not.toHaveProperty("lastSeenAt");
+    expect(target(without(accountPc({ last_seen_at: null }), "joined"))).not.toHaveProperty("lastSeenAt");
   });
 
   it("says no_key before not_trusted when both are missing", () => {
-    const pc = accountPc({ accountOpen: undefined });
+    const pc = without(accountPc(), "accountOpen");
     expect(pcOpenability(pc, { keyed: false })).toEqual({ open: false, reason: "no_key" });
     expect(pcOpenability(pc, open)).toEqual({ open: false, reason: "not_trusted" });
   });
 
   it("accountOpenablePcs lists exactly the PCs the registered key can open", () => {
     const other = accountPc({ server_id: "b".repeat(32), last_seen_at: null });
-    const notTrusted = accountPc({ server_id: "c".repeat(32), accountOpen: undefined });
+    const notTrusted = without(accountPc({ server_id: "c".repeat(32) }), "accountOpen");
     expect(accountOpenablePcs([accountPc(), other, notTrusted]).map((pc) => pc.server_id)).toEqual([ID, other.server_id]);
   });
 
@@ -92,7 +98,7 @@ describe("accountOtherRows: the account's PCs the sidebar lists beside this devi
 
   it("leaves out a PC a finished pairing here lists already, and one that never joined the account", async () => {
     expect(accountOtherRows([accountPc()], { devices: [await saved()], keyed: true })).toEqual([]);
-    expect(accountOtherRows([accountPc({ joined: undefined })], { devices: [], keyed: true })).toEqual([]);
+    expect(accountOtherRows([without(accountPc(), "joined")], { devices: [], keyed: true })).toEqual([]);
     expect(accountOtherRows([accountPc()], { devices: [await saved({ introduced_at: Date.now() })], keyed: true })).toEqual([]);
   });
 

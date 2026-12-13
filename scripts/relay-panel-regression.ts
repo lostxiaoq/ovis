@@ -29,6 +29,7 @@ import { decodeOffer } from "../packages/mux/relay-offer.ts";
 import { appContext } from "./app-context.ts";
 import { routeDrained } from "./drained-route.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { runClientDir } from "./built-client.ts";
 
 export interface RelayFixture {
   readonly origin: string;
@@ -51,7 +52,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
       return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
     },
   });
-  const server = createServer({
+  const server = createServer({ distDir: runClientDir(),
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false,
     tailscaleServeOnly: options.serveOnly ?? false, relay: service, usage: new UsageService(undefined, []), registerBridge: false,
     // the SSH tab reads a fixture, never the runner's own ssh config or Tailscale

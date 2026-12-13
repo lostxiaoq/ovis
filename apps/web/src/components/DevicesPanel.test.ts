@@ -20,11 +20,12 @@ function render(auth: HealthAuth): string {
 
 describe("a device's older sign-ins", () => {
   const row = (id: string, label: string, created_at: string, over: Partial<PairedDevice> = {}): PairedDevice => ({ id, label, role: "drive", created_at, last_seen_at: null, current: false, via_relay: true, through_account: true, ...over });
+  const { through_account: _byAccount, ...paired } = row("code", "Ovis app (Android)", "2026-12-02T00:00:00.000Z");
   const phones = [
     row("a1", "Ovis app (Android)", "2026-11-01T00:00:00.000Z"), row("a2", "Ovis app (Android)", "2026-12-01T00:00:00.000Z"),
     row("a3", "Ovis app (Android)", "2026-11-15T00:00:00.000Z"), row("mac", "Ovis Desktop (macOS)", "2026-11-02T00:00:00.000Z"),
     // paired with a code on this PC: its own, never folded with the account's
-    row("code", "Ovis app (Android)", "2026-12-02T00:00:00.000Z", { through_account: undefined }),
+    paired,
   ];
 
   it("folds the older sign-ins of one name under the newest the account numbered, and leaves a lone device and a code pairing alone", () => {

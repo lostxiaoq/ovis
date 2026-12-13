@@ -2,8 +2,8 @@ import { afterAll, afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { SessionSnapshot } from "../../../../packages/protocol/herdr-api.generated.ts";
+import { dirname, join } from "node:path";
+import type { SessionSnapshot } from "../../../../packages/protocol/runtime-api.ts";
 import type { HerdrRuntimeFacts } from "../../../../packages/protocol/machines.ts";
 import type { MovePlanResponse } from "../../../../packages/protocol/runtime-move.ts";
 import { handleRequest, type ServerContext } from "../../routes/dispatch.ts";
@@ -29,7 +29,7 @@ function server(bootId: string, snapshotFirst?: Promise<void>): MoveService {
   const service = moveService({
     stateDir: join(root, bootId), port: 0, serving: () => "herdr", facts: () => facts, stores: {}, holdsPending: () => false,
     lane: (_pane, task) => Promise.resolve(task()), settleAfterTyping: async () => {}, inputEmpty: async () => null,
-    switchRuntime: () => null, accepted: () => true, switching: () => false, lock: { path: lockPath },
+    switchRuntime: () => null, accepted: () => true, switching: () => false, lock: { path: lockPath }, herdrSocket: join(dirname(lockPath), "herdr.sock"),
     stopDeps: { snapshot: async () => { await snapshotFirst; return snapshot; }, processInfo: async () => undefined, sendKeys: async () => {}, signalGroup: () => {}, ownGroup: async () => null, terminalGroup: async () => null },
   });
   services.push(service);

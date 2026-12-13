@@ -8,6 +8,7 @@ import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { type ptyFrameText, ptyFrameTextInPage } from "./pty-frame-text.ts";
+import { runClientDir } from "./built-client.ts";
 
 export async function checkTakeOver(browser: Browser, origin: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "ovis-take-over-"));
@@ -15,7 +16,7 @@ export async function checkTakeOver(browser: Browser, origin: string): Promise<v
   mkdirSync(cwd);
   const created = await workspaceCreate({ cwd, label: "ovis-test-take-over" });
   const paneId = created.root_pane.pane_id;
-  const other = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
+  const other = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
   const evidence = ensureEvidenceDir();
   try {
     await withBrowserPage(browser, {

@@ -1,5 +1,4 @@
 /** No live user's terminal is attached or written. */
-import "./test-herdr.ts"; // a herdr session of its own unless HERDR_TEST_LIVE=1: nothing shows in the user's
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +10,10 @@ import { DeviceStore } from "../apps/host/services/access/devices.ts";
 import { createServer } from "../apps/host/index.ts";
 import { herdrRpc, sessionSnapshot, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("chat-browser-qa");
+await import("./test-herdr.ts"); // a herdr session of its own unless HERDR_TEST_LIVE=1: nothing shows in the user's
 const root = mkdtempSync(join(tmpdir(), "ovis-chat-browser-"));
 const codexHome = join(root, "codex");
 const rollout = join(codexHome, "sessions", "rollout.jsonl");
@@ -68,7 +70,7 @@ try {
   assert.ok(paired, "the QA device pairs");
   devices.match(paired.token);
   // tailscaleOwner null: no Tailscale login stands in for the paired device
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir, codexHome, tailscaleOwner: null });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir, codexHome, tailscaleOwner: null });
   browser = await chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args: ["--no-sandbox", "--host-resolver-rules=MAP clipboard.test 127.0.0.1", "--no-proxy-server"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   // the cookie is for clipboard.test only; the page stays plain http under that name

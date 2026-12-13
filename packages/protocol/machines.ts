@@ -30,12 +30,12 @@ export interface SshTarget {
   destination: string;
   port?: number;
   identity_file?: string;
-  session?: string;
-  herdr_socket?: string;
+  session?: string | undefined;
+  herdr_socket?: string | undefined;
   /** Socket identity of this account's own Ovis registration; reverified over SSH on every connection. */
-  own_ovis?: string;
+  own_ovis?: string | undefined;
   /** Explicitly chosen on this PC; permits starting its configured session when absent. */
-  start_new_herdr?: boolean;
+  start_new_herdr?: boolean | undefined;
 }
 /** Why POST /api/machines/address added no PC, answered as `address_pc_<failure>`: the app words each one. */
 export const ADDRESS_PC_FAILURES = ["address", "target", "code", "wrong_code", "waiting", "unreachable", "not_ovis", "added", "self"] as const;
@@ -54,7 +54,7 @@ export interface Machine {
   kind: "local" | "ssh" | "relay" | "hc" | "address";
   /** Last observation from the core's machine list, for PCs reached through hc. */
   logout_warning?: LogoutWarning;
-  target?: SshTarget;
+  target?: SshTarget | undefined;
   /** a PC added through the Ovis relay (no SSH): its relay ID and the relay it is reached through */
   relay?: { server_id: string; relay: string };
   /** an address PC's origin, such as https://desk.example.ts.net */
@@ -66,6 +66,17 @@ export interface Machine {
   route?: "relay" | "direct";
   /** on a direct `route`, which network carries it: Tailscale's, or the PC's own (`lan`). Absent otherwise, and from an older server. */
   direct_via?: "lan" | "tailscale";
+  /**
+   * A connected relay PC's carrier runs a weaker suite than this server had with that PC (DESIGN 2.3): `pc_older`, it runs
+   * older Ovis; `pc_suite_off`, its owner turned the stronger suite off, used up once a device showed it
+   * (POST /api/machines/:id/security-notice-seen). Absent with no downgrade, while not connected, and from an older server.
+   */
+  security_notice?: "pc_older" | "pc_suite_off";
+  /**
+   * The carrier that names `security_notice`, with it: each carrier the server installs gets its own. A device keys its
+   * OK by it, and names it when it tells the server the notice was seen, so an OK never uses up a later carrier's.
+   */
+  security_carrier?: string;
   /**
    * Connected, its roster read every few seconds instead of pushed: the PC ended or refused its event stream to this
    * device (the hosted app's other PCs, relay/otherPcs.ts). No server sends it.
@@ -83,6 +94,17 @@ export interface Machine {
    * from its /api/health. Absent where that server has none, or is older. What a device turns its alerts off by.
    */
   server_id?: string;
+  /**
+   * An SSH PC reached without the protected channel: its bridge is too old for it and this app cannot update it. Its row
+   * asks the person to update Ovis there. Saved with the PC until its bridge opens the channel.
+   */
+  bridge_fallback?: true;
+  /**
+   * An older bridge of this app's, found only in the folder older releases used, left running on this SSH PC beside the
+   * new one (the app never stops a process it knows from that folder alone). `command` stops only it on that PC, by its
+   * pid once its start time and command line still match; null when none can be told, and a restart of that PC stops it.
+   */
+  leftover_bridge?: { command: string | null };
   enabled: boolean;
   state: MachineState;
   error: string | null;
@@ -107,10 +129,10 @@ export interface Machine {
    */
   action_required?: MachineAction | null;
   /** herdr daemons found on the PC before this bridge was started */
-  found_herdr_sessions?: FoundHerdrSession[];
-  found_ovis?: FoundOvis[];
+  found_herdr_sessions?: FoundHerdrSession[] | undefined;
+  found_ovis?: FoundOvis[] | undefined;
   /** Runtime proved by the server's HerdrIdentity, absent until it answers. */
-  runtime?: "herdr" | "herdr-core";
+  runtime?: "herdr" | "herdr-core" | undefined;
   /** a bridge update running for this PC right now (in the background, or from its dialog) */
   updating?: MachineUpdate | null;
   /** the PC's latest roster as its server read it, with that read's order_epoch/read_seq copied unchanged */
@@ -274,7 +296,7 @@ export function pcAlertKey(machine: Pick<Machine, "name" | "relay" | "server_id"
 export interface MachineRoster { machines: Machine[]; verified_source_boot?: { machine_id: string; boot_id: string } }
 
 /** POST /api/machines/:machine_id/forward: one TCP port on the SSH PC's localhost. */
-export interface MachineForwardRequest { readonly port: number; readonly bind?: string }
+export interface MachineForwardRequest { readonly port: number; readonly bind?: string | undefined }
 /** The listener on the requested local loopback address (default 127.0.0.1), not a public URL. */
 export interface MachineForwardResponse { readonly url: string }
 
@@ -338,9 +360,14 @@ export type RuntimeLock = "desktop" | "env" | "unmanaged" | "platform";
 /**
  * Which runtime this server serves and what Settings may switch it to (GET /api/health, a driving
  * owner only). `switch_to`: the other runtime when this PC has it and nothing locks the choice.
- * `fallback`: the saved choice was herdr-core, but no herdr-core answered (`no_herdr_core`), so herdr
- * is served.
+ * `fallback`: herdr-core was chosen but herdr is served: the saved choice found no herdr-core
+ * (`no_herdr_core`), or a herdr-core found here or saved in Settings did not start (`herdr_core_failed`;
+ * the server's log names the error). Clients ignore a value they do not know. `default_runtime`: the runtime this
+ * server picks by itself: the one OVIS_RUNTIME names, else what this PC's facts pick with the saved choice left out
+ * (apps/host/herdr-core/runtime-choice.ts chooseRuntime); a server started on a saved choice reads those facts as they
+ * were before its start, once it is up, and leaves this out until then; absent from older servers.
  */
+export type RuntimeFallback = "no_herdr_core" | "herdr_core_failed";
 export interface HerdrRuntimeFacts {
   serving: RuntimeName;
   source: RuntimeSource;
@@ -348,7 +375,8 @@ export interface HerdrRuntimeFacts {
   app_installed: boolean;
   switch_to: RuntimeName | null;
   locked: RuntimeLock | null;
-  fallback?: "no_herdr_core";
+  fallback?: RuntimeFallback;
+  default_runtime?: RuntimeName;
 }
 /**
  * What this PC has of herdr-core, the Herdr app's runtime, whichever runtime the server serves
@@ -357,12 +385,17 @@ export interface HerdrRuntimeFacts {
  * is there for `session`; nothing connects to it, since any hc command but `--version` starts a core.
  * `session` is null when HC_SESSION is not a plain name (hc refuses such names), so no path is told.
  * `bundled_unused`: the desktop app's own hc did not answer, and `version` is another hc's found in its place.
+ * `newer_waiting`: the desktop app has a newer hc than its own core runs, used the next time that core starts.
+ * `login_env_missing`: the core hands the terminals it starts by itself an environment the login does not have
+ * (an agent's NO_COLOR); they get the login's the next time the core starts.
  */
 export interface HerdrCoreFacts {
   version: string | null;
   session: string | null;
   running: boolean;
   bundled_unused?: true;
+  newer_waiting?: true;
+  login_env_missing?: true;
 }
 export interface FoundHerdrSession { socket_path: string; session?: string; label: string }
 /**
@@ -421,7 +454,7 @@ export interface MachineSettings {
  * `account_add`: the setup also adds that PC to this PC's account (docs/account.md, "Adding a PC over SSH"): public-key SSH
  * only, a host key known or confirmed here, and that PC's own Ovis only, never a bridge this app starts.
  */
-export interface SetupRequest extends SshTarget { name?: string; machine_id?: string; update_remote?: boolean; start_new_herdr?: boolean; account_add?: boolean }
+export interface SetupRequest extends SshTarget { name?: string; machine_id?: string; update_remote?: boolean; account_add?: boolean }
 /** What a PC's own Ovis told an account add over SSH of itself: its public relay fields, and the account it is in. */
 export interface AccountAddTarget { server_id: string; public_key: string; relay: string; label: string; account: string | null }
 /**
@@ -447,8 +480,8 @@ export function accountAddRelay(value: unknown): AccountAddRelay | null {
 export type SetupPhase = "connecting" | "authentication" | "checking" | "approval" | "installing" | "starting" | "connected" | "failed" | "cancelled";
 export interface SetupChallenge { id: string; kind: "host_key" | "secret"; prompt: string }
 export interface SetupJob {
-  found_herdr_sessions?: FoundHerdrSession[];
-  found_ovis?: FoundOvis[];
+  found_herdr_sessions?: FoundHerdrSession[] | undefined;
+  found_ovis?: FoundOvis[] | undefined;
   runtime?: "herdr" | "herdr-core";
   id: string;
   machine_id: string;
@@ -483,8 +516,9 @@ export interface SetupJob {
 }
 export type SetupAction = { action: "answer"; challenge_id: string; answer: string } | { action: "approve" } | { action: "cancel" } | { action: "start_headless" };
 /**
- * A device lost its access (docs/account.md, "On the PC"): revoked on this PC (`by` "pc", or the device that
- * revoked it), or removed by an account record (`by` the member that signed it). Told to driving streams only.
+ * A device lost its access: revoked on this PC (`by` "pc", or the device that revoked it; docs/relay.md, "Ending access"),
+ * or removed by an account record (`by` the member that signed it; docs/account.md, "Disconnect is the one control").
+ * Told to driving streams only.
  */
 export interface DeviceRemovedEvent {
   type: "device-removed";
@@ -507,7 +541,7 @@ export interface DevicePairedEvent {
   device_id: string;
   label: string;
   enrolled_at: string;
-  /** the account member that approved it from another device (docs/account.md, "Who may admit a device"); absent when approved on this PC or by a code */
+  /** the account member that approved it from another device (docs/account.md, "Another device can approve a new one, if you like"); absent when approved on this PC or by a code */
   approved_by?: { device_id: string; label: string };
 }
 /**
@@ -518,7 +552,7 @@ export interface DevicePairedSeenEvent {
   type: "device-paired-seen";
   event_id: string;
 }
-/** What a comparison asks for (docs/account.md, "Negotiation"): pairing this PC only, or joining the account. */
+/** What a comparison asks for (docs/relay.md, "Who gets in"): pairing this PC only, or joining the account. */
 export type PairingIntent = "pc" | "account";
 /**
  * An account join taken outside the pairing window, as this PC's own window lists it (GET /api/relay/joins): never its
@@ -565,18 +599,11 @@ export interface RemotePairingRequest {
   id: string;
   label: string;
   intent: PairingIntent;
+  /** empty only from an older PC, for another PC of the account, which no device approves any more: nothing to show */
   choices: [] | [string, string, string];
   expires_at: string;
   /** the new device's key (P-256 SPKI, base64url) from PAIR_REQUEST, bound by its commitment and the digits: what the approver signs an `add` for */
   key: string;
-  /**
-   * Another PC of the account vouched for by an admission (`pair-intent-pc-vouched`, docs/account.md "Adding a PC of
-   * your account"): its intent stays `pc`, so nothing is signed for it, and the approver shows who is asking and checks
-   * the admission as for an account join. Absent from an older server, or when false.
-   */
-  vouched?: true;
-  /** Derived by the receiving PC only after the joining server answered its channel-bound challenge. */
-  proven_server_id?: string;
 }
 
 export type MachineEvent = { type: "machines"; machines: Machine[] } | { type: "machine-message"; machine_id: string; message: ServerMessage }
@@ -636,6 +663,22 @@ export interface BridgeIdentity {
 export function paneStorageId(machineId: string, paneId: string): string {
   return machineId === LOCAL_MACHINE ? paneId : `remote:${encodeURIComponent(machineId)}:${encodeURIComponent(paneId)}`;
 }
+
+/** The roster and already scoped routes belong to the machine manager, even with a query. */
+export function isMachinePath(path: string): boolean {
+  return /^\/api\/machines(?:[/?#]|$)/.test(path);
+}
+
+/** A suffix is relative to the selected PC, even for its own machines/... routes.
+ * Only an explicit /api/machines path addresses the manager directly. */
 export function machinePath(machineId: string, path: string): string {
-  return machineId === LOCAL_MACHINE ? `/api/${path}` : `/api/machines/${encodeURIComponent(machineId)}/${path}`;
+  const apiPath = path.startsWith("/") ? path : `/api/${path}`;
+  if (machineId === LOCAL_MACHINE || !apiPath.startsWith("/api/") || isMachinePath(path)) return apiPath;
+  return `/api/machines/${encodeURIComponent(machineId)}/${apiPath.slice("/api/".length)}`;
+}
+
+/** Browsers name even the local machine. An unscoped SDK socket omits the query. */
+export function wsEventsPath(machineId?: string, surface?: string): string {
+  if (machineId === undefined) return "/ws";
+  return `/ws?machine_id=${encodeURIComponent(machineId)}${surface === undefined ? "" : `&surface=${encodeURIComponent(surface)}`}`;
 }

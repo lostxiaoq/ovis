@@ -21,7 +21,7 @@ export type InputEvent =
   | { type: "key"; key: string; mods: Mods; text?: string; unshifted?: string; action: KeyAction; at: number }
   | { type: "text"; text: string; at: number }
   | { type: "paste"; text: string; complete: boolean; at: number }
-  | { type: "mouse"; action: "press" | "release" | "motion"; button?: MouseButton; mods: Mods; col: number; row: number; at: number }
+  | { type: "mouse"; action: "press" | "release" | "motion"; button?: MouseButton | undefined; mods: Mods; col: number; row: number; at: number }
   | { type: "focus"; focused: boolean; at: number }
   | { type: "reply"; kind: ReplyKind; data: string; at: number }
   /** a sequence nothing here knows, or a reply no query waits for; `raw` holds its bytes one char per byte */

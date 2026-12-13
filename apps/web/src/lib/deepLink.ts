@@ -34,8 +34,8 @@ export interface CreateDraft {
 }
 
 /** what a link may put in the dialog's fields: no more than a person would type */
-const FIELD_MAX = { cwd: 1024, name: 120 } as const;
-const AGENT_KIND = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+export const FIELD_MAX = { cwd: 1024, name: 120, thread: 128 } as const;
+export const AGENT_KIND = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
 const LOCAL = "local";
 const OWN = ["machine", "ws", "pane", "view", "file", "settings", "section", "new", "cwd", "name", "agent", "sidebar"] as const;
@@ -98,18 +98,27 @@ export function readLink(search: string): AppLink {
 /** The names Windows serves WSL's own files under: this PC, no other host (apps/host/platform/windows-share.ts) */
 const WSL_HOSTS = new Set(["wsl$", "wsl.localhost"]);
 
+/**
+ * Sanitizes a folder path carried in a URL: trims, caps to `FIELD_MAX.cwd`, and rejects network shares
+ * (`//host/share`, `\\host\share`) while allowing WSL's own local folders (`\\wsl$\...`, `\\wsl.localhost\...`).
+ */
+export function sanitizeLinkCwd(value: string | null): string | null {
+  const cwd = named(value)?.slice(0, FIELD_MAX.cwd) ?? null;
+  if (cwd === null) return null;
+  const share = /^(?:~\/)?[\\/]{2}([^\\/]*)/.exec(cwd);
+  return share && !WSL_HOSTS.has(share[1]!.toLowerCase()) ? null : cwd;
+}
+
 function readCreate(query: URLSearchParams): CreateDraft | null {
   const kind = query.get("new");
   if (kind !== "workspace" && kind !== "tab") return null;
-  const field = (name: "cwd" | "name") => named(query.get(name))?.slice(0, FIELD_MAX[name]) ?? null;
+  const field = (name: "name") => named(query.get(name))?.slice(0, FIELD_MAX[name]) ?? null;
   const agent = query.get("agent");
   // A folder that begins with two separators is a network share on a Windows PC, and reading one asks its host for
   // it with the user's sign-in. The dialog's Start reads the folder it shows, and shows a long path by its end, so
   // an address fills in none: a share is typed or picked by the person who means it. WSL's own folders
   // (`\\wsl$\…`, `\\wsl.localhost\…`) are this PC's, as the server's share rule has them (#3634)
-  const cwd = field("cwd");
-  const share = cwd === null ? null : /^(?:~\/)?[\\/]{2}([^\\/]*)/.exec(cwd);
-  return { kind, cwd: share && !WSL_HOSTS.has(share[1]!.toLowerCase()) ? null : cwd, name: field("name"), agent: agent === "" || agent === "shell" ? "" : agent && AGENT_KIND.test(agent) ? agent : null };
+  return { kind, cwd: sanitizeLinkCwd(query.get("cwd")), name: field("name"), agent: agent === "" || agent === "shell" ? "" : agent && AGENT_KIND.test(agent) ? agent : null };
 }
 
 export function linksSomewhere(search: string): boolean {

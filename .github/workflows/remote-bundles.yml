@@ -254,7 +254,14 @@ jobs:
         with:
           bun-version: 1.4.4
           no-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # read-only, and release waits for this job: the tag's commit holds no pending gate's first half without its rest
+      # (scripts/release-gates-workflow.test.ts). Here rather than in a job of its own, whose Bun pin would count as a
+      # bundle input (release-guards.ts bunPins).
+      - name: Check the release gates on the tag's commit
+        env:
+          SHA: ${{ github.sha }}
+        run: bun scripts/release-guards.ts --gates-at "$SHA" --artifact host,bridge
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false

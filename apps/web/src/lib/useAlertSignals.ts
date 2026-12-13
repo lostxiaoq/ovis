@@ -3,8 +3,8 @@ import type { AgentStatus, HerdrPane, ServerMessage } from "../../../../packages
 import { type AlertPrefs, paneWindowName, withWindowName } from "../../../../packages/protocol/notify-policy.ts";
 import { paneStorageId, pcAlertKey, type Machine } from "../../../../packages/protocol/machines.ts";
 import { keyedAlertPcs, readAlertFilters, updateAlertFilters } from "./alertFilters.ts";
-import { alertPaneTitle } from "../components/Sidebar.tsx";
-import type { Settings } from "./settings.ts";
+import { alertPaneTitle } from "../components/SidebarParts.tsx";
+import type { Settings } from "./settings-model.ts";
 import type { SelectionMark } from "./selectionMark.ts";
 import { alertPcAllowed, dismissedAlertStatus, dismissPaneNotifications, shouldNotifyStatus, alertStatus, alertsAllow, paneAlertsMuted, showPaneEndedNotification, showPaneStatusNotification, showTerminalsLostNotification } from "./notifications.ts";
 import { currentPaneMutes, subscribePaneMutes } from "./paneMutes.ts";

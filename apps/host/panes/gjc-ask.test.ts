@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as conversation from "./conversation.ts";
+import * as transcriptPaths from "./transcript-paths.ts";
 import { gjcAskPrompt, withGjcFallback } from "./gjc-ask.ts";
 import { gjcCustomEditorMatches, parseFallbackPrompt } from "../dialogs/fallback.ts";
 import { parsedByPublicPrompt } from "../dialogs/shared.ts";
 import * as herdr from "../herdr/client.ts";
-import { OmoAskReader, ompAsksAfter, type OmoAsks } from "../agents/omo/omo-ask.ts";
-import { answerKeys, handlePromptRequest } from "./prompt.ts";
+import { OmoAskReader, ompAsksAfter, type OmoAsks } from "../agents/common/omo-ask.ts";
+import { answerKeys } from "./prompt-answer-keys.ts";
+import { handlePromptRequest } from "./prompt.ts";
 
 /**
  * gjc 0.22.0 in Ovis (200 columns): the screen recorded while its ask selector was open, and the session's call for
@@ -223,7 +225,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
     });
 
     it("resolves paneTranscript once per gjc fallback read and skips ask Markdown when enrich is false while keeping record binding", async () => {
-      const lookup = spyOn(conversation, "paneTranscript").mockResolvedValue({
+      const lookup = spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({
         source: "gjc-transcript",
         path: fixture("open.jsonl"),
       });
@@ -256,7 +258,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
       } as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>));
       spies.push(spyOn(herdr, "paneRead").mockResolvedValue({ text: SCREEN } as Awaited<ReturnType<typeof herdr.paneRead>>));
       spies.push(spyOn(herdr, "paneSendKeys").mockImplementation(async (_id, keys) => { sentKeys.push([...keys]); }));
-      const lookup = spyOn(conversation, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
+      const lookup = spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
       spies.push(lookup);
 
       const getRes = await handlePromptRequest(new Request(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`), new URL(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`));
@@ -321,7 +323,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
       } as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>));
       spies.push(spyOn(herdr, "paneRead").mockResolvedValue({ text: SCREEN } as Awaited<ReturnType<typeof herdr.paneRead>>));
       spies.push(spyOn(herdr, "paneSendKeys").mockImplementation(async (_id, keys) => { sentKeys.push([...keys]); }));
-      const lookup = spyOn(conversation, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
+      const lookup = spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
       spies.push(lookup);
 
       const getRes = await handlePromptRequest(new Request(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`), new URL(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`));
@@ -374,7 +376,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
         }
       }));
       spies.push(spyOn(herdr, "paneSendText").mockImplementation(async (_id, text) => { sentTextsA.push(text); }));
-      const lookupA = spyOn(conversation, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
+      const lookupA = spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath });
       spies.push(lookupA);
 
       const getA = await handlePromptRequest(new Request(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneIdA)}`), new URL(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneIdA)}`));
@@ -409,7 +411,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
         pastedB = true;
         screenB = typedEditor;
       }));
-      spies.push(spyOn(conversation, "paneTranscript").mockImplementation(async () => {
+      spies.push(spyOn(transcriptPaths, "paneTranscript").mockImplementation(async () => {
         // When verifying final submit after paste, simulate the user pressing Esc back to options during the lookup
         if (pastedB) screenB = otherSelected;
         return { source: "gjc-transcript", path: sessionPathB };
@@ -474,7 +476,7 @@ describe("gjc ask cards in the agent's own Markdown", () => {
         if (keys.includes("down")) currentScreen = approvalDeny;
         else if (keys.includes("enter")) currentScreen = " $ ";
       }));
-      spies.push(spyOn(conversation, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath }));
+      spies.push(spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({ source: "gjc-transcript", path: sessionPath }));
 
       const getRes = await handlePromptRequest(new Request(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`), new URL(`http://127.0.0.1/api/pane/prompt?pane_id=${encodeURIComponent(paneId)}`));
       expect(getRes?.status).toBe(200);

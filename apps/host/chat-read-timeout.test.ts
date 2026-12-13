@@ -5,8 +5,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./index.ts";
-import { forgetTranscriptState } from "./panes/conversation.ts";
-import { socketAddress } from "./herdr/client.ts";
+import { forgetTranscriptState } from "./panes/transcript-state.ts";
+import { socketAddress } from "./herdr/legacy/socket.ts";
 
 /** One HTTP attempt: fetch may retry a connection that Bun's idle timer closed. */
 function read(url: string): Promise<{ status: number; body: any }> {

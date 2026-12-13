@@ -10,7 +10,7 @@ import { createServer } from "../../index.ts";
 import { bindTestPc, expectPcAddRefused, pcAddCases, type PcAddMode } from "../access/pc-add-policy.test-helpers.ts";
 import { handleMachineRequest } from "../../routes/machine-api.ts";
 import { MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 import { RelayService } from "../../relay/service.ts";
 import { bounded, deferred } from "../../relay/test-helpers.ts";
 import { TailnetPcError, TailnetPcs, tailnetPeers } from "./tailnet-pcs.ts";
@@ -189,7 +189,7 @@ it("tells a watching device nothing and asks no PC", async () => {
   let asked = 0;
   const manager = new MachineManager(stateDir(), {} as PushService, {} as CompletionTracker, async () => { throw new Error("local offline"); },
     { tailnet: { readStatus: async () => { asked++; return status([{ name: "pc-b", user: "9007199254740993" }]); } } });
-  const response = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/tailnet"), manager, undefined, undefined, true);
+  const response = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/tailnet"), manager, { readOnly: true });
   expect(response.status).toBe(403);
   expect(asked).toBe(0);
   await manager.stop();

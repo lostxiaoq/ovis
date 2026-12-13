@@ -5,12 +5,14 @@ import { join } from "node:path";
 import type { ApiError, OmoActivity, PaneBackgroundAgentDetail, ServerMessage } from "../../../packages/protocol/protocol.ts";
 import type { BackgroundAgentDeps } from "./background-agent.ts";
 import { claudeProjectDir } from "../agents/claude/claude-store.ts";
-import { backgroundAgentDetail, forgetSubagents } from "../agents/claude/claude-subagents.ts";
-import { forgetTranscriptState } from "./conversation.ts";
+import { forgetSubagents } from "../agents/claude/claude-subagents.ts";
+import { forgetTranscriptState } from "./transcript-state.ts";
 import { DeviceStore } from "../services/access/devices.ts";
 import { herdrRpc, paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../herdr/client.ts";
 import { createServer } from "../index.ts";
-import { handleMachineRequest, MACHINE_PROXY_PATH } from "../routes/machine-api.ts";
+import { handleMachineRequest } from "../routes/machine-api.ts";
+import { MACHINE_PROXY_PATH } from "../services/machines/machine-routing.ts";
+import { backgroundAgentDetail } from "../agents/claude/claude-subagent-detail.ts";
 import type { MachineManager } from "../services/machines/machines.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-background-agent-contract-"));

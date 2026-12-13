@@ -17,6 +17,9 @@ import { DEFAULT_ACCOUNT_SERVICE } from "../routes/static.ts";
 import { loadRelayIdentity, RelayIdentityError, rotateRelayIdentity, savedIdentityReader, savedServerId } from "./identity.ts";
 import type { RelayIdentity } from "./identity.ts";
 import { SignedInSessions } from "./admissions.ts";
+import { ResumeTable } from "./resume.ts";
+import type { RelaySession } from "./session.ts";
+import { relayClock } from "./clock.ts";
 import { DirectCarrier } from "./direct.ts";
 import type { DirectCarrierOptions } from "./direct.ts";
 import { RelayLink, relayEnforcesPasses } from "./link.ts";
@@ -24,7 +27,7 @@ import type { RelayLinkOptions } from "./link.ts";
 import { RelayPairingApprovals } from "./pairing-approvals.ts";
 import { RelayPairCodes } from "./pair-code.ts";
 import { RelayPassKeeper, type RelayPassClock } from "./pass.ts";
-import { forgetIssuedSeq, signedSuiteRecord, suitesPath } from "./suites.ts";
+import { forgetIssuedSeq, pcSuites, signedSuiteRecord, suitesPath } from "./suites.ts";
 import type { RelayPassNotice } from "./link.ts";
 
 export const ACCOUNT_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -59,7 +62,7 @@ export class AccountServiceOffError extends Error {
 
 export interface RelayServiceOptions {
   readonly stateDir: string;
-  readonly relay?: string;
+  readonly relay?: string | undefined;
   readonly app?: string;
   readonly connect?: RelayLinkOptions["connect"];
   readonly clock?: RelayLinkOptions["clock"];
@@ -84,14 +87,14 @@ export interface RelayServiceOptions {
    */
   readonly direct?: Pick<DirectCarrierOptions, "addresses" | "peerAllowed" | "preferredPort" | "refreshMs" | "advertise" | "tailnetIp" | "tailnetAddresses">;
   /** The account service a relay pass comes from (server/relay/pass.ts), or why none can be used; none is asked without it. */
-  readonly accountService?: string | Error;
+  readonly accountService?: string | Error | undefined;
   readonly accountFetch?: (request: Request) => Promise<Response>;
   readonly passClock?: RelayPassClock;
   /**
    * The relays that count as Ovis's own, the only ones a pass goes to: GLOBAL_RELAY and REGIONAL_RELAYS (or only the
    * staging copy OVIS_RELAY_URL names with OVIS_RELAY_STAGING=1) unless tests name theirs.
    */
-  readonly ovisRelays?: readonly string[];
+  readonly ovisRelays?: readonly string[] | undefined;
 }
 
 /** Ovis's staging account service (ovis-sh/account `[env.staging]`): the only one whose passes go to a staging relay. */
@@ -174,6 +177,8 @@ export class RelayService {
   private directStarting: Promise<void> = Promise.resolve();
   /** signed-in sessions over the relay links and the direct carriers alike, against one set of limits */
   private readonly signedIn = new SignedInSessions();
+  /** the sessions held through a lost carrier, over the same links and carriers, so one may come back on another route */
+  private readonly resumeTable = new ResumeTable<RelaySession>({ clock: relayClock });
   /** whether direct connections are on, read once from `relay/direct.json`: on unless turned off */
   private directOn: boolean | undefined;
 
@@ -464,8 +469,8 @@ export class RelayService {
 
   private startDirect(services: RequestServices, identity: RelayIdentity): void {
     if (!this.options.direct || !this.directAvailable || this.directCarrier || !this.directEnabled()) return;
-    this.directCarrier = new DirectCarrier({ ...this.options.direct, identity, services, port: this.port, sessions: this.signedIn,
-      suiteRecord: () => signedSuiteRecord(this.options.stateDir, identity),
+    this.directCarrier = new DirectCarrier({ ...this.options.direct, identity, services, port: this.port, sessions: this.signedIn, resumeTable: this.resumeTable,
+      suites: () => pcSuites(), suiteRecord: (suites) => signedSuiteRecord(this.options.stateDir, identity, suites),
       ...(this.options.clock ? { clock: this.options.clock } : {}), ...(this.options.serverVersion ? { serverVersion: this.options.serverVersion } : {}),
       ...(this.options.minSupportedClient ? { minSupportedClient: this.options.minSupportedClient } : {}) });
     this.directStarting = this.directCarrier.start();
@@ -525,10 +530,11 @@ export class RelayService {
       const { relay } = choice;
       if (choice.save) try { writePrivateState(this.regionPath(), { relay, measured_at: Date.now() }); } catch {}
       const regional = new RelayLink({
-        relay, identity, services, port: this.port, ...this.passOptions(relay, false), suiteRecord: () => signedSuiteRecord(this.options.stateDir, identity),
+        relay, identity, services, port: this.port, ...this.passOptions(relay, false),
+        suites: () => pcSuites(), suiteRecord: (suites) => signedSuiteRecord(this.options.stateDir, identity, suites),
         connect: this.options.connect, clock: this.options.clock, random: this.options.random, serverVersion: this.options.serverVersion,
         minSupportedClient: this.options.minSupportedClient,
-        relayHints: () => this.relayHints(), directCarriers: (tailnet) => this.directCarriers(tailnet), sessions: this.signedIn,
+        relayHints: () => this.relayHints(), directCarriers: (tailnet) => this.directCarriers(tailnet), sessions: this.signedIn, resumeTable: this.resumeTable,
         onState: (phase) => { if (this.regionalLink === regional) this.regionalPhase = phase; },
       });
       this.regionalLink = regional;
@@ -589,10 +595,10 @@ export class RelayService {
       this.startPass(this.identity);
       const link = new RelayLink({
         relay: this.relay, identity: this.identity, services, port: this.port, ...this.passOptions(this.relay, true),
-        suiteRecord: () => signedSuiteRecord(this.options.stateDir, identity),
+        suites: () => pcSuites(), suiteRecord: (suites) => signedSuiteRecord(this.options.stateDir, identity, suites),
         connect: this.options.connect, clock: this.options.clock, random: this.options.random, serverVersion: this.options.serverVersion,
         minSupportedClient: this.options.minSupportedClient,
-        relayHints: () => this.relayHints(), directCarriers: (tailnet) => this.directCarriers(tailnet), sessions: this.signedIn,
+        relayHints: () => this.relayHints(), directCarriers: (tailnet) => this.directCarriers(tailnet), sessions: this.signedIn, resumeTable: this.resumeTable,
         onState: (phase, error, code) => { if (this.link === link) { this.phase = phase; this.error = error; this.errorCode = code ?? null; } },
       });
       this.link = link;
@@ -622,6 +628,8 @@ export class RelayService {
     this.passRefused = false;
     // a code names this PC's key: it goes with the link
     this.pairCodes?.cancel();
+    // every held session ends with the service, its secrets zeroed now: the links and carriers below hold no suspended one
+    this.resumeTable.endAll();
     this.ending = Promise.all([this.ending, link?.stop(), regional?.stop(), this.stopDirect()]).then(() => undefined);
     return this.ending;
   }

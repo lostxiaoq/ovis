@@ -479,7 +479,7 @@ describe("the fake account service's doorbell and limits", () => {
   const p256dh = "B" + "A".repeat(86);
   const auth = "A".repeat(22);
   const put = (service: FakeAccountService, token: string, path: string, body: unknown, method = "PUT") =>
-    service.fetch(new Request(`${BASE}${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { authorization: `Bearer ${token}` } }));
+    service.fetch(new Request(`${BASE}${path}`, { method, body: body === undefined ? null : JSON.stringify(body), headers: { authorization: `Bearer ${token}` } }));
 
   test("other signed-in devices are rung, with no content, when a PC joins the directory or a device waits at one", async () => {
     const service = new FakeAccountService();

@@ -70,13 +70,14 @@ function flockBinding(): Flock | null {
   return flockCalls;
 }
 interface KernelLock { held(): boolean; release(): void }
+/** flock(2) on the file at `path` (made when missing), or null while another holder has it. */
 function takeKernelLock(path: string): KernelLock | null {
   // the calls first, so a library that cannot be loaded leaves no descriptor open
   const calls = flockBinding();
   if (!calls) throw new MoveLockUnsafe("This PC's C library cannot be loaded to lock a move, so Ovis cannot move this herdr session here.");
   // only this user's own regular file, never through a link: anything else there is refused, not an internal error
   let fd: number;
-  try { fd = openSync(join(dirname(path), "runtime-move.lock"), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | CLOEXEC, 0o600); }
+  try { fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | CLOEXEC, 0o600); }
   catch (error) { if (["ELOOP", "EISDIR", "ENOTDIR", "EACCES", "EPERM", "ENXIO"].includes((error as NodeJS.ErrnoException).code ?? "")) throw new MoveLockUnsafe(MOVE_LOCK_UNSAFE); throw error; }
   let locked: boolean, errno = 0;
   try {
@@ -119,7 +120,7 @@ const ask = (path: string): Promise<string | "none" | null> => new Promise((reso
 export async function takeMoveLock(asked: string, onStep?: (step: MoveLockStep) => Promise<void> | void): Promise<MoveLockHandle | null> {
   if (process.platform === "win32") throw new MoveLockUnsafe("Moving herdr's session to herdr-core runs on Linux and macOS only.");
   const path = realLockPath(asked);
-  const kernel = takeKernelLock(path);
+  const kernel = takeKernelLock(join(dirname(path), "runtime-move.lock"));
   if (!kernel) return null;
   // the socket at runtime-move.sock as well: a server of the previous version holds only that one. Its dead holder's
   // file is removed only while this server holds the kernel lock, so no other server of this version is removing it too
@@ -128,6 +129,15 @@ export async function takeMoveLock(asked: string, onStep?: (step: MoveLockStep) 
     if (!handle) kernel.release();
     return handle;
   } catch (error) { kernel.release(); throw error; }
+}
+
+/**
+ * The kernel's lock alone on the file `asked` names, in the real folder behind any symlinks: a claim no earlier Ovis
+ * version takes, so it needs no socket beside it. Null while another server holds it; freed when its holder dies.
+ */
+export function takeClaimLock(asked: string): { release: () => void } | null {
+  if (process.platform === "win32") throw new MoveLockUnsafe("Moving herdr's session to herdr-core runs on Linux and macOS only.");
+  return takeKernelLock(realLockPath(asked));
 }
 
 async function takeSocketLock(path: string, onStep: ((step: MoveLockStep) => Promise<void> | void) | undefined, kernel: KernelLock): Promise<MoveLockHandle | null> {

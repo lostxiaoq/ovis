@@ -39,17 +39,11 @@ Ovis は、エージェントが作業しているコンピューター上で動
 
 **デスクトップアプリ：** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg)（[Intel](https://ovis.sh/Ovis-mac-x64.dmg)）· [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb)（[すべてのビルド](docs/guide.md#the-desktop-app)）。ほかに何も要りません。ターミナルは、このアプリが独自に起動したものだけが表示されます。herdr や Herdr アプリですでに使っているターミナルを見るには、デスクトップアプリではなく下のコマンドでインストールしてください。
 
-**herdr や Herdr アプリを使っている場合：** コマンド 1 行で Ovis を一緒に入れられます。Linux か macOS で：
+**ターミナルから、** 3 ステップで：
 
-```bash
-curl -fsSL https://ovis.sh/install.sh | sh
-```
-
-Windows では PowerShell で：
-
-```powershell
-irm https://ovis.sh/install.ps1 | iex
-```
+1. **インストール：** Linux か macOS では `curl -fsSL https://ovis.sh/install.sh | sh`、Windows では PowerShell で `irm https://ovis.sh/install.ps1 | iex`。
+2. **開く：** http://127.0.0.1:7317（画面のある PC ではインストーラーが開きます）。
+3. **ランタイム：** Linux と macOS に新しく入れると herdr-core を入れて使います（Herdr アプリがあればそのアプリのものを使います）。herdr か以前の Ovis プラグインがあれば herdr のままです。Herdr アプリがあってもその herdr-core が応答しなければ herdr を使い、herdr-core はダウンロードしません。Windows では herdr-core があって herdr がないときを除いて herdr を使い、ほかの方法で起動した Ovis も herdr を使います。どちらで動いているかは **設定 > ランタイム** で確認でき、サポートされているリリースでは変更もできます。
 
 **スマートフォンで：** iPhone アプリは [App Store](https://apps.apple.com/app/id6824664162)、Android アプリは [Google Play](https://play.google.com/store/apps/details?id=sh.ovis.app) にあります（署名済み [GitHub APK / Obtainium](docs/guide.md#android-apk-without-google-play) も利用できます）。アプリは **PC を接続** 画面から始まります。[スマートフォンの設定 →](docs/guide.md#on-your-phone)
 

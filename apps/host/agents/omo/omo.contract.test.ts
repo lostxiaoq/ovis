@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { herdrRpc, sessionSnapshot, workspaceClose, workspaceCreate } from "../../herdr/client.ts";
-import { labelOmoPanes, paneTranscript } from "../../panes/conversation.ts";
+import { labelOmoPanes, paneTranscript } from "../../panes/transcript-paths.ts";
 import { isOmoProcess, omoPanes, omoSessionForPane, omoTranscriptForPane, omoTranscriptsOfCwd, type ProcessInfo } from "./omo.ts";
 import { createServer } from "../../index.ts";
 import type { ConversationResponse } from "../../../../packages/protocol/protocol.ts";
-import { startShellAgent } from "../common/shell-agent.ts";
+import { startShellAgent } from "../shell-agents.ts";
 import { processStartedAt } from "../../platform/process-start.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-omo-binding-"));

@@ -10,8 +10,9 @@ import "./CommandPalette.css";
 
 import type { DirectoryListing, HerdrPane, PluginActions, SessionSnapshot, TabInfo } from "../../../../packages/protocol/protocol.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
-import { ApiError } from "../lib/api.ts";
+import { ApiError } from "@ovis/sdk/host";
 import { knownStatus, STATUS_WORD } from "../lib/status.ts";
+import { useRosterMachines } from "../lib/rosterStore.ts";
 import { useSidebarActivity } from "../lib/sidebarActivity.tsx";
 import { zoomMode } from "../lib/layoutMap.ts";
 import type { AppActions, PaneView } from "../lib/actions.ts";
@@ -21,7 +22,7 @@ import { Ownership, runPluginActionToEnd } from "../lib/pluginRun.ts";
 import { modalOpenBesides, shortcutDisplayKeys, formatKeys, type ShortcutId } from "../lib/shortcuts.ts";
 import { useSettings } from "../lib/settings.ts";
 import { AgentMark } from "./AgentMark.tsx";
-import { displayPaneTitle, StatusBadge } from "./Sidebar.tsx";
+import { displayPaneTitle, StatusBadge } from "./SidebarParts.tsx";
 import { useSettingsPages } from "../lib/settingsPages.ts";
 import { folderName, taskTitle, unsaidLine } from "../lib/paneName.ts";
 import { agentTabName } from "../lib/sidebarAgents.ts";
@@ -67,7 +68,7 @@ interface PaletteAction {
   label: string;
   icon: ComponentType;
   shortcut?: ShortcutId;
-  detail?: string;
+  detail?: string | undefined;
   keepOpen?: boolean;
   run: () => void;
 }
@@ -84,7 +85,7 @@ interface FolderBrowse { directory: string; listing: DirectoryListing | null; er
 interface PaletteSectionView {
   id: string;
   heading: string;
-  machineName?: string;
+  machineName?: string | undefined;
   workspaceId?: string;
   machineId?: string;
   branch: string | null;
@@ -145,7 +146,7 @@ function PaletteFilters({ label, onKeyDown, children }: { label: string; onKeyDo
   return <div ref={row} className="palette-filters" role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>{children}</div>;
 }
 
-function ShortcutHint({ shortcutId }: { shortcutId?: ShortcutId }) {
+function ShortcutHint({ shortcutId }: { shortcutId?: ShortcutId | undefined }) {
   const { settings } = useSettings();
   if (!shortcutId) return null;
   const keys = formatKeys(shortcutDisplayKeys(shortcutId, settings.shortcutOverrides));
@@ -167,7 +168,8 @@ export function paletteUse(id: string): TelemetryAction | undefined {
   return PALETTE_ACTIONS[id];
 }
 
-export function CommandPalette({ open, initialQuery = "", onClose, machines, onSelect, snapshot, online, selectedPaneId, view, actions, watching = false }: CommandPaletteProps) {
+export function CommandPalette({ open, initialQuery = "", onClose, machines: listed, onSelect, snapshot, online, selectedPaneId, view, actions, watching = false }: CommandPaletteProps) {
+  const machines = useRosterMachines(listed, open);
   const t = useT();
   const { settings } = useSettings();
   const firstLines = useSyncExternalStore(subscribeTabLabels, shownTabLabels, shownTabLabels);

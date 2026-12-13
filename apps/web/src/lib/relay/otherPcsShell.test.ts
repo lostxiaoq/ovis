@@ -1,10 +1,10 @@
 import { seedOpenCaches } from "./openCaches.fixture.ts";
-import { newKey } from "../account/store.ts";
+import { newKey } from "../../../../../packages/account/store.ts";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement, useEffect } from "react";
 import type { Machine } from "../../../../../packages/protocol/machines.ts";
 import type { MyPc } from "../account/myPcs.ts";
-import type { SignInKey } from "../account/store.ts";
+import type { SignInKey } from "../../../../../packages/account/store.ts";
 import { fakeIndexedDB } from "../indexedDB.fake.ts";
 import { openPage } from "../page.fixture.ts";
 import { AccountOpenUnsupportedError } from "../../../../../packages/mux/relay-channel.ts";
@@ -114,7 +114,10 @@ describe("the account's PCs the sidebar lists (shellOtherPcs, pcOpenability)", (
       } finally { installOtherPcs(null); }
     });
     // what the myPcs read makes of a PC a finished pairing here lists: the pairing's row, with the account's route for the key
-    const pairedRow: MyPc = { ...row, paired: true, join: undefined, accountRoute: { server_public_key: "server-key", relay: "wss://relay.example" } };
+    const { join: _join, ...unjoined } = row;
+    const pairedRow: MyPc = { ...unjoined, paired: true, accountRoute: { server_public_key: "server-key", relay: "wss://relay.example" } };
+    // the same PC when it does not take the account's devices: only the pairing here opens it
+    const { accountOpen: _accountOpen, ...pairedOnly } = pairedRow;
     /** Each open the tree asks for, by the way it went (the account key or the pairing's own row); the last one asked ends the test's opens. */
     const opens = async (pc: MyPc, device: RelayDevice, refuse: (accountKey: boolean) => Error, expected: number) => {
       await indexedDeviceStore.update(device.server_id, () => device);
@@ -166,6 +169,33 @@ describe("the account's PCs the sidebar lists (shellOtherPcs, pcOpenability)", (
       } finally { pcs.dispose(); }
     };
 
+    // DESIGN 2.3: a sidebar PC's one-time notice is used up only by the banner that drew it, never by the open itself
+    it("gives neither the account key's open nor the saved pairing's a notice listener", async () => {
+      const device = await saved("paired");
+      await indexedDeviceStore.update(device.server_id, () => device);
+      const listeners: ((notice: "pc_suite_off") => void)[] = [];
+      const both = Promise.withResolvers<void>();
+      const signInKey = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"])).privateKey;
+      const openKey = { account: "acct", sign_in_id: "s1", no: 1, key: { private_key: signInKey, public_spki: "account-spki" } } as unknown as SignInKey;
+      const pcs = shellOtherPcs({
+        label: "test", account: { ...signedIn(null), openKey, state: { kind: "signed-in", provider: "github", pcs: [pairedRow], error: null } },
+        open: async (_offer, options?: RelayTransportOptions) => {
+          listeners.push(options?.onSecurityNotice as (notice: "pc_suite_off") => void);
+          if (listeners.length === 2) both.resolve();
+          // the account's key first, turned down by an old PC: the saved pairing is the second way
+          if (options?.accountOpensAll === true) throw new AccountOpenUnsupportedError();
+          throw stop();
+        },
+      });
+      try {
+        await pcs.readAccount();
+        pcs.setCandidates([{ server_id: row.server_id, name: "Desk", relay: "wss://relay.example" }]);
+        pcs.setInUse(otherPcId(row.server_id));
+        await Promise.race([both.promise, new Promise((_, fail) => setTimeout(() => fail(new Error(`opened ${listeners.length}`)), 3_000))]);
+      } finally { pcs.dispose(); }
+      expect(listeners.map((listener) => listener === undefined)).toEqual([true, true]);
+    });
+
     it("PR 16: counts a tree the account key opened as account_key", async () => {
       expect(await counts(pairedRow, await saved("paired"), () => null)).toEqual(["account_key"]);
     });
@@ -175,7 +205,7 @@ describe("the account's PCs the sidebar lists (shellOtherPcs, pcOpenability)", (
     });
 
     it("PR 16: counts a tree only a pairing here opens as saved_pairing", async () => {
-      expect(await counts({ ...pairedRow, accountOpen: undefined }, await saved("paired"), () => null)).toEqual(["saved_pairing"]);
+      expect(await counts(pairedOnly, await saved("paired"), () => null)).toEqual(["saved_pairing"]);
     });
 
     it("keeps a PC as removed only when it turned this device's own pairing away, never when it turned the account key away", async () => {
@@ -202,7 +232,7 @@ describe("the account's PCs the sidebar lists (shellOtherPcs, pcOpenability)", (
       // the account key, no pairing here: the account's word, which a newer read can change
       expect(await keptAfterRefusal(row, await saved(null))).toEqual([]);
       // this device's own pairing: the PC revoked it
-      expect(await keptAfterRefusal({ ...pairedRow, accountOpen: undefined }, await saved("paired"))).toEqual([[row.server_id, null, "revoked"]]);
+      expect(await keptAfterRefusal(pairedOnly, await saved("paired"))).toEqual([[row.server_id, null, "revoked"]]);
     });
 
     it("lists the same sidebar rows and opens them the same way after clearing browser storage", async () => {

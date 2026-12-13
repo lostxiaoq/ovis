@@ -1,5 +1,4 @@
 /** Connection-owned pending messages survive navigation, but never a lost connection. */
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +10,10 @@ import { herdrRpc, paneSplit, tabCreate, tabRename, workspaceClose, workspaceCre
 import type { ClientMessage, PendingMessage, ServerMessage } from "../packages/protocol/protocol.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("pending-pane-switch-regression");
+await import("./test-herdr.ts");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-pending-switch-")));
 const workspaces: string[] = [];
 let server: ReturnType<typeof createServer> | undefined;
@@ -48,7 +50,7 @@ try {
     assert.equal(bytes(), expected, label);
   };
   await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "claude", state: "working" });
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--accept-lang=en-US"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", alertsOn: false })));

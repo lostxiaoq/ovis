@@ -25,14 +25,21 @@ import { forgetHistoryChains } from "../agents/codex/codex.ts";
 import { DevinHistoryChanged } from "../agents/devin/devin.ts";
 import * as devinSession from "../agents/devin/devin-session.ts";
 import * as omo from "../agents/omo/omo.ts";
+import * as processEnv from "../platform/process-env.ts";
 import * as gjcRuntime from "../agents/gjc/gjc-runtime.ts";
+import * as agentProcesses from "../agents/common/agent-processes.ts";
 import * as processStart from "../platform/process-start.ts";
 import * as runtime from "../herdr-core/runtime.ts";
 import * as served from "../runtime/capabilities.ts";
 import { HERDR_CORE } from "../runtime/capabilities.ts";
 import { claudeProjectDir } from "../agents/claude/claude-store.ts";
 import { launchedAgents } from "./launched-agents.ts";
-import { agyTranscriptPage, claudePanePid, claudePaneSession, ConversationReadPending, ConversationUnavailable, devinSessionForPane, forgetPaneTranscriptState, forgetTranscriptState, HistoryChanged, isDevinProcess, isOmoProcess, ompSessionStore, paneConversation, paneProcessRoots, paneRunsOmo, paneTranscript, parseClaudeTranscript, stoppedAgentJob, unwrapPastes, toolOutput, transcriptImageAsync, transcriptPage, transcriptToolOutput, TRANSCRIPT_WINDOW_BYTES } from "./conversation.ts";
+import { ConversationReadPending, ConversationUnavailable, devinSessionForPane, HistoryChanged, isDevinProcess, isOmoProcess, paneConversation, parseClaudeTranscript, unwrapPastes, toolOutput, transcriptToolOutput, TRANSCRIPT_WINDOW_BYTES } from "./conversation.ts";
+import { forgetPaneTranscriptState, forgetTranscriptState } from "./transcript-state.ts";
+import { claudePanePid, claudePaneSession } from "./transcript-claude.ts";
+import { ompSessionStore, paneProcessRoots, paneRunsOmo, paneTranscript, stoppedAgentJob } from "./transcript-paths.ts";
+import { transcriptImageAsync } from "./transcript-images.ts";
+import { agyTranscriptPage, transcriptPage } from "./transcript-pages.ts";
 
 it("sees an OmO below its own Windows pane shell, not below another pane's, with or without a supplied list", async () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -41,7 +48,7 @@ it("sees an OmO below its own Windows pane shell, not below another pane's, with
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: shellOnly });
   const shell = (pid: number) => ({ pid, parent: 1, path: "C:\\Windows\\powershell.exe", commandLine: "powershell.exe" });
   const omo = (pid: number, parent: number) => ({ pid, parent, path: "C:\\node.exe", commandLine: "node.exe C:\\node_modules\\omo-ai\\bin\\omo.js" });
-  const table = spyOn(gjcRuntime, "recentProcessTable").mockResolvedValue([shell(100), omo(101, 100), shell(200), omo(201, 200)]);
+  const table = spyOn(agentProcesses, "recentProcessTable").mockResolvedValue([shell(100), omo(101, 100), shell(200), omo(201, 200)]);
   const alive = spyOn(processStart, "processAlive").mockReturnValue(true);
   const born = spyOn(processStart, "processStartedAt").mockReturnValue(null);
   const home = mkdtempSync(join(tmpdir(), "herdr-omo-win-home-"));
@@ -52,6 +59,8 @@ it("sees an OmO below its own Windows pane shell, not below another pane's, with
   try {
     expect(await paneRunsOmo("own-pane")).toBe(true);
     expect(await paneRunsOmo("own-pane", shellOnly)).toBe(true);
+    // the spy on the module that owns the table is the one the pane lookup reads
+    expect(table).toHaveBeenCalled();
     table.mockResolvedValue([shell(100), shell(200), omo(201, 200)]);
     expect(await paneRunsOmo("own-pane")).toBe(false);
     expect(await paneRunsOmo("own-pane", shellOnly)).toBe(false);
@@ -243,7 +252,7 @@ describe("pane process roots", () => {
     });
     const identity = spyOn(omo, "omoProcessIdentity").mockImplementation((process) =>
       ({ agentDir: "/fixture-agent", heldIds: process.pid === 302 ? ["sess-1"] : [], custom: false, held: process.pid === 302 }));
-    const environ = spyOn(omo, "processEnviron").mockReturnValue(null);
+    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
     try {
       const roots = await paneProcessRoots("omo-held-fixture", "claude");
       expect(roots.pid).toBe(302);
@@ -267,7 +276,7 @@ describe("pane process roots", () => {
         ],
       });
       const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-      const environ = spyOn(omo, "processEnviron").mockReturnValue(["AGENT_HOME=/fixture"]);
+      const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["AGENT_HOME=/fixture"]);
       try {
         expect(await paneProcessRoots("process-fixture", agent)).toMatchObject({
           omo: null, environ: ["AGENT_HOME=/fixture"], pid: 102, cwd: "/agent",
@@ -288,7 +297,7 @@ describe("pane process roots", () => {
     const front = recorded["pane.process_info"].process_info.foreground_processes[0];
     const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue(recorded["pane.process_info"]);
     const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(omo, "processEnviron").mockReturnValue(["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"]);
+    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"]);
     try {
       expect(await paneProcessRoots("gentle-shell-fixture", "pi")).toMatchObject({
         omo: null, environ: ["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"], pid: front.pid, cwd: front.cwd,
@@ -308,7 +317,7 @@ describe("pane process roots", () => {
       ] },
     });
     const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(omo, "processEnviron").mockReturnValue(null);
+    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
     try {
       expect((await paneProcessRoots("runtime-fixture", "codex")).pid).toBe(102);
       expect(await paneProcessRoots("runtime-fixture", "claude")).toMatchObject({ omo: null, environ: null, pid: null, cwd: null });
@@ -327,7 +336,7 @@ describe("pane process roots", () => {
       ] },
     });
     const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(omo, "processEnviron").mockReturnValue(["CODEX_HOME=/fixture"]);
+    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["CODEX_HOME=/fixture"]);
     try {
       expect(await paneProcessRoots("launcher-fixture", "codex")).toMatchObject({ pid: 202, cwd: "/native", environ: ["CODEX_HOME=/fixture"] });
       expect(environ).toHaveBeenCalledWith(202);
@@ -396,7 +405,7 @@ describe("Devin pane identity", () => {
     expect(devinSessionForPane(pane, [pane, shell], ["/bin/devin", "--resume=two"])).toBe("two");
     expect(() => devinSessionForPane(reported, [reported], ["/bin/devin", "--resume", "two"])).toThrow(ConversationUnavailable);
     expect(() => devinSessionForPane(reported, [reported], ["/bin/devin", "--resume=one", "-r", "two"])).toThrow(ConversationUnavailable);
-    expect(() => devinSessionForPane(reported, [reported, { ...peer, agent_session: reported.agent_session }], ["/bin/devin"])).toThrow(ConversationUnavailable);
+    expect(() => devinSessionForPane(reported, [reported, { ...peer, agent_session: reported.agent_session ?? null }], ["/bin/devin"])).toThrow(ConversationUnavailable);
     expect(() => devinSessionForPane(pane, [pane], ["/bin/devin", "--", "--resume", "one"])).toThrow(ConversationUnavailable);
     expect(() => devinSessionForPane(pane, [pane], ["/bin/devin", "--resume"])).toThrow(ConversationUnavailable);
   });
@@ -520,7 +529,7 @@ describe("Devin pane identity", () => {
       mockedProcesses = [{ argv: ["/usr/bin/vim", "/usr/local/bin/devin"] }];
       await expect(paneConversation(pane.pane_id, undefined, {}, dbPath)).rejects.toThrow(ConversationUnavailable);
       mockedProcesses = [{ argv: ["/usr/local/bin/devin"] }];
-      mockedPanes = [{ ...pane, agent_session: undefined }];
+      mockedPanes = [{ ...pane, agent_session: null }];
       await expect(paneConversation(pane.pane_id, undefined, {}, dbPath)).rejects.toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
       mockedProcesses = [{ argv: ["/usr/local/bin/devin", "--resume=one"] }];
       expect((await paneConversation(pane.pane_id, undefined, {}, dbPath)).turns).toEqual(answer.turns);
@@ -5066,7 +5075,7 @@ it("finds the Claude below a Windows pane's shell and its session by the PID rec
   const rpc = spyOn(herdr, "herdrRpc").mockImplementation((async (method: string) => method === "agent.get"
     ? { agent: {} }
     : { process_info: { shell_pid: 3244, foreground_processes: [{ pid: 3244, name: "pwsh.exe", argv: ["C:\\Program Files\\PowerShell\\7\\pwsh.exe"] }] } }) as unknown as typeof herdr.herdrRpc);
-  const table = spyOn(gjcRuntime, "recentProcessTable").mockResolvedValue([
+  const table = spyOn(agentProcesses, "recentProcessTable").mockResolvedValue([
     { pid: 3244, parent: 900, path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", commandLine: "pwsh.exe", started: started - 60_000 },
     { pid: 10108, parent: 3244, path: "C:\\Users\\demo\\.local\\bin\\claude.exe", commandLine: "claude", started },
   ]);
@@ -5336,7 +5345,7 @@ it("finds a Windows pane's session by the child claude.exe holding the PID recor
   writeFileSync(pidRecord, JSON.stringify({ pid: 20108, kind: "interactive", sessionId: session, procStart }));
   const shellOnly = { shell_pid: 3244, foreground_processes: [{ pid: 3244, name: "pwsh.exe", argv: ["C:\\Program Files\\PowerShell\\7\\pwsh.exe"] }] };
   const rpc = spyOn(herdr, "herdrRpc").mockImplementation((async (method: string) => method === "agent.get" ? { agent: {} } : { process_info: shellOnly }) as unknown as typeof herdr.herdrRpc);
-  const table = spyOn(gjcRuntime, "recentProcessTable").mockResolvedValue([
+  const table = spyOn(agentProcesses, "recentProcessTable").mockResolvedValue([
     { pid: 3244, parent: 900, path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", commandLine: "pwsh.exe", started: started - 60_000 },
     { pid: 20107, parent: 3244, path: exe, commandLine: `"${exe}"`, started: started - 1_000 },
     { pid: 20108, parent: 20107, path: exe, commandLine: `"${exe}" --permission-mode auto`, started },

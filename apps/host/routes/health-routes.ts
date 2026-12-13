@@ -1,10 +1,11 @@
-import { errorResponse, jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { errorResponse } from "../herdr/worded-errors.ts";
 import type { HealthAuth, SecuritySummary } from "../../../packages/protocol/protocol.ts";
 import { bearerMatches } from "../services/access/auth.ts";
 import { bindScope, lanExposed } from "../services/access/access.ts";
 import { machineHealth } from "../services/machines/machine-profile.ts";
 import { appBuild } from "../services/updates/app-revision.ts";
-import { attachableIdentity } from "../pty/sidecar.ts";
+import { attachableIdentity } from "../herdr/terminal-select.ts";
 import { BRIDGE_PROTOCOL } from "../../../packages/protocol/machines.ts";
 import { runtime } from "../herdr-core/runtime.ts";
 import { ping } from "../herdr/client.ts";

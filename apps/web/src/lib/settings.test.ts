@@ -12,12 +12,16 @@ import { DEFAULT_KEY_BAR_ITEMS, KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS, migrateK
 import { SHARED_SETTING_KEYS } from "../../../../packages/protocol/preferences.ts";
 import { TELEMETRY_SETTINGS_KEYS, TELEMETRY_THEME_SIDE_KEYS, telemetrySettings } from "../../../../packages/protocol/telemetry.ts";
 import { NOTICE_VERSION } from "../../../../packages/protocol/telemetry-notice.ts";
-import { SETTING_SCOPE, telemetrySettingsSnapshot, alertPrefs, CHAT_FONT_MAX, CHAT_FONT_MIN, CHAT_LANE_MAX_REM, CHAT_LANE_MIN, CHAT_WIDTHS, chatFontSize, chatLaneLength, DEFAULT_SETTINGS, QUICK_REPLIES_MAX, QUICK_REPLY_MAX_CHARS, quickReplyButtons, sanitizeSettings, terminalScrollbackBytes, terminalTheme, forgetPaneViews, DICTATION_LANGUAGES, VOICE_BUTTONS, VOICE_ENGINES, wantsVoiceInput } from "./settings.ts";
-import { applyToDocument, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, loadSettings, pcLoadOn, saveBootRows, saveSettings, secretFieldOn, TERMINAL_SECRET_FIELD_STORAGE_KEY, WORKING_STYLE_STORAGE_KEY, WORKING_STYLES } from "./settings.ts";
+import { SETTING_SCOPE, telemetrySettingsSnapshot, alertPrefs, CHAT_LANE_MAX_REM, CHAT_LANE_MIN, chatFontSize, chatLaneLength, quickReplyButtons, terminalScrollbackBytes, terminalTheme, forgetPaneViews, wantsVoiceInput } from "./settings.ts";
+import { CHAT_WIDTHS, DEFAULT_SETTINGS, DICTATION_LANGUAGES, VOICE_BUTTONS, VOICE_ENGINES } from "./settings-model.ts";
+import { CHAT_FONT_MAX, CHAT_FONT_MIN, QUICK_REPLIES_MAX, QUICK_REPLY_MAX_CHARS, sanitizeSettings } from "./settings-sanitize.ts";
+import { applyToDocument, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, loadSettings, pcLoadOn, saveBootRows, saveSettings, secretFieldOn, TERMINAL_SECRET_FIELD_STORAGE_KEY, WORKING_STYLE_STORAGE_KEY } from "./settings.ts";
+import { WORKING_STYLES } from "./settings-model.ts";
 import { customRow, NO_CUSTOM_THEMES, readThemeFile, withTheme } from "./customThemes.ts";
 import { CUSTOM_ROWS_STORAGE_KEY, CUSTOM_THEMES_STORAGE_KEY } from "./themeBoot.ts";
 import { sanitizeSettings as oldSanitizeSettings, saveSettings as oldSaveSettings } from "./settings.legacy-fixture.ts";
 import { themeFor } from "./themeFor.ts";
+import { RENDERER_KEY } from "./ghostty/rendererPick.ts";
 import { readStoredAppearance, storedAppearance } from "./themeBoot.ts";
 
 describe("saved theme migration", () => {
@@ -263,6 +267,30 @@ describe("saved theme migration", () => {
     expect([loadSettings().terminalScrollbackMb, loadSettings().terminalFontSize]).toEqual([2, 18]);
     saveSettings({ ...loadSettings(), terminalScrollbackMb: null });
     expect(loadSettings().terminalScrollbackMb).toBeNull();
+  });
+
+  it("keeps the terminal renderer in the key the renderer reads, out of an old tab's whole-record save", () => {
+    expect(loadSettings().terminalRenderer).toBe("auto");
+    saveSettings(sanitizeSettings({ terminalRenderer: "dom" }));
+    expect(JSON.parse(records.get(main) ?? "{}")).not.toHaveProperty("terminalRenderer");
+    expect(records.get(RENDERER_KEY)).toBe(JSON.stringify("dom"));
+    oldSaveSettings({ ...readOld(), terminalFontSize: 18 });
+    expect([loadSettings().terminalRenderer, loadSettings().terminalFontSize]).toEqual(["dom", 18]);
+    // the switch before Settings wrote the bare word
+    records.set(RENDERER_KEY, "webgl2");
+    expect(loadSettings().terminalRenderer).toBe("webgl2");
+    saveSettings({ ...loadSettings(), terminalRenderer: "auto" });
+    expect(loadSettings().terminalRenderer).toBe("auto");
+  });
+
+  it("keeps typing shown before its echo, and its underline, in their own keys, out of an old tab's whole-record save", () => {
+    expect([loadSettings().predictiveEcho, loadSettings().predictiveEchoUnderline]).toEqual(["off", true]);
+    saveSettings(sanitizeSettings({ predictiveEcho: "always", predictiveEchoUnderline: false }));
+    expect(Object.keys(JSON.parse(records.get(main) ?? "{}")).filter((key) => key.startsWith("predictiveEcho"))).toEqual([]);
+    oldSaveSettings({ ...readOld(), terminalFontSize: 18 });
+    expect([loadSettings().predictiveEcho, loadSettings().predictiveEchoUnderline, loadSettings().terminalFontSize]).toEqual(["always", false, 18]);
+    saveSettings({ ...loadSettings(), predictiveEcho: "auto", predictiveEchoUnderline: true });
+    expect([loadSettings().predictiveEcho, loadSettings().predictiveEchoUnderline]).toEqual(["auto", true]);
   });
 
   it("keeps Tabs on a phone in its own key, out of an old tab's whole-record save", () => {
@@ -831,6 +859,20 @@ it("keeps a terminal's scrollback at one of the offered sizes, and gives a new t
   const kept = (value: unknown) => sanitizeSettings({ terminalScrollbackMb: value }).terminalScrollbackMb;
   expect([kept(undefined), kept(2), kept(50), kept(7), kept(0), kept(-10), kept("20"), kept(1e9)]).toEqual([null, 2, 50, null, null, null, null, null]);
   expect([null, 2, 20].map((terminalScrollbackMb) => terminalScrollbackBytes({ terminalScrollbackMb }))).toEqual([10_000_000, 2_000_000, 20_000_000]);
+});
+
+it("keeps the terminal renderer on Auto unless WebGL2 or DOM was chosen, for this device", () => {
+  const kept = (value: unknown) => sanitizeSettings({ terminalRenderer: value }).terminalRenderer;
+  expect([kept(undefined), kept("webgl2"), kept("dom"), kept("auto"), kept("canvas"), kept(true)]).toEqual(["auto", "webgl2", "dom", "auto", "auto", "auto"]);
+  expect(SETTING_SCOPE.terminalRenderer).toBe("device");
+});
+
+it("keeps predictive echo Off, an experiment nobody gets unless they turn it on, with its underline on unless turned off", () => {
+  const kept = (value: unknown) => sanitizeSettings({ predictiveEcho: value }).predictiveEcho;
+  expect([kept(undefined), kept("auto"), kept("always"), kept("off"), kept("on"), kept(true), kept(0)]).toEqual(["off", "auto", "always", "off", "off", "off", "off"]);
+  const underline = (value: unknown) => sanitizeSettings({ predictiveEchoUnderline: value }).predictiveEchoUnderline;
+  expect([underline(undefined), underline(true), underline(false), underline("false")]).toEqual([true, true, false, true]);
+  expect([SETTING_SCOPE.predictiveEcho, SETTING_SCOPE.predictiveEchoUnderline]).toEqual(["device", "device"]);
 });
 
 it("keeps the suggestion chip off until this device turns it on, whatever an older version stored", () => {

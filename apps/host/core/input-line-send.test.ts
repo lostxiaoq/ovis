@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { FALLBACK_ENTER_WITHHELD_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
 import * as client from "../herdr/client.ts";
 import { createSubmitText } from "./composer.ts";
+import { ovisWriter } from "../terminal/input-ledger.ts";
 
 afterEach(() => mock.restore());
 
@@ -23,9 +24,15 @@ const herdr = () => ({
 it("sends one long input line to the pane's agent as its prompt, not typed raw", async () => {
   const { prompt, typed, keys } = herdr();
   await submitter()("w:p1", LONG, LONG, Date.now(), true);
-  expect(prompt).toHaveBeenCalledWith("w:p1", LONG, undefined, expect.any(Function));
+  expect(prompt).toHaveBeenCalledWith("w:p1", LONG, undefined, expect.any(Function), expect.objectContaining({ paneId: "w:p1" }));
   expect(typed).not.toHaveBeenCalled();
   expect(keys).not.toHaveBeenCalled();
+});
+
+it("records the send in the input ledger as the composer's, from the connection that sent it", async () => {
+  const { prompt } = herdr();
+  await submitter()("w:p1", LONG, LONG, Date.now(), true, undefined, { writer: ovisWriter("composer", "conn-1") });
+  expect(prompt.mock.calls[0]?.[4]).toMatchObject({ paneId: "w:p1", writer: ovisWriter("composer", "conn-1") });
 });
 
 it.each([
@@ -60,15 +67,15 @@ it.each(["Up/Down and Enter.", "Up/Down to select a row, Enter to confirm."])("s
   await submitter()("w:p1", message, message.replaceAll("\n", "\r"), Date.now());
   expect(typed).toHaveBeenCalledTimes(1);
   expect(keys).toHaveBeenCalledTimes(1);
-  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function));
+  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
 });
 
 it("still types a short input line, an answer into an open menu included", async () => {
   const { prompt, typed, keys } = herdr();
   await submitter()("w:p1", "2", "2", Date.now(), true);
   expect(prompt).not.toHaveBeenCalled();
-  expect(typed).toHaveBeenCalledWith("w:p1", "2", undefined, expect.any(Function));
-  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function));
+  expect(typed).toHaveBeenCalledWith("w:p1", "2", undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
+  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
 });
 
 for (const code of ["agent_not_found", "agent_not_ready", "agent_blocked"]) {
@@ -76,8 +83,8 @@ for (const code of ["agent_not_found", "agent_not_ready", "agent_blocked"]) {
     const { prompt, typed, keys } = herdr();
     prompt.mockRejectedValue(new client.HerdrError(code, "fixture refusal"));
     await submitter()("w:p1", LONG, LONG, Date.now(), true);
-    expect(typed).toHaveBeenCalledWith("w:p1", LONG, undefined, expect.any(Function));
-    expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function));
+    expect(typed).toHaveBeenCalledWith("w:p1", LONG, undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
+    expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
   });
 }
 
@@ -111,8 +118,8 @@ it("sends chat text through the guarded terminal path when a custom dsh agent ha
   spyOn(client, "paneRead").mockResolvedValue({ text: "dsh> " } as Awaited<ReturnType<typeof client.paneRead>>);
   prompt.mockRejectedValue(new client.HerdrError("agent_not_ready", "custom dsh agent"));
   await submitter()("w:p1", "hello dsh", "hello dsh", Date.now(), false);
-  expect(typed).toHaveBeenCalledWith("w:p1", "hello dsh", undefined, expect.any(Function));
-  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function));
+  expect(typed).toHaveBeenCalledWith("w:p1", "hello dsh", undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
+  expect(keys).toHaveBeenCalledWith("w:p1", ["Enter"], undefined, expect.any(Function), undefined, undefined, expect.objectContaining({ paneId: "w:p1" }));
 });
 
 // Devin's folder trust (Devin 3000.12.43), which herdr reports as Devin at rest: agent.prompt's paste and Enter would

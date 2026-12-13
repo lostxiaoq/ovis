@@ -5,7 +5,10 @@ import * as fsp from "node:fs/promises";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { forgetTranscriptState, paneConversation, paneTranscript, toolOutput, transcriptPage } from "../../panes/conversation.ts";
+import { paneConversation, toolOutput } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
+import { paneTranscript } from "../../panes/transcript-paths.ts";
+import { transcriptPage } from "../../panes/transcript-pages.ts";
 import { ConversationUnavailable } from "../common/conversation-shared.ts";
 import { FileBusyError, fileTask, setFilePoolOptions } from "../../platform/file-pool.ts";
 import { runFileTask, type FileTask } from "../../services/files/file-tasks.ts";
@@ -1020,8 +1023,8 @@ describe("Letta conversation binding", () => {
     symlinkSync(owner.cwd, join(root, "link"));
     const peer = { ...pane("w2:p1", "default:agent-local-b", join(root, "link")), cwd: join(root, "elsewhere") } as HerdrPane;
     expect(await lettaRecordOwned(target, [target, peer], owner)).toBe(false);
-    expect(await lettaRecordOwned(target, [target, { ...peer, agent: "letta", agent_session: undefined } as HerdrPane], owner)).toBe(false);
-    expect(await lettaRecordOwned(target, [target, { ...peer, agent: "claude", agent_session: undefined } as HerdrPane], owner)).toBe(true);
+    expect(await lettaRecordOwned(target, [target, { ...peer, agent: "letta", agent_session: null }], owner)).toBe(false);
+    expect(await lettaRecordOwned(target, [target, { ...peer, agent: "claude", agent_session: null }], owner)).toBe(true);
     expect(await lettaRecordOwned(target, [target, pane("w3:p1", "conv-x", root)], owner)).toBe(true);
   });
 

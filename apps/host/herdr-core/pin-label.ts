@@ -4,7 +4,8 @@ import { makeLineReader } from "../../../packages/hc/line-reader.ts";
 import { MAX_PINS, type PreferencesChange, type SharedPreferences } from "../../../packages/protocol/preferences.ts";
 import { readStateDocument, writeStateDocument } from "../platform/state-document.ts";
 import type { HcConnection } from "../../../packages/hc/connection.ts";
-import { isRecord, onOtherMachine } from "../../../packages/hc/snapshot.ts";
+import { isRecord } from "../../../packages/hc/record.ts";
+import { onOtherMachine } from "../../../packages/hc/snapshot.ts";
 
 /**
  * Pinned agents, shared by every Herdr client (herdr-app docs/labels.md): present and non-empty,
@@ -38,7 +39,14 @@ export function bridgePins(hc: Hc, store: PinStore, machineId: string, stateDir:
   let core = "";
   const keyOf = (address: string) => `${machineId}:${address}`;
   const agreedKey = (address: string) => `${core}/${address}`;
-  const listed = (address: string) => (store.get().pins ?? []).includes(keyOf(address));
+  /**
+   * An Ovis pin keeps only a terminal's address, which another core's terminal may share (the desktop app moving to
+   * another hc session keeps its pins): it is the core's that agreed it pinned, and of another core it is not listed
+   * here until this core agrees it too. It is neither copied to this core's terminal nor dropped from the list.
+   */
+  const elsewhere = (address: string) => agreed.get(agreedKey(address)) !== true
+    && [...agreed].some(([key, pinned]) => pinned && key !== agreedKey(address) && key.slice(key.indexOf("/") + 1) === address);
+  const listed = (address: string) => (store.get().pins ?? []).includes(keyOf(address)) && !elsewhere(address);
   let stopped = false;
   let closeStream: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;

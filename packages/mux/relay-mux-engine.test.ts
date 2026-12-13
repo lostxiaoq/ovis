@@ -1631,3 +1631,20 @@ describe("S2-25 a held refusal reaches the app with its hold state (S25)", () =>
     expect(received?.hold).toEqual({ reason: "join_hold", until: "2026-11-20T05:00:10.000Z" });
   });
 });
+
+describe("E-12 an onEnding that throws", () => {
+  const throwing = { onEnding: () => { throw new Error("onEnding failed"); } };
+
+  it("still ends the engine at a carrier loss: its carrier is closed and its owner told, then the throw comes back", () => {
+    const e = endpoint("client", throwing);
+    expect(() => { e.engine.carrierLost(); }).toThrow("onEnding failed");
+    expect([e.closes, e.errors.length, e.engine.active]).toEqual([[4000], 1, false]);
+  });
+
+  it("still arms a failure's shutdown: the carrier is closed and the owner told when its timer runs", () => {
+    const e = endpoint("client", throwing);
+    expect(() => { e.engine.fail("protocol_error", "bad frame"); }).toThrow("onEnding failed");
+    e.clock.advance(5000);
+    expect([e.closes, e.errors.map((error) => error.code)]).toEqual([[4000], ["protocol_error"]]);
+  });
+});

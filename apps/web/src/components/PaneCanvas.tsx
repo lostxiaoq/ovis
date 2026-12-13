@@ -13,9 +13,10 @@ import { PaneSubmitRetention } from "../lib/paneSubmitRetention.ts";
 import { keepPressedButtonClick } from "../lib/pressedButton.ts";
 import { PaneCachedContext, PanePresentedContext, PaneShownContext, PaneSubmitContext, PaneWatchedContext } from "../lib/paneSubmitContext.ts";
 import { cachedPaneCells, orderedPaneCells, visitPaneTab } from "../lib/paneTabCache.ts";
-import { routeMissing } from "../lib/api.ts";
+import { routeMissing } from "@ovis/sdk/host";
 import { layoutCells, zoomMode } from "../lib/layoutMap.ts";
 import { CRAMPED_QUERY, layoutTopology, paneContextPress, paneFieldTarget, paneInput, SOLO_PANE_QUERY, soloPane, splitPath, splitRatioAt, tabRowHidden } from "../lib/paneCanvas.ts";
+import { RosterPane, useRosterSnapshot, useRosterStore } from "../lib/rosterStore.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
 import { useT } from "../lib/i18n.ts";
 import { useSettings } from "../lib/settings.ts";
@@ -31,7 +32,7 @@ import { paneLifetimes } from "../lib/paneLifetime.ts";
 import { usePaneLocked } from "../lib/paneLocks.ts";
 import { sidebarPinKey } from "../lib/sidebarPins.ts";
 import { AgentMark } from "./AgentMark.tsx";
-import { displayPaneTitle } from "./Sidebar.tsx";
+import { displayPaneTitle } from "./SidebarParts.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import "./PaneCanvas.css";
@@ -48,13 +49,13 @@ interface Props {
   onSelect: (paneId: string, focusInput?: boolean) => void;
   onChanged: () => void;
   renderPane: (pane: HerdrPane | null, active: boolean, split: boolean) => ReactNode;
-  actionsRef?: MutableRefObject<PaneActions | null>;
-  onOpenInHalf?: (paneId: string, side: SplitSide) => void;
+  actionsRef?: MutableRefObject<PaneActions | null> | undefined;
+  onOpenInHalf?: ((paneId: string, side: SplitSide) => void) | undefined;
   mirrored?: boolean;
   onRecoverUnsent?: (target: HerdrPane) => void;
   onSearchConversation?: (target: HerdrPane) => (() => void) | null;
-  onNewTab?: () => void;
-  onNewTerminal?: () => Promise<void>;
+  onNewTab?: (() => void) | undefined;
+  onNewTerminal?: (() => Promise<void>) | undefined;
   onMoveToWorkspace?: (tabId: string, workspaceId: string) => Promise<void>;
   renameRequest?: RenameRequest | null;
   closeTabRequest?: RenameRequest | null;
@@ -64,7 +65,7 @@ interface Props {
   /** a watching device sends no settings: it sees a locked pane's Unlock and cannot use it, as in the Agents list */
   watching?: boolean;
 }
-type Menu = { paneId: string; anchor: HTMLElement; point?: { x: number; y: number }; previousFocus: HTMLElement | null };
+type Menu = { paneId: string; anchor: HTMLElement; point?: { x: number; y: number } | undefined; previousFocus: HTMLElement | null };
 interface Drag {
   split: PaneLayoutSplit;
   layout: PaneLayoutSnapshot;
@@ -115,8 +116,10 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   const [renamingTab, setRenamingTab] = useState<HerdrTab | null>(null);
   const renameDrafts = useRef(new Map<string, string>());
   const [movingTab, setMovingTab] = useState<{ tab: HerdrTab; anchor: HTMLElement } | null>(null);
-  const [bringing, setBringing] = useState<{ target: HerdrPane; anchor: HTMLElement; point?: { x: number; y: number } } | null>(null);
+  const [bringing, setBringing] = useState<{ target: HerdrPane; anchor: HTMLElement; point?: { x: number; y: number } | undefined } | null>(null);
   const [closingTab, setClosingTab] = useState<HerdrTab | null>(null);
+  const store = useRosterStore();
+  snapshot = useRosterSnapshot(machineId, snapshot, menu !== null || bringing !== null || closingTab !== null);
   const [closing, setClosing] = useState<HerdrPane | null>(null);
   const [error, setError] = useState<UserError | null>(null);
   const [findOpenPanes, setFindOpenPanes] = useState<ReadonlySet<string>>(() => new Set());
@@ -228,7 +231,8 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
       throw reason;
     }
   };
-  const requestClose = (target: HerdrPane): void => {
+  const requestClose = (pane: HerdrPane): void => {
+    const target = store.pane(machineId, pane);
     if (closingIn.current.has(target.workspace_id)) return;
     const inWorkspace = snapshot?.panes.filter((item) => item.workspace_id === target.workspace_id).length ?? 1;
     if (inWorkspace === 1 || target.agent_status === "working" || target.agent_status === "blocked") setClosing(target);
@@ -430,8 +434,9 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
   return <PaneSubmitContext.Provider value={submits}><PaneFindContext.Provider value={reportFindBar}><div className={`pane-canvas${!pane && presented ? " is-pending" : ""}`} ref={canvas} aria-busy={!pane && presented ? true : undefined}>
     {cells.length === 0 && renderPane(pane, true, false)}
     {mountedCells.map((cell) => {
-      const item = snapshot?.panes.find((item) => item.pane_id === cell.paneId);
-      if (!item) return null;
+      const base = snapshot?.panes.find((item) => item.pane_id === cell.paneId);
+      if (!base) return null;
+      return <RosterPane key={cell.paneId} machineId={machineId} pane={base}>{(item) => {
       const offTab = cell.retained || cell.cached;
       const active = !offTab && item.pane_id === selectedPaneId;
       const hidden = offTab || (alone !== null && alone !== item.pane_id);
@@ -440,7 +445,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
       const hasFrameHead = !(single && !offTab && (loneRowHidden || headInMore));
       const hasFindBar = findOpenPanes.has(item.pane_id);
       // Capture contextmenu before xterm focuses its helper textarea; the menu keeps focus on the original pane.
-      return <section key={item.pane_id} data-layout-pane={item.pane_id}
+      return <section data-layout-pane={item.pane_id}
         className={`pane-frame${active ? " is-current" : ""}${single ? " is-single" : ""}${hidden ? " is-hidden" : ""}${hasFrameHead ? " has-frame-head" : ""}${hasFindBar ? " has-find-bar" : ""}`}
         aria-label={displayPaneTitle(item)} aria-current={active ? "true" : undefined} aria-hidden={hidden || undefined} inert={hidden || undefined} tabIndex={-1}
         style={!offTab && (alone === item.pane_id || stacked) ? { left: 0, top: 0, width: "100%", height: "100%" }
@@ -497,6 +502,7 @@ export function PaneCanvas({ snapshot, pane, selectedPaneId, onSelect, onChanged
         </div>}
         <div className="pane-frame-body"><PaneCachedContext.Provider value={cell.cached && !cell.retained}><PaneWatchedContext.Provider value={cell.cached && !cell.retained && watchedTabs.has(item.tab_id)}><PanePresentedContext.Provider value={!offTab}><PaneShownContext.Provider value={!hidden}>{renderPane(item, active, alone === null && cells.length > 1)}</PaneShownContext.Provider></PanePresentedContext.Provider></PaneWatchedContext.Provider></PaneCachedContext.Provider></div>
       </section>;
+      }}</RosterPane>;
     })}
     {alone === null && appLayout.arrange && layout?.splits.map((item) => {
       const vertical = item.direction === "right";

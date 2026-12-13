@@ -1,4 +1,5 @@
-import { badRequest, errorResponse, jsonResponse, setRequestRoute, wordedHeaders } from "../platform/http.ts";
+import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { errorResponse, wordedHeaders } from "../herdr/worded-errors.ts";
 import { readHerdrUi } from "../herdr-host/herdr-ui.ts";
 import { TAILSCALE_CONTROLS } from "./dispatch-routes.ts";
 import { openTailscaleApp, remoteAccess, serveTailscale } from "../services/access/tailscale.ts";
@@ -6,11 +7,15 @@ import { DEFAULT_PORT } from "../../../packages/protocol/protocol.ts";
 import { machineReadError } from "../services/machines/machine-profile.ts";
 import { NO_ROUTE, tailscaleCli, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 
+/** The roster read that never delivers: what another Ovis server asks for a watching device. A PC without it (0.5.16)
+ * answers 404, so it is never read actively on a watcher's behalf (machine-api.ts). */
+export const SESSION_PASSIVE_PATH = "/api/session/passive";
+
 /** This PC's herdr settings, Tailscale, how it is reached, and its session. */
 export function localRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer> {
   const { request, pathname, ctx, bridgeAuthorized, requestHost, tailscaleControl, engineRefusal } = route;
   const { options, identityOf, browserSnapshot } = ctx.services;
-  const { clientSnapshot } = ctx.services.core;
+  const { clientSnapshot, passiveSnapshot } = ctx.services.core;
   if (pathname === "/api/herdr-ui") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     return jsonResponse(readHerdrUi(options.herdrConfigPath), 200, { "cache-control": "no-store" });
@@ -44,11 +49,14 @@ export function localRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAns
     return jsonResponse({ ...await remoteAccess(ctx.port ?? DEFAULT_PORT, undefined, tailscaleCli(ctx)), relay: ctx.services.relay.status() }, 200, { "cache-control": "no-store" });
   })();
 
-  if (pathname === "/api/session") return (async () => {
+  if (pathname === "/api/session" || pathname === SESSION_PASSIVE_PATH) return (async () => {
     setRequestRoute(pathname);
     try {
+      // Passive callers (the passive route, `?passive=1` or watch-only sessions) read the roster projection without
+      // entering `deliverySnapshot`, `gjcChanged`, or `drainPending`, so reading the session never dispatches queued input.
+      const passive = pathname === SESSION_PASSIVE_PATH || route.url.searchParams.get("passive") === "1" || route.readOnly;
       // another Ovis server reading this PC (its bridge token) applies its own rows; a browser gets this server's
-      const snapshot = await clientSnapshot();
+      const snapshot = await (passive ? passiveSnapshot() : clientSnapshot());
       return jsonResponse({ snapshot: bridgeAuthorized ? snapshot : browserSnapshot(snapshot) }, 200, wordedHeaders());
     } catch (error) {
       return options.profile === "machine" ? machineReadError(error, options.machineEngine ?? "herdr", engineRefusal) : errorResponse(error);

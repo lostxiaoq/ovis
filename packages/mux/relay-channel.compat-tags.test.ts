@@ -6,7 +6,7 @@ import { memoryDeviceStore, pingOverWs, relayCarrier, relayPc, runCleanups } fro
 import { openRelayChannel } from "./relay-channel.ts";
 import type { SecureChannel } from "./relay-e2ee.ts";
 import type { RelayOffer } from "./relay-offer.ts";
-import { E2EE_SUITE } from "./relay-mux.ts";
+import { E2EE_RESUME, E2EE_SUITE } from "./relay-mux.ts";
 
 /** What these tests use of a tag's PC: its own relay test helpers, its relay session and its end of the Noise channel. */
 interface TagServices {
@@ -61,10 +61,11 @@ for (const [tag, commit] of RELAY_COMPAT_TAGS) {
           routingOverhead: 0, maxWireMessageBytes: 64 * 1024, websocket: services.core.socketHandlers,
         }));
       // both ends at once, so a PC that fails is seen while the client still waits for admission
-      const [channel, { channel: secure }] = await wait(Promise.all([openRelayChannel(through, { store, socket: () => carrier.socket }), pc]),
+      const [channel, { channel: secure }] = await wait(Promise.all([openRelayChannel(through, { store, socket: () => carrier.socket, resumable: true }), pc]),
         "admission and the PC's channel");
       cleanups.push(() => channel.close());
-      // the old PC answered on the classical suite, in protected mode
+      // this client offered suite 2 beside the classical message; the old PC ignored it and answered classically, in protected mode
+      expect(carrier.hello).toMatchObject({ type: "e2ee_hello", protected: { v: 1 }, ovis: { v: 2, suites: [2, 1] } });
       expect(carrier.ready).toMatchObject({ type: "e2ee_ready", protected: { v: 1 } });
       expect(carrier.ready).not.toHaveProperty("ovis");
       expect(secure.securityMode()).toBe("protected");
@@ -82,6 +83,10 @@ for (const [tag, commit] of RELAY_COMPAT_TAGS) {
     cleanups.push(() => warn.mockRestore());
     const signedIn = await connect(offer);
     expect(signedIn.device.device_id).toBe(paired.device.device_id);
+    await wait(signedIn.historySaved!, "the suite history's write");
+    // the old PC ignored the offer of resume: the channel ends with its carrier, as it always did
+    expect(signedIn.server.features).not.toContain(E2EE_RESUME);
+    expect(signedIn.resumable).toBe(false);
     await wait(signedIn.historySaved!, "the suite history's write");
     expect(signedIn.security).toEqual({ suite: 1, notice: "pc_older" });
     const kept = (await store.get(offer.server_id))?.suite;

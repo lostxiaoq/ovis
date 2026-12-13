@@ -41,10 +41,10 @@ export class FakeHerdr {
   refusalOutsideBound = false;
   private request?: {
     asked: number;
-    stream?: number;
+    stream?: number | undefined;
     images: HerdrPane[][];
     answer: (value: { panes: HerdrPane[] }) => void;
-  };
+  } | undefined;
 
   constructor(readonly bounds: Bounds) {
     this.panes = bounds.initial === 1 ? [pane("p")] : [pane("p"), pane("q")];

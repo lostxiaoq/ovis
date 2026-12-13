@@ -6,14 +6,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HerdrPane, InteractivePrompt } from "../../../packages/protocol/protocol.ts";
 
-import { answerKeys, claudeBoxRows, hermesInputDraft, isHermesForeground, claudeClearableDraft, claudeInputBoxText, claudeInputDraft, claudeInputEmpty, historyEndShowsLive, viewportShowsLive, removedInvisible, noteSubmitted, codexQuestionsCollapsed, codexQueuedPrompt, handlePromptRequest, openOmoAsks, parseClaudeSuggestion, parseFallbackPrompt, parseInteractivePrompt, pendingOmoAsk, promptWaitEnded, claudeRestoredDraft, lastChatSubmitted, piListsTemplate, piRunsCommand, OpenCodePromptState, shownPromptText, onPromptAnswering, waitingCard, waitingKindOf } from "./prompt.ts";
+import { claudeBoxRows, claudeClearableDraft, claudeInputBoxText, claudeInputDraft, claudeInputEmpty, historyEndShowsLive, viewportShowsLive, parseClaudeSuggestion, claudeRestoredDraft } from "../agents/claude/claude-input.ts";
+import { codexQueuedPrompt } from "../agents/codex/codex-queue.ts";
+import { hermesInputDraft } from "../agents/hermes/hermes-input.ts";
+import { openOmoAsks, pendingOmoAsk } from "../agents/omo/omo-questions.ts";
+import { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
+import { removedInvisible } from "../dialogs/claude.ts";
+import { noteSubmitted, lastChatSubmitted, piListsTemplate, piRunsCommand } from "./command-sends.ts";
+import { promptWaitEnded } from "./prompt-askings.ts";
+import { answerKeys, isHermesForeground } from "./prompt-answer-keys.ts";
+import { codexQuestionsCollapsed, parseInteractivePrompt, shownPromptText, onPromptAnswering, waitingCard, waitingKindOf } from "./prompt-read.ts";
+import { handlePromptRequest } from "./prompt.ts";
 import { rememberPaneCommands } from "./commands.ts";
 import { agentPickerWaits, registry } from "../dialogs/registry.ts";
-import { gjcCustomEditorMatches } from "../dialogs/fallback.ts";
+import { gjcCustomEditorMatches, parseFallbackPrompt } from "../dialogs/fallback.ts";
 import { ompCustomEditorMatches } from "../dialogs/omp.ts";
 import { ANSI_RE, parsedByPublicPrompt, type TypedEditorAnswer } from "../dialogs/shared.ts";
 import { hermesLauncherArgv } from "../fixtures/hermes-installed-launcher.ts";
 import * as recordCards from "./record-cards.ts";
+import { typingLeases } from "../terminal/typing-lease.ts";
+import { inputLedger } from "../terminal/input-ledger.ts";
 
 const EARLIER_BRIDGE_CARD_ID = "cb779b7d598a";
 
@@ -3623,7 +3635,10 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
      shift+tab to approve with this feedback
 `;
 
+  /** the keys and text the plan fixture's herdr was asked to type, in order */
+  const planTyped: unknown[] = [];
   async function planHerdr(run: (transcript: string, planFile: string) => Promise<void>): Promise<void> {
+    planTyped.length = 0;
     const root = mkdtempSync(join(tmpdir(), "herdr-prompt-plan-"));
     const path = join(root, "herdr.sock");
     mkdirSync(join(root, "claude", "projects", "-work"), { recursive: true });
@@ -3645,6 +3660,10 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
         const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
         if (request.method === "session.snapshot") {
           return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: "blocked" }], layouts: [] } });
+        }
+        if (request.method === "pane.send_keys" || request.method === "pane.send_text") {
+          planTyped.push((request as unknown as { params: unknown }).params);
+          return answer({});
         }
         if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
         answer({ read: { text: SCREEN } });
@@ -3719,6 +3738,37 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
       }), url, { claudeTranscript });
       expect(response!.status).toBe(409);
       expect(((await response!.json()) as { error: { code: string } }).error.code).toBe("prompt_changed");
+    });
+  }, 4_000);
+
+  test("refuses an answer to a plan revision rewritten off-screen while another connection's typing lease held its key, typing and recording nothing (r4b)", async () => {
+    await planHerdr(async (transcript, planFile) => {
+      const claudeTranscript = () => transcript;
+      typingLeases.fresh("p_1");
+      const before = await poll(claudeTranscript);
+      const revoked = Promise.withResolvers<number>();
+      typingLeases.request("p_1", "holder", (frame) => { if (frame.type === "lease-revoke") revoked.resolve(frame.seq); });
+      const mark = inputLedger.mark("p_1");
+      const url = new URL("http://127.0.0.1/api/pane/prompt/answer");
+      const answering = handlePromptRequest(new Request(url, {
+        method: "POST",
+        body: JSON.stringify({ pane_id: "p_1", prompt_id: before!.id, option_index: 0 }),
+      }), url, { claudeTranscript });
+      const seq = await revoked.promise;
+      // an off-screen step rewritten: the question and the selection the pane shows are the same
+      writeFileSync(planFile, "# Plan\n\n1. A different first step, off the pane.\n4. The last step that fits the pane.\n");
+      typingLeases.ack("p_1", "holder", seq);
+      const response = (await answering)!;
+      expect(response.status).toBe(409);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe("prompt_changed");
+      expect(planTyped).toEqual([]);
+      expect(inputLedger.mark("p_1")).toBe(mark);
+      // the refusal released its pass: another connection is granted at once
+      const told: string[] = [];
+      let granted = 0;
+      typingLeases.request("p_1", "other", (frame) => { told.push(frame.type); if (frame.type === "lease-grant") granted = frame.seq; });
+      expect(told).toEqual(["lease-grant"]);
+      typingLeases.release("p_1", "other", granted);
     });
   }, 4_000);
 
@@ -4760,22 +4810,22 @@ describe("Codex's model lists", () => {
 
 describe("an answer and the menu it was made for", () => {
   interface Pane {
-    agent: string; status: string; screen: string; sent: string[]; onSent?: (sent: string) => void;
+    agent: string; status: string; screen: string; sent: string[]; onSent?: ((sent: string) => void) | undefined;
     cwd?: string; rollout?: string;
     readDelay?: number;
-    onRead?: () => void;
+    onRead?: (() => void) | undefined;
     nextReadFails?: boolean;
     agentUnanswered?: boolean;
     /** what an ANSI read shows instead of `screen`: the pane's viewport, scrolled off its live screen */
     viewport?: string;
     visibleScreen?: string;
-    nextRead?: { text: string; delay: number };
-    replyLostOn?: string;
-    holdSend?: Promise<unknown>;
-    holdRead?: Promise<unknown>;
-    onReadHeld?: () => void;
+    nextRead?: { text: string; delay: number } | undefined;
+    replyLostOn?: string | undefined;
+    holdSend?: Promise<unknown> | undefined;
+    holdRead?: Promise<unknown> | undefined;
+    onReadHeld?: (() => void) | undefined;
     more?: number;
-    nextSnapshotDelay?: number;
+    nextSnapshotDelay?: number | undefined;
     root: string;
     omo?: { pid: number; path: string; live: boolean };
     /** an omp pane's omp is stopped behind its shell: herdr still names the pane omp, its foreground is the shell */
@@ -4786,7 +4836,7 @@ describe("an answer and the menu it was made for", () => {
     hermesStopped?: boolean;
     hermesArgv?: readonly string[];
     /** told of each look at the pane's foreground (pane.process_info), before it is answered */
-    onProcessInfo?: () => void;
+    onProcessInfo?: (() => void) | undefined;
   }
 
   async function withPane(agent: string, status: string, screen: string, run: (pane: Pane) => Promise<void>): Promise<void> {
@@ -4869,9 +4919,9 @@ describe("an answer and the menu it was made for", () => {
     return ((await (await handlePromptRequest(new Request(url), url, { codexHome }))!.json()) as { prompt: InteractivePrompt | null }).prompt;
   }
 
-  async function answer(promptId: string, choice: { option_index?: number; option_indices?: number[]; custom_text?: string; step_back?: boolean; step_index?: number }, more: { signal?: AbortSignal; codexHome?: string; beforeKey?: () => Promise<void> } = {}): Promise<{ status: number; code?: string }> {
+  async function answer(promptId: string, choice: { option_index?: number; option_indices?: number[]; custom_text?: string; step_back?: boolean; step_index?: number }, more: { signal?: AbortSignal; codexHome?: string; beforeKey?: () => Promise<void> } = {}): Promise<{ status: number; code?: string | undefined }> {
     const url = new URL("http://127.0.0.1/api/pane/prompt/answer");
-    const response = (await handlePromptRequest(new Request(url, { method: "POST", signal: more.signal, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { codexHome: more.codexHome, ...(more.beforeKey ? { beforeKey: more.beforeKey } : {}) }))!;
+    const response = (await handlePromptRequest(new Request(url, { method: "POST", signal: more.signal ?? null, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { codexHome: more.codexHome, ...(more.beforeKey ? { beforeKey: more.beforeKey } : {}) }))!;
     const body = await response.json() as { error?: { code: string } };
     return { status: response.status, code: body.error?.code };
   }

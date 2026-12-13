@@ -4,11 +4,12 @@
  * records, so both clients show a terminal's state by one rule.
  */
 
-import type { AgentStatus } from "../protocol/herdr-api.generated.ts";
+import type { AgentStatus } from "../protocol/runtime-api.ts";
 import type { CoreStatusTime } from "../protocol/protocol.ts";
 import { titleStatus } from "./agent-identity.ts";
 import { OVIS_LAYOUT_DOC } from "./layout-doc.ts";
-import { agentOf, agentStatusOf, type CoreHost, coreStatusTime, type FirstTurn, foregroundOf, type HcForeground, type HcStatus, isRecord, LAYOUT_DOC, onOtherMachine, reportedFacts, shownStatusOf } from "./snapshot.ts";
+import { isRecord } from "./record.ts";
+import { agentOf, agentStatusOf, type CoreHost, coreStatusTime, type FirstTurn, foregroundOf, type HcForeground, type HcStatus, LAYOUT_DOC, onOtherMachine, reportedFacts, shownStatusOf } from "./snapshot.ts";
 
 /**
  * What of a status the rows draw beyond its state, as `coreModel` compares reports: the kind and
@@ -82,8 +83,8 @@ const HOLDER_LOST = "holder_lost";
 interface CoreModelOptions {
   firstTurn: FirstTurn;
   host: CoreHost;
-  observeSeen?: (address: string, turn: number, labels: Record<string, string>) => void;
-  noteSession?: SessionNote;
+  observeSeen?: ((address: string, turn: number, labels: Record<string, string>) => void) | undefined;
+  noteSession?: SessionNote | undefined;
 }
 
 /**
@@ -97,7 +98,7 @@ export function coreModel({ firstTurn, host, observeSeen, noteSession }: CoreMod
    * `shownStatusOf`): its program's word, its turn and its labels, from hc's snapshot and then its
    * events, with the status last told. Until hc's snapshot is in, events wait in `early`.
    */
-  type Known = { status: HcStatus | null; time?: CoreStatusTime; front: HcForeground | null; cwd: string | undefined; argv: string[] | undefined; pid: number | null; title: string | null; turn: number; first: number; labels: Record<string, string>; shown: AgentStatus };
+  type Known = { status: HcStatus | null; time?: CoreStatusTime | undefined; front: HcForeground | null; cwd: string | undefined; argv: string[] | undefined; pid: number | null; title: string | null; turn: number; first: number; labels: Record<string, string>; shown: AgentStatus };
   const known = new Map<string, Known>();
   /** the agent a terminal runs, read as the snapshot reads it (snapshot.ts `agentOf`) */
   const agentNow = (status: HcStatus | null, entry: Known | undefined) => agentOf({ status, foreground: entry?.front ?? null, cwd: entry?.cwd, argv: entry?.argv, pid: entry?.pid }, host);

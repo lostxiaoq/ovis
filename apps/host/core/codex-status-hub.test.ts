@@ -1,11 +1,12 @@
 import { describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { appendFileSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as codex from "../agents/codex/codex.ts";
 import * as served from "../approvals/codex.ts";
-import * as conversation from "../panes/conversation.ts";
+import * as transcriptPaths from "../panes/transcript-paths.ts";
+import * as herdr from "../herdr/client.ts";
 import { useStatusFixtures, handlers } from "./status.fake.ts";
 import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
+import * as turnEnd from "../agents/codex/codex-turn-end.ts";
 
 const { hub, root } = useStatusFixtures();
 
@@ -18,17 +19,17 @@ const answered = `${JSON.stringify({ type: "event_msg", timestamp: "2026-11-12T0
 const pane = (status: string) => ({ pane_id: "w1:p1", workspace_id: "w1", tab_id: "w1:t1", agent: "codex", agent_status: status, cwd: root });
 
 // the reader itself, taken before any test puts a spy in its place
-const readTurnEnd = codex.codexLastTurnEnd;
+const readTurnEnd = turnEnd.codexLastTurnEnd;
 
 let rollouts = 0;
 function codexHub(text: string) {
   const path = join(root, `rollout-${++rollouts}.jsonl`);
   writeFileSync(path, text);
   const h = hub();
-  const lookups = spyOn(conversation, "paneTranscript").mockResolvedValue({ source: "codex-transcript", path } as never);
-  const original = codex.codexLastTurnEnd;
+  const lookups = spyOn(transcriptPaths, "paneTranscript").mockResolvedValue({ source: "codex-transcript", path } as never);
+  const original = turnEnd.codexLastTurnEnd;
   let reads = Promise.withResolvers<void>();
-  const read = spyOn(codex, "codexLastTurnEnd").mockImplementation(async (file, tail) => {
+  const read = spyOn(turnEnd, "codexLastTurnEnd").mockImplementation(async (file, tail) => {
     try { return await original(file, tail); } finally { reads.resolve(); }
   });
   const failures: string[] = [];
@@ -535,5 +536,28 @@ describe("a Codex pane whose turn ended in an error", () => {
       expect(h.lookups).not.toHaveBeenCalled();
       expect(h.failures).toEqual([]);
     } finally { h.restore(); }
+  });
+});
+
+describe("the status hubs these tests build", () => {
+  // no snapshot waits for its plan read: one that asked the herdr this run talks to waited on that herdr's answer, and
+  // took its process lookups during whatever test ran when the answer came
+  it("ask no herdr of a Codex pane's agent when a snapshot's plan read runs to its end", async () => {
+    const h = hub();
+    const read = Promise.withResolvers<void>();
+    const ensure = h.status.plans.ensure.bind(h.status.plans);
+    spyOn(h.status.plans, "ensure").mockImplementation((shown, asked) => {
+      const done = ensure(shown, asked);
+      if (shown.agent === "codex") void done.finally(read.resolve);
+      return done;
+    });
+    h.herdrSays(pane("idle"));
+    herdr.herdrRpcCountingForTests(true);
+    try {
+      await h.status.clientSnapshot();
+      await read.promise;
+      expect(herdr.herdrRpcCounts()["agent.get"]).toBeUndefined();
+      expect(herdr.agentGet).toHaveBeenCalledWith("w1:p1");
+    } finally { herdr.herdrRpcCountingForTests(false); }
   });
 });

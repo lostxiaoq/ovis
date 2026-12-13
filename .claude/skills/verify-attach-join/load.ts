@@ -9,6 +9,9 @@ import * as negotiation from "../../../packages/protocol/terminal-zstd.ts";
 import * as output from "../../../apps/host/terminal/attach-output.ts";
 import * as core from "../../../apps/host/herdr-core/attach-session.ts";
 import * as receipts from "../../../packages/protocol/receipt-resume.ts";
+import * as ledger from "../../../apps/host/terminal/input-ledger.ts";
+import * as channel from "../../../apps/host/herdr/channel.ts";
+import * as leases from "../../../apps/host/terminal/typing-lease.ts";
 import type { createTerminalRegistry } from "../../../apps/host/core/terminals.ts";
 
 /** The only clock seen by the three loaded modules. Equal deadlines follow registration order. */
@@ -50,6 +53,10 @@ export function compile(mutation?: Mutation) {
       "apps/host/core/connections.ts": connections, "apps/host/terminal/output-window.ts": flow, "apps/host/terminal/attach-output.ts": output,
       "apps/host/terminal/output-zstd.ts": compression, "packages/protocol/terminal-zstd.ts": negotiation,
       "apps/host/herdr-core/attach-session.ts": core, "packages/protocol/receipt-resume.ts": receipts,
+      // a ledger of its own per schedule: the stamps a schedule's frames carry never depend on the one before
+      "apps/host/terminal/input-ledger.ts": { ...ledger, inputLedger: new ledger.InputLedger() },
+      "apps/host/herdr/channel.ts": channel,
+      "apps/host/terminal/typing-lease.ts": { ...leases, typingLeases: new leases.TypingLeases() },
       "apps/host/terminal/input-guard.ts": {}, "apps/host/terminal/mirror.ts": {}, "apps/host/terminal/windows-control.ts": {},
       "apps/host/panes/conversation-monitor.ts": { ConversationMonitor: class { unwatch() {} } },
       ...edges,

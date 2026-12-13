@@ -262,8 +262,9 @@ describe("desktop link delivery", () => {
 
   it("selects nothing from an offline PC's cached roster: the link waits until the PC is connected", () => {
     const link = linkTarget("?ws=4-beta&pane=t3")!.link!;
-    for (const state of ["disconnected", "reconnecting", "connecting", undefined]) {
-      expect(linkLanding([{ ...roster[0]!, state }], link)).toEqual({ kind: "wait", stale: false });
+    const { state: _connected, ...unstated } = roster[0]!;
+    for (const entry of [...["disconnected", "reconnecting", "connecting"].map((state) => ({ ...unstated, state })), unstated]) {
+      expect(linkLanding([entry], link)).toEqual({ kind: "wait", stale: false });
     }
   });
 

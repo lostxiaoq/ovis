@@ -14,13 +14,15 @@ import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type BridgeIdentity, type Setup
 import { importPublicKey } from "../../../../packages/mux/relay-e2ee.ts";
 import type { BridgeDescriptor } from "./bridge.ts";
 import type { CompletionTracker } from "../../panes/completion.ts";
-import { ACCOUNT_ADD_BRIDGE_ONLY, ACCOUNT_ADD_NO_OVIS, MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import { MachineManager } from "./machines.ts";
+import { ACCOUNT_ADD_BRIDGE_ONLY, ACCOUNT_ADD_NO_OVIS } from "./prepare-run.ts";
+import type { PushService } from "../notify/push-payload.ts";
 import { posixHost } from "./remote-host.ts";
 import { SshConnection } from "./ssh.ts";
 import { pairingPc, type Pc } from "../../account/pairing.test-helpers.ts";
 import { askRecovery, openRecoverySocket } from "../../account/recovery.ts";
 import { sendAccountAddAct } from "./account-add-channel.ts";
+import { registryLine } from "./machine-tunnel.fixture.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -104,8 +106,10 @@ function fixture(remote: { descriptor: "own" | "managed" | "none"; recoverSocket
   const prompts: boolean[] = [];
   const mocks: { mockRestore(): void }[] = [
     spyOn(SshConnection.prototype, "run").mockImplementation(async (script) => {
+      // the old folder, read only as the fallback: nothing there unless a test puts it there
+      if (script.includes(".config/herdr-web-ui/bridges/")) return "";
       commands.push(script);
-      if (script.includes("uname")) return `Linux\nx86_64\n/home/fixture\n/home/fixture/.config\n/usr/bin/herdr\n\n${remote.descriptor === "none" ? "" : JSON.stringify(descriptor())}\n`;
+      if (script.includes("uname")) return `Linux\nx86_64\n/home/fixture\n/home/fixture/.config\n/usr/bin/herdr\n\n${remote.descriptor === "none" ? "" : registryLine(descriptor())}\n`;
       if (script.startsWith("socket=")) return socket;
       if (script.includes("--version")) return "herdr 0.9.5";
       if (script.startsWith("kill -0")) return "live";

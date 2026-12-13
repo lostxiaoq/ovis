@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createServer } from "../../index.ts";
-import { forgetTranscriptState } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
 import { herdrRpc, paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../../herdr/client.ts";
 import type { CommandOutcome, ConversationPart, ConversationResponse, SlashCommand } from "../../../../packages/protocol/protocol.ts";
 import { CATALOG_SOURCE_BUDGET_MS, mergeCatalogSources } from "../common/catalog-sources.ts";
@@ -13,6 +13,7 @@ import { paneContext } from "../common/pane-context.ts";
 import { closeOpenCodeNative, openCodeNativeState } from "../../panes/opencode-native.ts";
 import { forgetOpenCodeService, openCodeServiceOptions, OPENCODE_HTTP_TIMEOUT_MS } from "./opencode-service.ts";
 import { skillRowSelected } from "./opencode-skill-attach.ts";
+import { closeTestWorkspaces } from "../../../../scripts/test-herdr.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ovis-opencode-contract-"));
 const database = join(root, "opencode.db");
@@ -1189,13 +1190,15 @@ process.stdin.on("data", (chunk) => {
       await within(closed.promise, "the stream closing after the replacement collector saw the pane close");
       expect(openCodeNativeState()).toEqual({ stream: false, panes: [] });
     } finally {
-      for (const workspaceId of started) await workspaceClose(workspaceId).catch(() => {});
-      leaving?.kill();
-      rmSync(leave, { force: true });
-      closeOpenCodeNative();
-      await second.stop(true);
-      openCodeServiceOptions.stateDir = nativeRoot;
-      forgetOpenCodeService();
+      try { await closeTestWorkspaces(started); }
+      finally {
+        leaving?.kill();
+        rmSync(leave, { force: true });
+        closeOpenCodeNative();
+        await second.stop(true);
+        openCodeServiceOptions.stateDir = nativeRoot;
+        forgetOpenCodeService();
+      }
     }
   }, 60_000);
 });

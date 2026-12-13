@@ -10,7 +10,7 @@ import { deriveServerId } from "../../../../packages/crypto/relay-server-proof.t
 import type { CompletionTracker } from "../../panes/completion.ts";
 import { handleMachineRequest } from "../../routes/machine-api.ts";
 import { ACCOUNT_PC_CHECK_WINDOW_MS, ACCOUNT_PC_CHECKS_PER_WINDOW, MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 import { loadRelayIdentity } from "../../relay/identity.ts";
 import { RelayService } from "../../relay/service.ts";
 import { bounded, deferred, relayFixture } from "../../relay/test-helpers.ts";
@@ -221,7 +221,7 @@ it("keeps the probe budget and in-flight coalescing across window signer changes
   const add = () => handleMachineRequest(new Request("https://app.example/api/machines/relay/account/start", {
     method: "POST", headers: { origin: "https://app.example", "x-herdr-machine": "1", "x-herdr-update": "1", "content-type": "application/json" },
     body: JSON.stringify({ pc: batch[0] }),
-  }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+  }), manager, { readOnly: false, owner: true });
   for (const response of await Promise.all([add(), add(), add(), add()])) {
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("60");

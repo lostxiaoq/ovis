@@ -1,10 +1,11 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { AccountMoveAnswer, AccountMoveRequest, AccountMoveStatus } from "../../../../../packages/protocol/protocol.ts";
 import { importPublicKey } from "../../../../../packages/mux/relay-e2ee.ts";
-import { apiFetch } from "../api-request-id.ts";
+import { apiFetch } from "../host.ts";
 import { pcAccountStatus } from "./join.ts";
-import { ownPcProof } from "./pcProof.ts";
-import { type AccountService, AccountServiceError, indexedAccountService, sameSignIn, SignedOutError } from "./service.ts";
+import { ownPcProof } from "../../../../../packages/account/pcProof.ts";
+import { type AccountService, indexedAccountService } from "../../../../../packages/account/service.ts";
+import { AccountServiceError, sameSignIn, SignedOutError } from "../../../../../packages/account/service-wire.ts";
 
 const path = "/api/account/move";
 /** How often an open dialog reads a move this PC still finishes by itself. */

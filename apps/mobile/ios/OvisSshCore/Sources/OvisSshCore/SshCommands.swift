@@ -16,20 +16,35 @@ public enum SshCommands {
         public var bridgeOnly = false
     }
 
-    /// The live bridge descriptors (their PID answers kill -0), whether herdr runs, and the launcher test.
+    /// The live bridge descriptors, read only from paths no other account can change (RegistryCheck), whether herdr runs,
+    /// and the launcher test.
     public static let discover =
         remotePath +
         "uname -s; uname -m; " +
-        "for f in \"$HOME/.config/herdr-web-ui/bridges/\"*.json; do test -f \"$f\" && test ! -L \"$f\" || continue; " +
-        "c=$(head -c 16384 \"$f\" | tr -d '\\n'); pid=$(printf '%s' \"$c\" | sed -n 's/.*\"pid\":\\([0-9][0-9]*\\).*/\\1/p'); " +
-        "test -n \"$pid\" && kill -0 \"$pid\" 2>/dev/null && printf 'D %s\\n' \"$c\"; done; " +
+        RegistryCheck.read +
         "herdr status server --json 2>/dev/null </dev/null | grep -q '\"running\":true' && echo herdr_running=1; " +
         "plugins=$(herdr plugin list 2>/dev/null </dev/null); " +
         "if printf '%s\\n' \"$plugins\" | grep -q 'devswha.ovis '; then echo launcher=plugin; " +
         "elif printf '%s\\n' \"$plugins\" | grep -q 'devswha.herdr-web-ui '; then echo launcher=plugin-legacy; " +
         "elif systemctl --user cat ovis.service >/dev/null 2>&1; then echo launcher=systemd; " +
         "elif test -f \"$HOME/Library/LaunchAgents/sh.ovis.server.plist\"; then echo launcher=launchd; " +
-        "else echo launcher=none; fi"
+        "else echo launcher=none; fi; echo " + discoveryEnd
+
+    /// `discover`'s last line: an answer without it was cut short.
+    public static let discoveryEnd = "ovis-discovery-end"
+
+    /// The PC's whole answer to `discover`, refused when it names a path another account could change (RegistryCheck).
+    /// An answer that does not end with `discoveryEnd` was cut short (past SshConnection.outputBytes, or the connection
+    /// ended): it fails with `discovery-incomplete`, as what it lacks could be the launcher line or the end of a
+    /// registration.
+    public static func discovered(_ answer: String) throws -> Found {
+        let whole = answer.hasSuffix("\n") ? String(answer.dropLast()) : answer
+        guard whole == discoveryEnd || whole.hasSuffix("\n" + discoveryEnd) else {
+            throw SshFailure("discovery-incomplete", "The PC's reply ended early (it may have been longer than the \(SshConnection.outputBytes / 1024) KiB the phone reads)")
+        }
+        try RegistryCheck.require(answer)
+        return parseDiscovery(answer)
+    }
 
     /// The Ovis of herdr's default session (its socket `.../herdr/herdr.sock`) first, else the first other one;
     /// never a bridge another PC's Ovis started (`managed_remote`), which serves that PC with a token the phone lacks.

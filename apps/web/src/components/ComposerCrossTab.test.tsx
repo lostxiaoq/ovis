@@ -3,6 +3,7 @@ import { act, Profiler } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
 import * as settingsModule from "../lib/settings.ts";
+import { DEFAULT_SETTINGS } from "../lib/settings-model.ts";
 import * as commandsModule from "../lib/usePaneCommands.ts";
 import * as usageModule from "../lib/usage.ts";
 import * as voiceModule from "./VoiceInput.tsx";
@@ -61,7 +62,7 @@ beforeEach(() => {
   });
   spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
   spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
-  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: false, showQuickReplies: true, shortcutOverrides }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
+  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...DEFAULT_SETTINGS, showUsage: false, showQuickReplies: true, shortcutOverrides }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
   spyOn(commandsModule, "usePaneCommands").mockReturnValue([]);
   spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
   spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
@@ -215,7 +216,8 @@ it("lets no dictation write into a watch-only composer", async () => {
   const dictation = voiceModule.useDictation as unknown as { mock: { calls: [{ active?: boolean }][] } };
   await page.render(<Composer {...props} />);
   expect(dictation.mock.calls.at(-1)![0].active).toBe(false);
-  await page.render(<Composer {...props} role={undefined} />);
+  const { role: _observe, ...input } = props;
+  await page.render(<Composer {...input} />);
   expect(dictation.mock.calls.at(-1)![0].active).toBe(true);
 });
 
@@ -225,7 +227,8 @@ it("disables the quick replies in a watch-only view", async () => {
   const quick = [...page.container.querySelectorAll<HTMLButtonElement>('button[class="composer-quick-reply"]')];
   expect(quick.length).toBeGreaterThan(0);
   expect(quick.map((button) => button.disabled)).toEqual(quick.map(() => true));
-  await page.render(<Composer {...props} role={undefined} />);
+  const { role: _observe, ...input } = props;
+  await page.render(<Composer {...input} />);
   expect([...page.container.querySelectorAll<HTMLButtonElement>('button[class="composer-quick-reply"]')].map((button) => button.disabled)).toEqual(quick.map(() => false));
 });
 
@@ -235,7 +238,8 @@ it("locks what writes in a watch-only view, keeps the background tasks chip, and
   await page.render(<Composer {...props} />);
   const disabled = (name: string): boolean[] => [...page.container.querySelectorAll(`.${name}`)].map((node) => node.matches(":disabled"));
   expect({ text: disabled("composer-text"), attach: disabled("composer-attach"), stop: disabled("composer-stop"), chip: disabled("bg-tasks-toggle") }).toEqual({ text: [true], attach: [true], stop: [true], chip: [false] });
-  await page.render(<Composer {...props} role={undefined} />);
+  const { role: _observe, ...input } = props;
+  await page.render(<Composer {...input} />);
   expect({ text: disabled("composer-text"), attach: disabled("composer-attach"), stop: disabled("composer-stop"), chip: disabled("bg-tasks-toggle") }).toEqual({ text: [false], attach: [false], stop: [false], chip: [false] });
 });
 
@@ -258,7 +262,7 @@ it("does not re-render a kept-alive sibling Composer when typing into another pa
     }],
   };
   spyOn(settingsModule, "useSettings").mockImplementation(() => ({
-    settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: true, showQuickReplies: false, shortcutOverrides },
+    settings: { ...DEFAULT_SETTINGS, showUsage: true, showQuickReplies: false, shortcutOverrides },
     resolvedLanguage: "en",
   }) as ReturnType<typeof settingsModule.useSettings>);
   spyOn(usageModule, "useUsage").mockReturnValue({ report: usageReport, loading: false, refresh: () => {} });
@@ -318,7 +322,7 @@ it("clears an expired usage pill across a reset boundary even while the usage re
     }],
   };
   const settingsSpy = spyOn(settingsModule, "useSettings").mockImplementation(() => ({
-    settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: true, showQuickReplies: false, shortcutOverrides },
+    settings: { ...DEFAULT_SETTINGS, showUsage: true, showQuickReplies: false, shortcutOverrides },
     resolvedLanguage: "en",
   }) as ReturnType<typeof settingsModule.useSettings>);
   const usageSpy = spyOn(usageModule, "useUsage").mockReturnValue({ report: usageReport, loading: false, refresh: () => {} });

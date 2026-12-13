@@ -4,8 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { repo } from "../source-scan.ts";
-import { AGENT_FOLDERS, CYCLES, LONG_FILES, VIOLATIONS } from "./measure.ts";
-import { type Records, callerPaths, contains, lowered, measuredEntries, parseOptions, recordText, regained, runCli, tighten, tightenCounts, tightenCycles, tightenLongFiles } from "./tighten.ts";
+import { AGENT_FOLDERS, CYCLES, LINT_CORRECTNESS, LONG_FILES, SUPPRESSIONS, VIOLATIONS } from "./measure.ts";
+import { LintSetupError } from "./lint.ts";
+import { type Records, callerPaths, contains, heldMeasures, lowered, measuredEntries, parseOptions, recordText, regained, runCli, tighten, tightenCounts, tightenCycles, tightenLongFiles } from "./tighten.ts";
 
 describe("tightening long files", () => {
   const record = { limit: 1500, roles: ["host"], files: { "a.ts": 2000, "b.ts": 1800, "c.ts": 1700, "gone.ts": 1600, "strict.ts": 1200 } };
@@ -58,12 +59,12 @@ describe("tightening cycles", () => {
 });
 
 describe("the tighten report", () => {
-  const records: Records = { longFiles: { limit: 1500, roles: ["host"], files: { "a.ts": 2000 } }, violations: { "v.ts": 2 }, agentFolders: {}, cycles: [["c.ts", "d.ts", "e.ts", "f.ts"]] };
+  const records: Records = { longFiles: { limit: 1500, roles: ["host"], files: { "a.ts": 2000 } }, violations: { "v.ts": 2 }, agentFolders: {}, suppressions: { "s.ts": 3 }, lintCorrectness: {}, cycles: [["c.ts", "d.ts", "e.ts", "f.ts"]] };
   const holder = `${CYCLES} c.ts d.ts e.ts f.ts`;
 
   it("measures each recorded entry, and a recorded cycle by the cycles it holds", () => {
-    expect(measuredEntries(records, { lengths: new Map([["a.ts", 1900], ["new.ts", 9000]]), violations: { "v.ts": 1, "w.ts": 4 }, agentFolders: {}, cycles: [["d.ts", "c.ts"], ["x.ts", "y.ts"]] }))
-      .toEqual({ counts: { [`${LONG_FILES} a.ts`]: 1900, [`${VIOLATIONS} v.ts`]: 1 }, cycles: { [holder]: [["c.ts", "d.ts"]] } });
+    expect(measuredEntries(records, { lengths: new Map([["a.ts", 1900], ["new.ts", 9000]]), violations: { "v.ts": 1, "w.ts": 4 }, agentFolders: {}, suppressions: { "s.ts": 2, "t.ts": 5 }, lintCorrectness: {}, cycles: [["d.ts", "c.ts"], ["x.ts", "y.ts"]] }))
+      .toEqual({ counts: { [`${LONG_FILES} a.ts`]: 1900, [`${VIOLATIONS} v.ts`]: 1, [`${SUPPRESSIONS} s.ts`]: 2 }, cycles: { [holder]: [["c.ts", "d.ts"]] } });
   });
 
   it("names an entry that measures more than at the previous run, and no entry that is new or went down", () => {
@@ -81,19 +82,95 @@ describe("the tighten report", () => {
   });
 
   it("gives the records, the body and the measures, the regained slack only against a previous run", () => {
-    const now = { lengths: new Map([["a.ts", 1900]]), violations: { "v.ts": 2 }, agentFolders: {}, cycles: [["c.ts", "d.ts"]] };
+    const now = { lengths: new Map([["a.ts", 1900]]), violations: { "v.ts": 2 }, agentFolders: {}, suppressions: { "s.ts": 1 }, lintCorrectness: {}, cycles: [["c.ts", "d.ts"]] };
     const result = tighten(records, now, { counts: { [`${VIOLATIONS} v.ts`]: 1 }, cycles: {} });
-    expect(result.records).toEqual({ longFiles: { limit: 1500, roles: ["host"], files: { "a.ts": 1900 } }, violations: { "v.ts": 2 }, agentFolders: {}, cycles: [["c.ts", "d.ts"]] });
-    expect(result.body.split("\n").filter((line) => line.startsWith("- "))).toEqual([`- ${LONG_FILES} a.ts: 2000 -> 1900`, `- ${holder}: c.ts d.ts`, `- ${VIOLATIONS} v.ts: 1 -> 2`]);
+    expect(result.records).toEqual({ longFiles: { limit: 1500, roles: ["host"], files: { "a.ts": 1900 } }, violations: { "v.ts": 2 }, agentFolders: {}, suppressions: { "s.ts": 1 }, lintCorrectness: {}, cycles: [["c.ts", "d.ts"]] });
+    expect(result.body.split("\n").filter((line) => line.startsWith("- "))).toEqual([`- ${LONG_FILES} a.ts: 2000 -> 1900`, `- ${SUPPRESSIONS} s.ts: 3 -> 1`, `- ${holder}: c.ts d.ts`, `- ${VIOLATIONS} v.ts: 1 -> 2`]);
     expect(tighten(records, now).body).not.toContain("Regained");
+  });
+});
+
+describe("holding entries that open pull requests or an older main still need", () => {
+  const records: Records = {
+    longFiles: { limit: 1500, roles: ["host"], files: { "conversation.ts": 3934, "a.ts": 2000 } },
+    violations: { "v.ts": 2 }, agentFolders: { "f.ts": 3 }, suppressions: {}, lintCorrectness: {}, cycles: [["c.ts", "d.ts", "e.ts", "f.ts"], ["x.ts", "y.ts"]],
+  };
+  const now = { lengths: new Map([["conversation.ts", 3926], ["a.ts", 1900]]), violations: { "v.ts": 1 }, agentFolders: { "f.ts": 1 }, suppressions: {}, lintCorrectness: {}, cycles: [["c.ts", "d.ts"]] };
+
+  it("leaves the entry of a file a queued pull request grows under its old ceiling, so the merge group still passes", () => {
+    const tight = tighten(records, now, undefined, { keep: new Set(["conversation.ts"]) });
+    expect(tight.records.longFiles.files).toEqual({ "conversation.ts": 3934, "a.ts": 1900 });
+    const queued = 3928;
+    expect(queued <= tight.records.longFiles.files["conversation.ts"]!).toBe(true);
+    expect(queued <= tighten(records, now).records.longFiles.files["conversation.ts"]!).toBe(false);
+    expect(tight.body).toContain("## Held this round (an open pull request changes the file)\n\n- conversation.ts");
+    expect(tight.measured.counts[`${LONG_FILES} conversation.ts`]).toBe(3926);
+  });
+
+  it("keeps a held file's count and the whole recorded cycle holding it, and lowers the rest", () => {
+    const tight = tighten(records, now, undefined, { keep: new Set(["v.ts", "e.ts"]) });
+    expect(tight.records.violations).toEqual({ "v.ts": 2 });
+    expect(tight.records.agentFolders).toEqual({ "f.ts": 1 });
+    expect(tight.records.cycles).toEqual([["c.ts", "d.ts", "e.ts", "f.ts"]]);
+  });
+
+  it("lowers each entry to the larger of the floor and the measure now, and never raises one", () => {
+    const floor = { counts: { [`${LONG_FILES} conversation.ts`]: 3928, [`${LONG_FILES} a.ts`]: 4000, [`${VIOLATIONS} v.ts`]: 2, [`${AGENT_FOLDERS} f.ts`]: 0 }, cycles: { [`${CYCLES} x.ts y.ts`]: [["x.ts", "y.ts"]] } };
+    const tight = tighten(records, now, undefined, { floor });
+    expect(tight.records.longFiles.files).toEqual({ "conversation.ts": 3928, "a.ts": 2000 });
+    expect(tight.records.violations).toEqual({ "v.ts": 2 });
+    expect(tight.records.agentFolders).toEqual({ "f.ts": 1 });
+    expect(tight.records.cycles).toEqual([["c.ts", "d.ts"], ["x.ts", "y.ts"]]);
+  });
+
+  it("joins a floor cycle and a cycle now that share a file into one, within the recorded group", () => {
+    const floor = { counts: {}, cycles: { [`${CYCLES} c.ts d.ts e.ts f.ts`]: [["d.ts", "e.ts"]] } };
+    expect(heldMeasures(records, now, new Set(), floor).cycles).toEqual([["c.ts", "d.ts", "e.ts"]]);
+    expect(tighten(records, now, undefined, { floor }).records.cycles).toEqual([["c.ts", "d.ts", "e.ts"]]);
+  });
+
+  it("leaves out an earlier cycle that no group the record holds now holds, so it joins no live cycles of a group since split", () => {
+    const split: Records = { longFiles: { limit: 1500, roles: ["host"], files: {} }, violations: {}, agentFolders: {}, suppressions: {}, lintCorrectness: {}, cycles: [["a.ts", "b.ts"], ["c.ts", "d.ts"]] };
+    const floor = { counts: {}, cycles: { [`${CYCLES} a.ts b.ts c.ts d.ts`]: [["b.ts", "c.ts"]] } };
+    const live = { lengths: new Map<string, number>(), violations: {}, agentFolders: {}, suppressions: {}, lintCorrectness: {}, cycles: [["a.ts", "b.ts"], ["c.ts", "d.ts"]] };
+    expect(tighten(split, live, undefined, { floor }).records.cycles).toEqual([["a.ts", "b.ts"], ["c.ts", "d.ts"]]);
+  });
+
+  it("holds and floors suppressions.json as the other count records", () => {
+    const withSuppressions: Records = { ...records, suppressions: { "s.ts": 4, "t.ts": 2 } };
+    const found = { ...now, suppressions: { "s.ts": 1, "t.ts": 1 } };
+    expect(tighten(withSuppressions, found).records.suppressions).toEqual({ "s.ts": 1, "t.ts": 1 });
+    expect(tighten(withSuppressions, found, undefined, { keep: new Set(["s.ts"]) }).records.suppressions).toEqual({ "s.ts": 4, "t.ts": 1 });
+    expect(tighten(withSuppressions, found, undefined, { floor: { counts: { [`${SUPPRESSIONS} t.ts`]: 2 }, cycles: {} } }).records.suppressions).toEqual({ "s.ts": 1, "t.ts": 2 });
+  });
+
+  it("lowers lint-correctness.json to each file's lint count, takes out a file with none, holds and floors it, and adds no file", () => {
+    const withLint: Records = { ...records, lintCorrectness: { "l.ts": 3, "m.ts": 2, "n.ts": 1 } };
+    const found = { ...now, lintCorrectness: { "l.ts": 2, "m.ts": 2, "new.ts": 4 } };
+    expect(tighten(withLint, found).records.lintCorrectness).toEqual({ "l.ts": 2, "m.ts": 2 });
+    expect(tighten(withLint, found).body).toContain(`- ${LINT_CORRECTNESS} l.ts: 3 -> 2`);
+    expect(tighten(withLint, found, undefined, { keep: new Set(["l.ts"]) }).records.lintCorrectness).toEqual({ "l.ts": 3, "m.ts": 2 });
+    expect(tighten(withLint, found, undefined, { floor: { counts: { [`${LINT_CORRECTNESS} n.ts`]: 1 }, cycles: {} } }).records.lintCorrectness).toEqual({ "l.ts": 2, "m.ts": 2, "n.ts": 1 });
+  });
+
+  it("never raises an entry or adds one, whatever is held and whatever the floor says", () => {
+    for (const keep of [[], ["conversation.ts"], ["v.ts", "x.ts", "new.ts"]]) for (const scale of [0, 1, 2]) {
+      const floor = { counts: { [`${LONG_FILES} conversation.ts`]: 3930 * scale, [`${VIOLATIONS} v.ts`]: 3 * scale, [`${VIOLATIONS} w.ts`]: 5 }, cycles: { [`${CYCLES} x.ts y.ts`]: scale ? [["x.ts", "y.ts"]] : [] } };
+      const tight = tighten(records, now, undefined, { keep: new Set(keep), floor }).records;
+      for (const [file, entry] of Object.entries(tight.longFiles.files)) expect(entry <= records.longFiles.files[file]!).toBe(true);
+      for (const [file, count] of Object.entries(tight.violations)) expect(count <= (records.violations[file] ?? 0)).toBe(true);
+      for (const cycle of tight.cycles) expect(records.cycles.some((known) => cycle.every((file) => known.includes(file)))).toBe(true);
+    }
   });
 });
 
 describe("the tighten command line", () => {
   const inRepo = (path: string) => path.startsWith("/repo/");
 
-  it("takes --measured and --since, and refuses an unknown option, a missing file, or measures written inside the repository", () => {
+  it("takes --measured, --since, --keep and --floor, and refuses an unknown option, a missing file, or measures written inside the repository", () => {
     expect(parseOptions(["--measured", "/tmp/now.json", "--since", "/tmp/last.json"], inRepo)).toEqual({ measured: "/tmp/now.json", since: "/tmp/last.json" });
+    expect(parseOptions(["--keep", "/tmp/keep.txt", "--floor", "/tmp/base.json"], inRepo)).toEqual({ keep: "/tmp/keep.txt", floor: "/tmp/base.json" });
+    expect(() => parseOptions(["--keep"], inRepo)).toThrow("--keep needs a file");
     expect(() => parseOptions(["--measure", "/tmp/now.json"], inRepo)).toThrow("unknown option --measure");
     expect(() => parseOptions(["--since"], inRepo)).toThrow("--since needs a file");
     expect(() => parseOptions(["--measured", "/repo/scripts/turn-waits.json"], inRepo)).toThrow("is inside the repository");
@@ -105,11 +182,15 @@ describe("the tighten command line", () => {
   });
 
   /** A repository of four records in memory, measured as `now` says, and the writes the command line makes. */
-  const memory = (now: { lengths: Map<string, number>; violations: Record<string, number> }, extra: Record<string, string> = {}) => {
+  const memory = (now: { lengths: Map<string, number>; violations: Record<string, number>; lintCorrectness?: Record<string, number> }, extra: Record<string, string> = {}) => {
     const files: Record<string, string> = {
+      "package.json": JSON.stringify({ scripts: { lint: "bun scripts/ratchets/lint.ts --type-aware src" } }),
+      ".oxlintrc.json": JSON.stringify({ ignorePatterns: ["src/vendor/**"] }),
       [LONG_FILES]: recordText({ limit: 1500, roles: ["host"], files: { "a.ts": 2000 } }),
       [VIOLATIONS]: recordText({ "v.ts": 2 }),
       [AGENT_FOLDERS]: recordText({}),
+      [SUPPRESSIONS]: recordText({}),
+      [LINT_CORRECTNESS]: recordText({}),
       [CYCLES]: recordText([]),
       ...extra,
     };
@@ -117,7 +198,7 @@ describe("the tighten command line", () => {
     const io = {
       read: (path: string) => { if (!(path in files)) throw new Error(`no file ${path}`); return files[path]!; },
       write: (path: string, text: string) => { writes.push(path); files[path] = text; },
-      measure: () => ({ ...now, agentFolders: {}, cycles: [] }),
+      measure: () => ({ lintCorrectness: {}, ...now, agentFolders: {}, suppressions: {}, cycles: [] }),
       inRepo: (path: string) => path in files && !path.startsWith("/out/"),
     };
     return { files, writes, io };
@@ -137,6 +218,40 @@ describe("the tighten command line", () => {
     expect(() => runCli(["--measured", VIOLATIONS], io)).toThrow("is inside the repository");
     expect(() => runCli(["--since", "/out/missing.json", "--measured", "/out/m.json"], io)).toThrow("no file /out/missing.json");
     expect(writes).toEqual([]);
+  });
+
+  it("reads --keep and --floor, holds a kept file's entry and lowers no entry under the floor", () => {
+    const floor = JSON.stringify({ counts: { [`${LONG_FILES} a.ts`]: 1950 }, cycles: {} });
+    const { files, io } = memory({ lengths: new Map([["a.ts", 1900]]), violations: { "v.ts": 1 } }, { "/out/keep.txt": "v.ts\n\n  other.ts\n", "/out/base.json": floor });
+    const body = runCli(["--keep", "/out/keep.txt", "--floor", "/out/base.json"], io);
+    expect(JSON.parse(files[LONG_FILES]!).files).toEqual({ "a.ts": 1950 });
+    expect(JSON.parse(files[VIOLATIONS]!)).toEqual({ "v.ts": 2 });
+    expect(body).toContain("- v.ts");
+    expect(() => runCli(["--floor", "/out/keep.txt"], io)).toThrow();
+  });
+
+  it("writes no record, nor --measured, when the measure cannot be taken (an oxlint run that did not finish)", () => {
+    const { writes, io } = memory({ lengths: new Map([["a.ts", 1900]]), violations: {} });
+    const failing = { ...io, measure: () => { throw new LintSetupError("oxlint did not finish its run (signal SIGKILL)"); } };
+    expect(() => runCli(["--measured", "/out/m.json"], failing)).toThrow("did not finish");
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses a lint-correctness.json count that is no number before it measures or writes", () => {
+    const { writes, io } = memory({ lengths: new Map([["a.ts", 1900]]), violations: {} }, { [LINT_CORRECTNESS]: '{"l.ts": "9"}' });
+    expect(() => runCli([], io)).toThrow("is no count");
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses a lint-correctness.json entry the lint run does not read, held or not, and keeps a held code file's entry", () => {
+    for (const file of ["docs/a.md", "src/vendor/x.ts", "other/a.ts"]) {
+      const { writes, io } = memory({ lengths: new Map([["a.ts", 1900]]), violations: {} }, { [LINT_CORRECTNESS]: JSON.stringify({ [file]: 1 }), "/out/keep.txt": `${file}\n` });
+      expect(() => runCli(["--keep", "/out/keep.txt"], io)).toThrow("no code file the lint run reads");
+      expect(writes).toEqual([]);
+    }
+    const { files, io } = memory({ lengths: new Map([["a.ts", 2000]]), violations: { "v.ts": 2 }, lintCorrectness: { "src/a.ts": 1, "src/b.ts": 1 } }, { [LINT_CORRECTNESS]: recordText({ "src/a.ts": 3, "src/b.ts": 2 }), "/out/keep.txt": "src/a.ts\n" });
+    runCli(["--keep", "/out/keep.txt"], io);
+    expect(JSON.parse(files[LINT_CORRECTNESS]!)).toEqual({ "src/a.ts": 3, "src/b.ts": 1 });
   });
 
   it("writes only the records that changed", () => {
@@ -165,6 +280,7 @@ describe("the tighten command line", () => {
   it("resolves the files the caller names against the caller's folder, and nothing else", () => {
     const cwd = join(sep, "home", "me", "elsewhere");
     expect(callerPaths(["--measured", "m.json", "--since", "../last.json"], cwd)).toEqual(["--measured", resolve(cwd, "m.json"), "--since", resolve(cwd, "..", "last.json")]);
+    expect(callerPaths(["--keep", "k.txt", "--floor", "b.json"], cwd)).toEqual(["--keep", resolve(cwd, "k.txt"), "--floor", resolve(cwd, "b.json")]);
     expect(callerPaths(["--since", "--measured", "m.json"], cwd)).toEqual(["--since", "--measured", resolve(cwd, "m.json")]);
   });
 

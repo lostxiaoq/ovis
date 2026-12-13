@@ -2,13 +2,14 @@ import { describe, expect, it } from "bun:test";
 import type { AgentStatus, HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import machines from "../../site/demo/fixtures/machines.json";
 import { activityOrder, isSeenDone, liveSeqs, newSeqMemory, shownStatus, stateSeqs } from "./sidebarOrder.ts";
-import { DEFAULT_SETTINGS, sanitizeSettings } from "./settings.ts";
+import { DEFAULT_SETTINGS } from "./settings-model.ts";
+import { sanitizeSettings } from "./settings-sanitize.ts";
 import { oldestFirst } from "./agentRoster.ts";
 import { applyPaneStatus } from "./snapshot.ts";
 
 const template = machines.machines[0]!.snapshot!;
 const pane = (id: string, agent_status: AgentStatus, finish_id?: number): HerdrPane =>
-  ({ ...template.panes[0]!, pane_id: id, agent_status, finish_id });
+  ({ ...template.panes[0]!, pane_id: id, agent_status, ...(finish_id === undefined ? {} : { finish_id }) });
 const snap = (statuses: Record<string, AgentStatus>, seqs: Record<string, number>): SessionSnapshot => ({
   ...template,
   panes: Object.entries(statuses).map(([id, status]) => pane(id, status)),
@@ -18,7 +19,7 @@ const snap = (statuses: Record<string, AgentStatus>, seqs: Record<string, number
 describe("activity counters, independent of opened finishes", () => {
   it("uses a Copilot sample for the badge without replacing an approval, background wait or unread finish", () => {
     const show = (raw: AgentStatus, busy: boolean, waiting?: true) =>
-      shownStatus({ ...pane("p", raw), copilot_processing: busy, background_wait: waiting }, null);
+      shownStatus({ ...pane("p", raw), copilot_processing: busy, ...(waiting ? { background_wait: waiting } : {}) }, null);
     expect(show("idle", true)).toBe("working");
     expect(show("working", false)).toBe("idle");
     expect(show("done", false)).toBe("done");

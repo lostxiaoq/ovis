@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join, posix, win32 } from "node:path";
 import { withoutInherited } from "../../../packages/protocol/desktop-process.ts";
+import { plainSession } from "../../../packages/hc/core-socket.ts";
 
 /**
  * The `ovis` command of the desktop app: the app's own command line (apps/cli/plugin.ts, compiled into its server as
@@ -20,7 +21,7 @@ export interface LauncherPlaces {
   stateDir: string;
   /** the command line's own settings dir, so a plugin install's ~/.config/ovis never names the port or the token */
   configDir: string;
-  /** the core session the desktop app started; the terminal screen runs on macOS and Linux */
+  /** the core session the desktop app runs on (coreSession.ts sessionState) */
   coreSession: string;
   /** OVIS_ACCOUNT_SERVICE_URL the app was started with (a staging app), which `ovis login` and `ovis logout` read themselves */
   accountService: string | null;
@@ -35,7 +36,10 @@ const shQuote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
 /** inside a .cmd file's `set "NAME=value"` and quoted paths: only % is read there */
 const cmdQuote = (value: string): string => value.replaceAll("%", "%%");
 
+/** The launcher's text; a session hc would not take (core-socket.ts plainSession: no quote, space, % or line break) writes none. */
 export function launcherText(platform: NodeJS.Platform, places: LauncherPlaces): string {
+  const session = plainSession(places.coreSession);
+  if (session === null) throw new Error(`hc would not take ${JSON.stringify(places.coreSession)} as a session, so no ovis command is written for it`);
   if (platform === "win32") {
     const lines = [
       "@echo off",
@@ -48,7 +52,7 @@ export function launcherText(platform: NodeJS.Platform, places: LauncherPlaces):
       'if "%PORT%"=="null" goto closed',
       `if not exist "${cmdQuote(places.serverBinary)}" goto closed`,
       `set "OVIS_STATE_DIR=${cmdQuote(places.stateDir)}"`,
-      'set "HC_SESSION=ovis"',
+      `set "HC_SESSION=${session}"`,
       'set "OVIS_DESKTOP_COMMAND=1"',
       `set "OVIS_DESKTOP_COMMAND_RECORD=${cmdQuote(places.desktopJson)}"`,
       `set "HERDR_PLUGIN_CONFIG_DIR=${cmdQuote(places.configDir)}"`,
@@ -74,7 +78,7 @@ export function launcherText(platform: NodeJS.Platform, places: LauncherPlaces):
     // a herdr pane's or another core's settings must not turn the command to them
     "unset HC_SOCKET HERDR_PLUGIN_ROOT HERDR_PLUGIN_STATE_DIR",
     `OVIS_STATE_DIR=${shQuote(places.stateDir)}`,
-    `HC_SESSION=${shQuote(places.coreSession)}`,
+    `HC_SESSION=${shQuote(session)}`,
     // `ovis start` and `ovis stop` say the app runs its server (apps/cli/plugin.ts)
     "OVIS_DESKTOP_COMMAND=1",
     `OVIS_DESKTOP_COMMAND_RECORD=${shQuote(places.desktopJson)}`,

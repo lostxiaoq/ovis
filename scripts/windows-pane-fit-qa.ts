@@ -18,12 +18,14 @@ import { chromePath } from "./chrome-path.ts";
 import { shownRow } from "./shown-rows.ts";
 import { checkWindowsFitDemotion } from "./windows-fit-demotion.ts";
 import type { ClientMessage, ServerMessage } from "../packages/protocol/protocol.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 /** Run only with a disposable named daemon and private state; never discover a user's default socket. */
 const name = process.env["HERDR_TEST_SESSION"], root = process.env["XDG_CONFIG_HOME"];
 assert.equal(process.platform, "win32");
 assert(root && name && name.startsWith("ovis-fit-") && process.env["HERDR_TEST_LIVE"] !== "1");
 assert.equal(process.env["HERDR_SOCKET"], join(root, "herdr", "sessions", name, "herdr.sock"));
+await ensureBuiltClient("windows-pane-fit-qa");
 const { createServer } = await import("../apps/host/index.ts");
 const { ping, workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneScrollInfo } = await import("../apps/host/herdr/client.ts");
 const { WindowsControl } = await import("../apps/host/terminal/windows-control.ts");
@@ -143,7 +145,7 @@ async function connect(mode: "observe" | "interact") {
 const created = await workspaceCreate({ cwd: state, label: "ovis-fit-disposable" });
 try {
   pane = created.root_pane.pane_id;
-  server = createServer({ hostname: "127.0.0.1", port: 0, token: "", stateDir: state });
+  server = createServer({ distDir: runClientDir(), hostname: "127.0.0.1", port: 0, token: "", stateDir: state });
   console.log(`Native herdr ${identity.version}, protocol ${identity.protocol}`);
   const original = await consoleSize();
   const observer = await connect("observe");

@@ -4,8 +4,8 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
-import { agentPickerOwnsScreen } from "../dialogs/fallback.ts";
-import { handlePromptRequest, parseFallbackPrompt } from "./prompt.ts";
+import { agentPickerOwnsScreen, parseFallbackPrompt } from "../dialogs/fallback.ts";
+import { handlePromptRequest } from "./prompt.ts";
 import * as recordCards from "./record-cards.ts";
 
 // `front`: the pane's foreground process when it is the terminal's first program (pid 4100, its own group's leader)
@@ -55,9 +55,9 @@ async function card(): Promise<InteractivePrompt | null> {
   return ((await (await handlePromptRequest(new Request(url), url, {}))!.json()) as { prompt: InteractivePrompt | null }).prompt;
 }
 
-async function answer(promptId: string, choice: { option_index: number } | { custom_text: string }, signal?: AbortSignal, beforeKey?: () => Promise<void>): Promise<{ status: number; code?: string }> {
+async function answer(promptId: string, choice: { option_index: number } | { custom_text: string }, signal?: AbortSignal, beforeKey?: () => Promise<void>): Promise<{ status: number; code?: string | undefined }> {
   const url = new URL("http://127.0.0.1/api/pane/prompt/answer");
-  const response = (await handlePromptRequest(new Request(url, { method: "POST", signal, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { beforeKey }))!;
+  const response = (await handlePromptRequest(new Request(url, { method: "POST", signal: signal ?? null, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { beforeKey }))!;
   const body = await response.json() as { error?: { code: string } };
   return { status: response.status, code: body.error?.code };
 }

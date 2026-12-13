@@ -31,7 +31,7 @@ const pane = (pane_id: string, extra: Partial<HerdrPane> = {}): HerdrPane => ({
 });
 const agentOf = (row: HerdrPane): AgentInfo => ({
   pane_id: row.pane_id, workspace_id: row.workspace_id, tab_id: row.tab_id, terminal_id: row.terminal_id, focused: false, revision: 1,
-  agent: row.agent, agent_status: row.agent_status, ...(row.display_agent ? { display_agent: row.display_agent } : {}), ...(row.tokens ? { tokens: row.tokens } : {}),
+  ...(row.agent === undefined ? {} : { agent: row.agent }), agent_status: row.agent_status, ...(row.display_agent ? { display_agent: row.display_agent } : {}), ...(row.tokens ? { tokens: row.tokens } : {}),
 });
 const snapshot = (panes: HerdrPane[]): SessionSnapshot => ({
   protocol: 22, version: "0.9.5", layouts: [], panes, agents: panes.map(agentOf),

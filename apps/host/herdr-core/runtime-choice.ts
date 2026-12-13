@@ -1,15 +1,18 @@
 /**
  * A PC with any trace of herdr's TUI keeps herdr and nothing is run to decide it; only a PC with
  * none looks for herdr-core, asking a candidate `--version` and nothing else (every other hc
- * command starts a core).
+ * command starts a core), and serves it when one answers (the Herdr app's included). An Ovis that
+ * ran as a herdr plugin, a herdr TUI user's, keeps herdr too. A file's existence is the trace, never
+ * whether it runs. install.sh reads the same traces (herdr_here, herdr_app_here, ovis_plugin_here),
+ * and installs herdr-core where none answers but not for the Herdr app;
+ * scripts/install-runtime-default.test.ts holds the two to one set of fixtures.
  */
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import type { HerdrCoreFacts, HerdrRuntimeFacts, RuntimeLock, RuntimeSource } from "../../../packages/protocol/machines.ts";
+import type { HerdrCoreFacts, HerdrRuntimeFacts, RuntimeFallback, RuntimeLock, RuntimeSource } from "../../../packages/protocol/machines.ts";
 import { herdrConfigPath } from "../../../packages/hc/config-file.ts";
 import { userHome } from "../../../packages/protocol/user-home.ts";
-import { coreSocket } from "../../../packages/hc/core-socket.ts";
 import { discoverHc, type FoundHc } from "./discovery.ts";
 import type { Runtime } from "./runtime.ts";
 import { readSavedRuntime, runtimeFile, saveRuntime } from "./runtime-file.ts";
@@ -21,7 +24,8 @@ export interface RuntimeTraces {
   tuiInstalled: boolean;
   tuiRunning: boolean;
   appInstalled: boolean;
-  coreRunning: boolean;
+  /** Ovis ran as a herdr plugin here: the compiled plugin's folder, or herdr's state folder for it under either id */
+  pluginInstalled: boolean;
 }
 
 export interface TraceOptions {
@@ -46,30 +50,45 @@ export function runtimeTraces(options: TraceOptions = {}): RuntimeTraces {
   const installDir = platform === "win32" ? join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "Programs", "Herdr", "bin") : join(home, ".local", "bin");
   // Windows spells the key Path, and a copy of process.env keeps that spelling (as apps/cli/plugin.ts reads it)
   const path = env[platform === "win32" ? Object.keys(env).sort().find((key) => key.toLowerCase() === "path") ?? "PATH" : "PATH"] ?? "";
-  const herdrOnPath = path.split(platform === "win32" ? ";" : delimiter).filter((dir) => dir !== "")
-    .some((dir) => isFile(join(dir, `herdr${exe}`)));
+  const pathDirs = path.split(platform === "win32" ? ";" : delimiter).filter((dir) => dir !== "");
+  const onPath = (name: string) => pathDirs.some((dir) => isFile(join(dir, name)));
   const named = env["OVIS_HERDR_BIN"];
   // a bare name is looked up on PATH, as the spawn does (apps/host/core/terminal-process.ts)
-  const namedFound = named !== undefined && named !== "" && (/[\\/]/.test(named) ? isFile(named) : Bun.which(named, { PATH: path }) !== null);
+  const namedFound = named !== undefined && named !== "" && (/[\\/]/.test(named) ? isFile(named) : onPath(named));
   // HERDR_CONFIG_PATH names herdr's config wherever it is kept (herdrConfigPath in packages/hc/config-file.ts)
   const configPath = env["HERDR_CONFIG_PATH"];
-  const tuiInstalled = herdrOnPath || namedFound || isFile(join(installDir, `herdr${exe}`)) || herdrDirs.some((dir) => isFile(join(dir, "config.toml")))
+  const tuiInstalled = onPath(`herdr${exe}`) || namedFound || isFile(join(installDir, `herdr${exe}`)) || herdrDirs.some((dir) => isFile(join(dir, "config.toml")))
     || (configPath !== undefined && configPath !== "" && isFile(configPath));
-  // the socket HERDR_SOCKET names and the default one are both traces: a stale variable hides no running TUI
-  const tuiRunning = [env["HERDR_SOCKET"], ...herdrDirs.map((dir) => join(dir, "herdr.sock"))].some((socket) => socket !== undefined && socket !== "" && exists(socket));
+  // the sockets HERDR_SOCKET and herdr's HERDR_SOCKET_PATH name, the default one and each named session's are all
+  // traces: a stale variable hides no running TUI
+  const sessions = herdrDirs.flatMap((dir) => entries(join(dir, "sessions")).map((name) => join(dir, "sessions", name, "herdr.sock")));
+  const tuiRunning = [env["HERDR_SOCKET"], env["HERDR_SOCKET_PATH"], ...herdrDirs.map((dir) => join(dir, "herdr.sock")), ...sessions]
+    .some((socket) => socket !== undefined && socket !== "" && exists(socket));
   const systemApps = options.systemAppDirs ?? (platform === "darwin" ? ["/Applications"] : []);
   const appInstalled = (platform === "win32"
     ? [join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "Programs", "herdr-app")]
     : [join(home, ".local", "share", "herdr-app"), join(home, "Applications", "Herdr.app"), ...systemApps.map((dir) => join(dir, "Herdr.app"))])
     .concat(join(config, "herdr-app"))
     .some(exists);
-  return { tuiInstalled, tuiRunning, appInstalled, coreRunning: coreSocket({ env, home, platform }).running };
+  // herdr's state folder (apps/cli/plugin-state.ts herdrStateDir), where it keeps each plugin's state by its id
+  const herdrState = env["XDG_STATE_HOME"] ? join(env["XDG_STATE_HOME"], "herdr")
+    : platform === "win32" ? join(env["LOCALAPPDATA"] || join(home, "AppData", "Local"), "herdr") : join(home, ".local", "state", "herdr");
+  const pluginInstalled = [join(home, ".local", "share", "ovis", "plugin"), ...["devswha.ovis", "devswha.herdr-web-ui"].map((id) => join(herdrState, "plugins", id))]
+    .some(exists);
+  return { tuiInstalled, tuiRunning, appInstalled, pluginInstalled };
 }
 
+/**
+ * `detected`: what this server picks by itself, which Settings calls the default: the runtime OVIS_RUNTIME names (the
+ * server never serves another), else what the PC's facts pick. A saved choice starts without asking hc: its `detected`
+ * is a read that starts only when first asked for (runtimeService's `up`), from the PC's traces as they were before
+ * this start.
+ */
 export interface RuntimeChoice {
   runtime: Runtime;
   source: RuntimeSource;
   reason: string;
+  detected: Runtime | PromiseLike<Runtime>;
 }
 
 export function environmentRuntime(env: Env = process.env): Runtime | undefined {
@@ -85,21 +104,63 @@ export interface ChooseOptions extends TraceOptions {
   find?: () => Promise<FoundHc | null>;
 }
 
+/**
+ * OVIS_FIRST_RUNTIME: the runtime install.sh hands the first start it makes itself on a PC it set up on herdr-core. That
+ * start saves it as Settings' choice, in this server's own state folder for the port it serves on, where none is saved
+ * yet, so a service's later starts find it; every other start leaves the variable unread.
+ */
+export function firstRuntime(env: Env = process.env): Runtime | undefined {
+  const value = env["OVIS_FIRST_RUNTIME"];
+  if (value === undefined || value === "") return undefined;
+  if (value === "herdr" || value === "herdr-core") return value;
+  throw new Error(`OVIS_FIRST_RUNTIME=${value} is not a runtime Ovis knows: use herdr or herdr-core`);
+}
+
 export async function chooseRuntime(options: ChooseOptions): Promise<RuntimeChoice> {
   const env = options.env ?? process.env;
   const named = environmentRuntime(env);
-  if (named !== undefined) return { runtime: named, source: "env", reason: `OVIS_RUNTIME=${named}` };
+  if (named !== undefined) return { runtime: named, source: "env", reason: `OVIS_RUNTIME=${named}`, detected: named };
+  // an OS that does not serve herdr-core gets herdr whatever Settings saved
+  const serves = servesCore(options.platform ?? process.platform);
+  const first = serves ? firstRuntime(env) : undefined;
+  if (first !== undefined && readSavedRuntime(options.stateDir, options.port) === null) saveRuntime(options.stateDir, options.port, { runtime: first, previous: null });
+  const saved = serves ? readSavedRuntime(options.stateDir, options.port) : null;
+  if (saved !== null) {
+    // the PC as it is before this start: a core socket the start makes is no trace of what the PC had
+    const traces = runtimeTraces(options);
+    return { runtime: saved.runtime, source: "saved", reason: `chosen in Settings (${runtimeFile(options.port)})`, detected: readLater(() => detectRuntime({ ...options, traces }).then((found) => found.runtime)) };
+  }
+  const detected = await detectRuntime({ ...options, traces: runtimeTraces(options) });
+  return { ...detected, source: "detected", detected: detected.runtime };
+}
+
+/** a read that starts the first time its answer is asked for, and only once */
+function readLater(read: () => Promise<Runtime>): PromiseLike<Runtime> {
+  let reading: Promise<Runtime> | null = null;
+  return { then(ok, fail) { return (reading ??= read()).then(ok, fail); } };
+}
+
+export interface DetectOptions extends Omit<ChooseOptions, "stateDir" | "port"> {
+  /** the PC's traces, read before anything this start runs could add one */
+  traces: RuntimeTraces;
+}
+
+/**
+ * the runtime the PC's facts pick, OVIS_RUNTIME and the saved choice left out. The traces decide on a PC with no saved
+ * choice only: one that install.sh set up on herdr-core has its saved choice (its first start's OVIS_FIRST_RUNTIME), which keeps it
+ * there when a herdr trace appears later, until Settings switches it
+ */
+export async function detectRuntime(options: DetectOptions): Promise<{ runtime: Runtime; reason: string }> {
+  const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  if (!servesCore(platform)) return { runtime: "herdr", source: "detected", reason: `herdr-core is not served on ${platform}` };
-  const saved = readSavedRuntime(options.stateDir, options.port);
-  if (saved !== null) return { runtime: saved.runtime, source: "saved", reason: `chosen in Settings (${runtimeFile(options.port)})` };
-  if (platform === "win32") return { runtime: "herdr", source: "detected", reason: "herdr is the default on Windows; Settings switches to herdr-core" };
-  const traces = runtimeTraces(options);
-  if (traces.tuiInstalled || traces.tuiRunning) return { runtime: "herdr", source: "detected", reason: "herdr's TUI is on this PC" };
-  if (!traces.appInstalled && !traces.coreRunning) return { runtime: "herdr", source: "detected", reason: "neither herdr's TUI nor the Herdr app is on this PC" };
+  if (!servesCore(platform)) return { runtime: "herdr", reason: `herdr-core is not served on ${platform}` };
+  if (platform === "win32") return { runtime: "herdr", reason: "herdr is the default on Windows; Settings switches to herdr-core" };
+  const { traces } = options;
+  if (traces.tuiInstalled || traces.tuiRunning) return { runtime: "herdr", reason: "herdr's TUI is on this PC" };
+  if (traces.pluginInstalled) return { runtime: "herdr", reason: "Ovis ran as a herdr plugin on this PC; Settings switches to herdr-core" };
   const core = await (options.find ?? (() => discoverHc({ env, ...(options.home === undefined ? {} : { home: options.home }), ...(options.platform === undefined ? {} : { platform: options.platform }) })))();
-  if (core === null) return { runtime: "herdr", source: "detected", reason: "the Herdr app is on this PC, but no herdr-core answered --version" };
-  return { runtime: "herdr-core", source: "detected", reason: `no herdr TUI on this PC, and the Herdr app's core (hc ${core.version}) is` };
+  if (core === null) return { runtime: "herdr", reason: "no herdr TUI on this PC, and no herdr-core answered --version" };
+  return { runtime: "herdr-core", reason: `no herdr TUI on this PC, and herdr-core (hc ${core.version}) is` };
 }
 
 /**
@@ -127,6 +188,11 @@ export interface RuntimeService {
   facts: () => HerdrRuntimeFacts;
   request: (target: unknown) => SwitchAnswer;
   switching?: () => boolean;
+  /**
+   * Called once the server listens and again when its launcher takes it: a default still to read is read then, once,
+   * and only after the launcher (if any) has taken the server, so the read never counts against its start check.
+   */
+  up?: () => void;
 }
 
 export interface RuntimeServiceOptions {
@@ -134,7 +200,9 @@ export interface RuntimeServiceOptions {
   port: number;
   serving: Runtime;
   source: RuntimeSource;
-  fallback?: "no_herdr_core";
+  /** RuntimeChoice's `detected`: a read still to come is started by `up`, and the facts leave the default out until it answers */
+  detected: Runtime | PromiseLike<Runtime>;
+  fallback?: RuntimeFallback;
   env: Env;
   core: () => HerdrCoreFacts | undefined;
   restart: (id: string) => void;
@@ -146,6 +214,16 @@ export interface RuntimeServiceOptions {
 
 export function runtimeService(options: RuntimeServiceOptions): RuntimeService {
   const platform = options.platform ?? process.platform;
+  const detected = options.detected;
+  let defaultRuntime = typeof detected === "string" ? detected : undefined;
+  let reading = false;
+  const up = () => {
+    if (typeof detected === "string" || reading || options.accepted?.() === false) return;
+    reading = true;
+    detected.then((found) => { defaultRuntime = found; }, (error: unknown) => {
+      console.error(`Ovis could not read which runtime this PC picks by itself, so Settings names no default: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
   const facts = (): HerdrRuntimeFacts => {
     const traces = runtimeTraces({ env: options.env, platform, ...(options.systemAppDirs ? { systemAppDirs: options.systemAppDirs } : {}) });
     const locked = runtimeLock(options.env, platform, options.managed);
@@ -156,11 +234,13 @@ export function runtimeService(options: RuntimeServiceOptions): RuntimeService {
       tui: { installed: traces.tuiInstalled, running: traces.tuiRunning }, app_installed: traces.appInstalled,
       switch_to: locked === null && available ? other : null, locked,
       ...(options.fallback ? { fallback: options.fallback } : {}),
+      ...(defaultRuntime !== undefined ? { default_runtime: defaultRuntime } : {}),
     };
   };
   let requested = false;
   return {
     facts,
+    up,
     switching: () => requested || options.accepted?.() === false,
     request: (target) => {
       if (target !== "herdr" && target !== "herdr-core") return { ok: false, status: 400, code: "invalid_runtime", message: "runtime must be herdr or herdr-core" };
@@ -179,6 +259,10 @@ export function runtimeService(options: RuntimeServiceOptions): RuntimeService {
 
 function isFile(path: string): boolean {
   try { return statSync(path).isFile(); } catch { return false; }
+}
+
+function entries(path: string): string[] {
+  try { return readdirSync(path); } catch { return []; }
 }
 
 function exists(path: string): boolean {

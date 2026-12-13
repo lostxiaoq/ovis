@@ -6,6 +6,7 @@ import type { Browser } from "playwright-core";
 import { workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
 import { KEY_BAR_FULL_ITEMS } from "../apps/web/src/lib/keyBar.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 type KeyboardQA = Window & { keyboardQA: (height: number | null) => void };
 
@@ -111,6 +112,7 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("terminal-input-spacing-regression");
   await import("./test-herdr.ts");
   const { chromium } = await import("playwright-core");
   const { createServer } = await import("../apps/host/index.ts");
@@ -118,7 +120,7 @@ if (import.meta.main) {
   const state = mkdtempSync(join(tmpdir(), "ovis-input-spacing-state-"));
   const evidence = process.env["UI_EVIDENCE_DIR"];
   if (evidence) mkdirSync(evidence, { recursive: true });
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
+  const server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   try {
     await checkTerminalInputSpacing(browser, `http://127.0.0.1:${server.port}`, evidence);

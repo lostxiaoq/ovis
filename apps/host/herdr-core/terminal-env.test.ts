@@ -1,8 +1,8 @@
 import { afterAll, expect, it } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { coreEnvFix, coreEnvironment, coreStartEnv, envAfterCommand, fixCoreEnvironment, forCore, loginTerminalEnv, terminalEnvFor, userTerminalEnv, withShellHook, withTerminalCommand, writeShellHooks } from "./terminal-env.ts";
+import { coreEnvironment, lacksLoginEnv, coreStartEnv, envAfterCommand, forCore, loginTerminalEnv, terminalEnvFor, userTerminalEnv, withShellHook, withTerminalCommand, writeShellHooks } from "./terminal-env.ts";
 
 it("puts the desktop app's ovis command first on its terminals' PATH, once, and names it in full in OVIS_CLI", () => {
   const list = (...folders: string[]) => folders.join(delimiter);
@@ -73,7 +73,8 @@ it.skipIf(win)("writes the shell hooks only as the first terminal opens, never a
 async function shellSays(argv: string[], env: Record<string, string>, typed: string): Promise<string> {
   let out = "";
   const decoder = new TextDecoder();
-  const child = Bun.spawn(argv, { env, cwd: env["HOME"], timeout: 10_000, killSignal: "SIGKILL", terminal: { cols: 200, rows: 24, data(_terminal, bytes) { out += decoder.decode(bytes, { stream: true }); } } });
+  const home = env["HOME"];
+  const child = Bun.spawn(argv, { env, ...(home === undefined ? {} : { cwd: home }), timeout: 10_000, killSignal: "SIGKILL", terminal: { cols: 200, rows: 24, data(_terminal, bytes) { out += decoder.decode(bytes, { stream: true }); } } });
   try {
     child.terminal!.write(`${typed}\nexit\n`);
     await child.exited;
@@ -106,6 +107,78 @@ it.skipIf(win || !Bun.which("bash"))("puts the ovis folder back after a .bashrc 
   const env = withShellHook(withTerminalCommand({}, { ...base, OVIS_TERMINAL_COMMAND_DIR: cli }), base, join(home, "unused"));
   expect(await shellSays([base.SHELL, "-l", "-i"], { ...base, ...env }, '(exit 7)\necho "P=[$PATH] SEEN=[$seen]"')).toContain(`P=[/usr/bin:/bin:${cli}] SEEN=[7]`);
 });
+/** A shell that finds Codex only on the PATH its own startup files set. */
+async function codexShell(shell: "bash" | "zsh", typed: string, options: { enabled?: boolean; setup?: string; version?: string; noServer?: boolean } = {}) {
+  const home = mkdtempSync(join(dir, "codex-"));
+  const bin = join(home, "my tools");
+  mkdirSync(bin);
+  const log = join(home, "runs");
+  writeFileSync(log, "");
+  writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" --no-env-file "$HOME/stub.ts" "$@"\n`, { mode: 0o700 });
+  writeFileSync(join(home, "stub.ts"), `
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "--version") console.log("codex-cli ${options.version ?? "0.171.0"}");
+else if (args[0] === "app-server" && ${!options.noServer}) {
+  Bun.listen({ unix: args.at(-1).slice(7), socket: { data() {} } });
+} else process.exit(7);
+`);
+  writeFileSync(join(home, shell === "bash" ? ".bashrc" : ".zshrc"), `export PATH="$HOME/my tools:/usr/bin:/bin"\n${options.setup ?? ""}\n`);
+  const base = { HOME: home, SHELL: Bun.which(shell)!, PATH: "/usr/bin:/bin", TERM: "dumb", TMPDIR: tmpdir() };
+  const env = terminalEnvFor({} as never, {}, { ...base, OVIS_CODEX_SHELL: options.enabled === false ? "0" : "1" }, async () => null, join(home, "hooks"));
+  const output = await shellSays([base.SHELL, "-i"], { ...base, ...await env() }, typed);
+  const runs = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+  return { output, runs };
+}
+
+for (const shell of ["bash", "zsh"] as const) {
+  const test = it.skipIf(win || !Bun.which(shell));
+  test(`an opted-in ${shell} starts bare Codex on a private server and keeps its status`, async () => {
+    const { runs, output } = await codexShell(shell, 'codex\necho "result=$?"');
+    const socket = runs[1]?.at(-1) ?? "";
+    expect(runs).toEqual([["--version"], ["app-server", "--listen", socket], ["--remote", socket]]);
+    expect(socket).toMatch(/^unix:\/\/\/.*\/ovis-codex-[a-zA-Z0-9]+\/codex\.sock$/);
+    expect(existsSync(join(socket.slice(7), ".."))).toBe(false);
+    expect(output).toContain("result=7");
+  });
+
+  test(`an opted-in ${shell} leaves subcommands, existing remotes, unrecognized flags and redirected calls alone`, async () => {
+    const { runs } = await codexShell(shell, [
+      "codex exec 'a b'", "codex resume", "codex fork", "codex --remote unix:///own", "codex --other 'a b'",
+      "codex </dev/null", "codex >/dev/null", "command codex", '"$SHELL" -c codex',
+    ].join("\n"));
+    expect(runs).toEqual([["exec", "a b"], ["resume"], ["fork"], ["--remote", "unix:///own"], ["--other", "a b"], [], [], [], []]);
+  }, 15_000);
+
+  test(`a ${shell} user's own Codex alias or function wins and the host must opt in`, async () => {
+    for (const setup of ["alias codex='echo from-alias'", "codex() { echo from-function; }"]) {
+      const { runs, output } = await codexShell(shell, "codex", { setup });
+      expect(output).toContain(setup.startsWith("alias") ? "from-alias" : "from-function");
+      expect(runs).toEqual([]);
+    }
+    expect((await codexShell(shell, "codex", { enabled: false })).runs).toEqual([[]]);
+  });
+}
+
+it.skipIf(win)("takes the Codex opt-in only from the Ovis host and only for local Bash and zsh hooks", async () => {
+  const hooks = join(dir, "host-shell");
+  const core = async () => ({ OVIS_CODEX_SHELL: "1", SHELL: "/bin/bash" });
+  expect(await terminalEnvFor({} as never, {}, {}, core, hooks)()).toEqual({});
+  expect(existsSync(hooks)).toBe(false);
+  const enabled = { OVIS_CODEX_SHELL: "1" };
+  expect(await terminalEnvFor({} as never, {}, enabled, core)()).toEqual({});
+  expect(await terminalEnvFor({} as never, { SHELL: "/bin/fish" }, enabled, core, hooks)()).toEqual({ SHELL: "/bin/fish" });
+});
+
+it.skipIf(win || !Bun.which("bash"))("runs the original command once for unmeasured Codex or when the private server fails", async () => {
+  const typed = "codex -m 'a b' -c 'x=1'";
+  const plain = ["-m", "a b", "-c", "x=1"];
+  expect((await codexShell("bash", typed, { version: "0.100.0" })).runs).toEqual([["--version"], plain]);
+  const { runs } = await codexShell("bash", typed, { noServer: true });
+  expect(runs).toEqual([["--version"], ["app-server", "-c", "x=1", "--listen", expect.stringMatching(/^unix:\/\//)], plain]);
+});
+
 /** hello of a core older than hc 0.1.20, which takes no environment on a restart */
 const noRestart = async () => ({ features: [] });
 
@@ -296,31 +369,14 @@ it("starts a core in the terminal environment, found where the server's own vari
   expect(coreStartEnv(server, terminal)).toEqual({ ...server, NO_COLOR: "", PATH: "/b:/a", GH_TOKEN: "from-profile" });
 });
 
-it("finds a running core's environment wrong only where forCore patches each terminal", () => {
+it("finds a running core short of the login environment only where it hands its terminals a NO_COLOR the login does not set", () => {
   const login = { PATH: "/home/u/.local/bin:/usr/bin", EDITOR: "vim" };
-  // an agent's `hc server start`: its NO_COLOR and its short PATH
-  expect(coreEnvFix({ PATH: "/usr/bin", NO_COLOR: "1", HOME: "/home/u", AGENT: "x" }, login)).toEqual({ PATH: "/home/u/.local/bin:/usr/bin", HOME: "/home/u", AGENT: "x" });
-  expect(coreEnvFix({ PATH: "/home/u/.local/bin:/usr/bin:/opt/bin", HOME: "/home/u" }, login)).toBeNull();
-  // a PATH alone is no reason to restart: the login's can differ at every read (fnm), and forCore covers Ovis's panes
-  expect(coreEnvFix({ PATH: "/usr/bin", HOME: "/home/u" }, login)).toBeNull();
+  // an agent's `hc server start`: its NO_COLOR
+  expect(lacksLoginEnv({ PATH: "/usr/bin", NO_COLOR: "1", HOME: "/home/u" }, login)).toBe(true);
+  // a PATH alone counts for nothing: the login's can differ at every read (fnm), and forCore covers Ovis's panes
+  expect(lacksLoginEnv({ PATH: "/usr/bin", HOME: "/home/u" }, login)).toBe(false);
   // the login's own NO_COLOR is the person's choice
-  expect(coreEnvFix({ PATH: "/home/u/.local/bin:/usr/bin", NO_COLOR: "1" }, { ...login, NO_COLOR: "1" })).toBeNull();
-  // the login said nothing of PATH (the same as this server's): only the colour is the core's fault
-  expect(coreEnvFix({ PATH: "/usr/bin", NO_COLOR: "1" }, {})).toEqual({ PATH: "/usr/bin" });
-});
-
-it("restarts a core with the fixed environment only where hc takes one", async () => {
-  const restarts: unknown[] = [];
-  const hc = (features: string[]) => ({
-    hello: async () => ({ version: "0.1.23", core: { id: "c", name: "pc" }, methods: [], features }),
-    call: async (method: string, params: unknown) => { restarts.push({ method, params }); return { stopped: true }; },
-  }) as unknown as Parameters<typeof fixCoreEnvironment>[0];
-  const read = async () => ({ PATH: "/usr/bin", NO_COLOR: "1" });
-  expect(await fixCoreEnvironment(hc([]), { PATH: "/usr/bin" }, read)).toBe(false);
-  expect(await fixCoreEnvironment(hc(["restart_environment"]), { PATH: "/usr/bin", NO_COLOR: "1" }, read)).toBe(false);
-  expect(restarts).toEqual([]);
-  expect(await fixCoreEnvironment(hc(["restart_environment"]), { PATH: "/usr/bin" }, read)).toBe(true);
-  expect(restarts).toEqual([{ method: "server.restart", params: { environment: { PATH: "/usr/bin" } } }]);
+  expect(lacksLoginEnv({ PATH: "/usr/bin", NO_COLOR: "1" }, { ...login, NO_COLOR: "1" })).toBe(false);
 });
 
 it("asks a core that takes an environment on a restart, never its holder, which a restart keeps", async () => {

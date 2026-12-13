@@ -7,12 +7,12 @@ import { exportPublicKey, generateKeyPair, importPublicKey } from "../../../../p
 import { encodeOffer } from "../../../../packages/mux/relay-offer.ts";
 import { deriveServerId } from "../../../../packages/crypto/relay-server-proof.ts";
 import { handOverReturn } from "../lib/account/ownWindow.ts";
-import { indexedAccountStore } from "../lib/account/store.ts";
+import { indexedAccountStore } from "../../../../packages/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { nativeTransport, setTransport } from "../lib/transport.ts";
 import { AccountSection } from "./AccountSection.tsx";
-import { RelayTab } from "./ConnectPhoneDialog.tsx";
+import { RelayTab } from "./ConnectPhoneRelayTab.tsx";
 import type { RelayState } from "../lib/useRelay.ts";
 import type { RelayStatus } from "../../../../packages/protocol/protocol.ts";
 

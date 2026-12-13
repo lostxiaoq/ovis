@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createOvisClient } from "../../../packages/sdk/index.ts";
 import * as herdr from "../herdr/client.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { setFilePoolOptions } from "../platform/file-pool.ts";
@@ -171,5 +172,125 @@ describe("file routes", () => {
     const played = await fetch(address!, { headers: { range: "bytes=0-3" } });
     expect(played.status).toBe(206);
     expect(new Uint8Array(await played.arrayBuffer())).toEqual(new Uint8Array(4).fill(7));
+  });
+});
+
+describe("SDK files thin client against real host", () => {
+  const textSupported = platform() === "linux" || platform() === "darwin";
+  let app: ReturnType<typeof createServer>;
+  let stateDir: string;
+  let paneDir: string;
+  let insideFile: string;
+  let outsideFile: string;
+  let driveToken: string;
+  let watchToken: string;
+  const OWNER_TOKEN = "sdk-files-owner-token";
+
+  beforeAll(() => {
+    stateDir = mkdtempSync(join(tmpdir(), "ovis-sdk-file-routes-"));
+    paneDir = join(stateDir, "pane-project");
+    mkdirSync(paneDir, { recursive: true });
+    insideFile = join(paneDir, "notes.txt");
+    outsideFile = join(stateDir, "outside.txt");
+    writeFileSync(insideFile, "inside line 1\ninside line 2\n");
+    writeFileSync(outsideFile, "outside secret\n");
+
+    app = createServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      stateDir,
+      token: OWNER_TOKEN,
+      tailscaleOwner: null,
+      machines: false,
+      sidecar: false,
+    });
+    const store = app.context.services.devices;
+    const watching = store.pair(store.startPairing().code, "Watch SDK", "watch");
+    if (watching === null) throw new Error("failed to pair watch device");
+    store.match(watching.token);
+    watchToken = watching.token;
+
+    const driving = store.pair(store.startPairing().code, "Drive SDK", "drive");
+    if (driving === null) throw new Error("failed to pair drive device");
+    store.match(driving.token);
+    driveToken = driving.token;
+  });
+
+  afterAll(async () => {
+    await app.stop();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it("allows owner and paired drive device for stat/read/text, enforces outside_pane on text, and refuses watch with 403 read_only", async () => {
+    const baseUrl = `http://127.0.0.1:${app.port}`;
+    const get = spyOn(herdr, "paneGet").mockImplementation(async (paneId) => ({
+      pane_id: paneId,
+      workspace_id: "w1",
+      tab_id: "w1:t1",
+      cwd: paneDir,
+      agent_status: "idle",
+    }) as unknown as Awaited<ReturnType<typeof herdr.paneGet>>);
+
+    try {
+      for (const auth of [{ token: OWNER_TOKEN }, { deviceToken: driveToken }] as const) {
+        await using client = createOvisClient({ url: baseUrl, ...auth });
+
+        const relStat = await client.files.stat({ path: "notes.txt", paneId: "w1:p1" });
+        expect(relStat).toMatchObject({ name: "notes.txt", kind: "text" });
+
+        const absStat = await client.files.stat({ path: insideFile });
+        expect(absStat).toMatchObject({ name: "notes.txt", kind: "text" });
+
+        const relRead = await client.files.read({ path: "notes.txt", paneId: "w1:p1" });
+        expect(relRead.text()).toBe("inside line 1\ninside line 2\n");
+
+        const absRead = await client.files.read({ path: outsideFile });
+        expect(absRead.text()).toBe("outside secret\n");
+
+        if (!textSupported) {
+          // the host's text route is Linux and macOS only; elsewhere it refuses rather than guessing
+          await expect(client.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
+            code: "unsupported_platform",
+            details: { status: 501 },
+          });
+          continue;
+        }
+        const relText = await client.files.text({ paneId: "w1:p1", path: "notes.txt" });
+        expect(relText).toMatchObject({
+          path: realpathSync(insideFile),
+          text: "inside line 1\ninside line 2\n",
+          line_endings: "lf",
+        });
+        expect(relText.revision).toMatch(/^[0-9a-f]{64}$/);
+
+        const absText = await client.files.text({ paneId: "w1:p1", path: insideFile });
+        expect(absText.revision).toBe(relText.revision);
+
+        await expect(client.files.text({ paneId: "w1:p1", path: outsideFile })).rejects.toMatchObject({
+          kind: "forbidden",
+          code: "outside_pane",
+          details: { status: 403 },
+        });
+      }
+
+      await using watchClient = createOvisClient({ url: baseUrl, deviceToken: watchToken });
+      await expect(watchClient.files.stat({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
+        kind: "forbidden",
+        code: "read_only",
+        details: { status: 403 },
+      });
+      await expect(watchClient.files.read({ path: "notes.txt", paneId: "w1:p1" })).rejects.toMatchObject({
+        kind: "forbidden",
+        code: "read_only",
+        details: { status: 403 },
+      });
+      await expect(watchClient.files.text({ paneId: "w1:p1", path: "notes.txt" })).rejects.toMatchObject({
+        kind: "forbidden",
+        code: "read_only",
+        details: { status: 403 },
+      });
+    } finally {
+      get.mockRestore();
+    }
   });
 });

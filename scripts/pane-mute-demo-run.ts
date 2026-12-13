@@ -22,7 +22,7 @@ declare global {
   interface Window {
     muteFixture: {
       documents: SharedPreferences[];
-      spies: { notifications: { title: string; body?: string; tag?: string }[]; oscillators: number };
+      spies: { notifications: { title: string; body?: string | undefined; tag?: string | undefined }[]; oscillators: number };
       frame(machineId: string, message: ServerMessage): void;
       roster(patch: RosterPatch): Promise<void>;
       hide(hidden: boolean): void;
@@ -32,7 +32,7 @@ declare global {
 
 function installMuteFixture(): void {
   const watch = new URLSearchParams(location.search).get("mute-fixture") === "watch";
-  const spies = { notifications: [] as { title: string; body?: string; tag?: string }[], oscillators: 0 };
+  const spies = { notifications: [] as { title: string; body?: string | undefined; tag?: string | undefined }[], oscillators: 0 };
   const documents: SharedPreferences[] = [];
   const patch: RosterPatch = {};
   // the pane statuses this fixture told the page, kept in every roster it serves as a real server's roster keeps

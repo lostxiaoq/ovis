@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../../packages/protocol/opencode-session.ts";
 import { sendCommandAsData } from "../../panes/command-data-send.ts";
-import { paneTranscript } from "../../panes/conversation.ts";
+import { paneTranscript } from "../../panes/transcript-paths.ts";
 import * as herdr from "../../herdr/client.ts";
 import { closeOpenCodeNative } from "../../panes/opencode-native.ts";
 import { forgetOpenCodeService, openCodeServiceOptions } from "./opencode-service.ts";
@@ -84,6 +84,10 @@ it.skipIf(process.platform === "win32")("sends /compact to an OpenCode session o
   expect(await sendCommandAsData(live, { agent: "opencode", kind: "command", name: "review", text: "/review" }, () => true)).toBeNull();
   expect(posts).toEqual([]);
   live = bound("herdr:opencode");
+  const selected = { ...live, terminal_id: "previous-terminal" };
+  await expect(sendCommandAsData(selected, { agent: "opencode", kind: "compact" }, () => true))
+    .rejects.toMatchObject({ code: "pending_target_changed" });
+  expect(posts).toEqual([]);
   expect(await sendCommandAsData(live, { agent: "opencode", kind: "compact" }, () => true)).toMatchObject({ ran: false });
   expect(posts).toEqual([`/api/session/${session}/compact`]);
 });

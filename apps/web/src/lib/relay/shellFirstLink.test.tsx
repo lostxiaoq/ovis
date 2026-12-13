@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { isValidElement, type ReactNode } from "react";
 import { ACCOUNT_FEATURE, MuxProtocolError, RELAY_PROTOCOL } from "../../../../../packages/mux/relay-mux.ts";
+import { SecurityOfferChangedError } from "../../../../../packages/mux/relay-channel.ts";
 import { encodeOffer } from "../../../../../packages/mux/relay-offer.ts";
 import { exportPublicKey, generateKeyPair } from "../../../../../packages/mux/relay-e2ee.ts";
 import { deriveServerId } from "../../../../../packages/crypto/relay-server-proof.ts";
 import { RelayShell, type RelayShellProps } from "../../components/RelayShell.tsx";
 import { relayFailureText } from "../../components/relayFailureText.ts";
-import { memoryAccountStore } from "../account/store.ts";
+import { memoryAccountStore } from "../../../../../packages/account/store.ts";
 import { translate, type Vars } from "../i18n.ts";
 import { nativeTransport, setTransport } from "../transport.ts";
 import type { RelayDevice, ShellDeviceStore, SavedDevice } from "./device.ts";
@@ -14,7 +15,8 @@ import { ADMISSION_WAIT_MS, LINK_RETRY_MAX_MS } from "./accountController.ts";
 import { readSeenPcs } from "../account/seenPcs.ts";
 import { prepareHandoff } from "./pairingHandoff.ts";
 import { setShellRoute } from "./shellRoute.ts";
-import { ACCOUNT_STEPS_WAIT_MS, mountRelayShell } from "./shell.tsx";
+import { mountRelayShell } from "./shell.tsx";
+import { ACCOUNT_STEPS_WAIT_MS } from "./shellConnect.ts";
 import { createShellTestPage } from "./shell.test.tsx";
 import { RelayTransport, type RelayTransportOptions } from "./transport.ts";
 
@@ -72,6 +74,8 @@ describe("the admission before a first link", () => {
     readonly forgetAtRestore?: boolean;
     /** another tab saves a newer pairing of this PC just as the older record is about to be written back */
     readonly replaceAtRestore?: boolean;
+    /** the store cannot write the older record back (its write fails), where nothing else changed the record meanwhile */
+    readonly failAtRestore?: boolean;
     /** another tab saves a newer pairing of this PC just as this tab begins to forget it */
     readonly replaceAtForget?: boolean;
     /** the second admission (the changed key's) waits until the test releases it */
@@ -151,6 +155,11 @@ describe("the admission before a first link", () => {
           let next: RelayDevice | undefined;
           try { next = change(devices.get(id)); } catch { next = undefined; }
           if (next?.device_id === OLDER_ID) { if (options.forgetAtRestore) devices.delete(id); else devices.set(id, newer); }
+        }
+        if (options.failAtRestore && devices.get(id)?.device_id === NEWER_ID) {
+          let next: RelayDevice | undefined;
+          try { next = change(devices.get(id)); } catch { next = undefined; }
+          if (next?.device_id === OLDER_ID) throw new DOMException("The device store could not write", "UnknownError");
         }
         const device = change(devices.get(id)); devices.set(id, device); changed(); return device;
       },
@@ -263,7 +272,7 @@ describe("the admission before a first link", () => {
       pendingPush: { get: async () => undefined, clear: async () => {} }, navigate() {}, checkPc: async () => ({ kind: "offline", reason: "relay" }),
       // a pairing (by code or a local comparison with no saved row) saves the new row's record, as PAIR does;
       // a sign-in with what is saved is refused once the PC ended the row
-      open: async (opening, transportOptions: RelayTransportOptions = {}) => {
+      open: async (opening, transportOptionsGiven?: RelayTransportOptions) => { const transportOptions = transportOptionsGiven ?? {};
         opens++;
         // as a transport does, an attempt that ended opens nothing
         transportOptions.signal?.throwIfAborted();
@@ -294,10 +303,13 @@ describe("the admission before a first link", () => {
     /** a wait of `ms` armed after the `links`th link: the faked clock is moved past it only once it is */
     const armed = (ms: number, links: number): Promise<void> => until(() => sent.length === links && timers.some((timer) => timer.ms === ms && timer.links === links));
     /** every session the attempt opened is closed: it is over, and nothing more of it reaches the PC */
-    const over = (): Promise<void> => until(() => opened.length > 0 && opened.every((transport) => transport.closed));
+    const closedAll = (): boolean => opened.length > 0 && opened.every((transport) => transport.closed);
+    const over = (): Promise<void> => until(closedAll);
     const enrollment = async (): Promise<string | undefined> => ((await store.get(offer.server_id)) as SavedDevice | undefined)?.account_enrollment?.state;
     return { current, drawn: () => drawn, press, switchAccount, armed, over, enrollment, directoryReads: () => directoryReads, reloads: () => reloads, devices, serverId: offer.server_id,
-      markedReadHeld: markedReadHeld.promise, releaseMarkedRead: () => markedReadRelease.resolve(), linkHeld: linkHeld.promise, releaseLink: () => linkRelease.resolve(), readHeld: readHeld.promise, releaseRead: () => readRelease.resolve(), secondPostHeld: secondPostHeld.promise, releaseSecondPost: () => secondPostRelease.resolve(), events, pcEvents, posted, quiet, sent, failure, endRow, admissionGate, store, offer, apps: () => apps, opens: () => opens, postSignal: () => postSignal };
+      markedReadHeld: markedReadHeld.promise, releaseMarkedRead: () => markedReadRelease.resolve(), linkHeld: linkHeld.promise, releaseLink: () => linkRelease.resolve(), readHeld: readHeld.promise, releaseRead: () => readRelease.resolve(), secondPostHeld: secondPostHeld.promise, releaseSecondPost: () => secondPostRelease.resolve(), events, pcEvents, posted, quiet, sent, failure, endRow,
+      /** the PC's session ends with `error` (a reconnect that failed, say), as its transport's onFatal says it */
+      endWith: (error: Error): void => { for (const end of fatal.splice(0)) end(error); }, state: () => current().state, closedAll, admissionGate, store, offer, apps: () => apps, opens: () => opens, postSignal: () => postSignal };
   }
 
   for (const [what, options, expected] of [
@@ -571,6 +583,22 @@ describe("the admission before a first link", () => {
     await until(async () => await run.store.get(run.offer.server_id) === undefined);
   });
 
+  // DESIGN 2.3, the guard on 4012: a changed security offer is final ahead of every recovery a first link starts
+  it("shows a changed security offer ahead of a first link still on its way, and neither restores the older record nor opens again", async () => {
+    const run = await pairing({ mark: true, saved: true, listed: true, holdFirstLink: true, links: [() => Response.json({ error: { code: "unverified_device" } }, { status: 403 })] });
+    run.admissionGate.resolve();
+    await run.linkHeld;
+    const opens = run.opens();
+    run.endWith(new SecurityOfferChangedError("relay"));
+    await until(() => run.state().kind === "offer-changed");
+    // the enrollment ends by closing its session, once its handler of the link's answer is done with it
+    expect(run.closedAll()).toBe(false);
+    run.releaseLink();
+    await run.over();
+    expect({ sent: run.sent.length, state: run.state().kind, opens: run.opens(), apps: run.apps() }).toEqual({ sent: 1, state: "offer-changed", opens, apps: 0 });
+    expect((await run.store.get(run.offer.server_id))?.device_id).not.toBe(OLDER_ID);
+  });
+
   it("keeps the older record of a saved pairing that paired again from a marked code whose new link was refused, and opens the PC with it", async () => {
     const run = await pairing({ mark: true, saved: true, listed: true, links: [() => Response.json({ error: { code: "unverified_device" } }, { status: 403 })] });
     run.admissionGate.resolve();
@@ -655,6 +683,16 @@ describe("the admission before a first link", () => {
     await until(() => run.current().state.kind === "failed");
     // the older record was not written back over the Forget
     expect(await run.store.get(run.offer.server_id)).toBeUndefined();
+  });
+
+  // a store that cannot write the older record back says so: the refused row is forgotten, and the PC is not opened
+  // again with an older record that was never written (the pairing's own two opens are all there are)
+  it("says why when the older record of a marked re-pair whose new link was refused cannot be written back, and opens nothing more", async () => {
+    const run = await pairing({ mark: true, saved: true, listed: true, failAtRestore: true, links: [() => Response.json({ error: { code: "unverified_device" } }, { status: 403 })] });
+    run.admissionGate.resolve();
+    await until(() => run.current().state.kind === "failed");
+    expect(run.failure()).toBe("unverified-device");
+    expect({ apps: run.apps(), opens: run.opens(), record: (await run.store.get(run.offer.server_id))?.device_id }).toEqual({ apps: 0, opens: 2, record: undefined });
   });
 
   // the PC ends the refused row's sessions as it answers: that end may arrive before the refusal itself

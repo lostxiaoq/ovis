@@ -12,7 +12,7 @@ import { shownRows } from "./shown-rows.ts";
 import { squarePng } from "./terminal-demo-pictures.ts";
 
 interface ImagesFixture { print(data: string): void }
-interface ImagesConfig { core?: boolean; first?: string }
+interface ImagesConfig { core?: boolean; first?: string | undefined }
 declare global { interface Window { imagesFixture: ImagesFixture; imagesConfig?: ImagesConfig } }
 
 function installImagesFixture(): void {

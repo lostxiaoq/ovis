@@ -320,7 +320,7 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
       const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
       try {
         const withAgents = (shown: SessionSnapshot): SessionSnapshot => ({ ...shown, panes: shown.panes.map((entry) => ({ ...entry, agent: "claude" })) });
-        await draw(withAgents(roster([workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true, { filter });
+        await draw(withAgents(roster([workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true, filter === undefined ? {} : { filter });
         expect(agentsUnder("root")).toEqual(["root:p"]);
         await act(async () => { row("root").click(); });
         expect(agentsUnder("root")).toEqual([]);

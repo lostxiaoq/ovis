@@ -98,14 +98,14 @@ export interface RunOptions {
   /** what the host answers before its DA1 besides the probe's own answers (a background colour, for the light theme) */
   answerFirst?: string;
   /** the folder the screen was started from, and the user's home (the loop's `cwd` and `home`) */
-  cwd?: string;
-  home?: string;
+  cwd?: string | undefined;
+  home?: string | undefined;
   /** the wall clock the screen reads (the loop's `wall`); unset: the run's own clock, so no test waits on real time */
-  wall?: () => number;
+  wall?: (() => number) | undefined;
   /** the Ovis server the launcher named (the loop's `server`) */
-  server?: OvisServer;
+  server?: OvisServer | undefined;
   /** makes each pane's emulator (the loop's `createEmulator`): the embedded engine unless set */
-  createEmulator?: LoopOptions["createEmulator"];
+  createEmulator?: LoopOptions["createEmulator"] | undefined;
 }
 
 export class Run {

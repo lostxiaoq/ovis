@@ -1,6 +1,7 @@
 import { HERDR_MOUSE_SCROLL_LINES } from "../../../packages/protocol/herdr-input.ts";
-import { LEAVE_WITHIN_MS, terminalEnv, writeLine } from "../pty/session.ts";
+import { LEAVE_WITHIN_MS, terminalEnv, writeLine } from "../platform/child-io.ts";
 import { WatchStreamParser } from "./watch.ts";
+import { type HandOff, handOver, UNNAMED } from "../herdr/channel.ts";
 
 type Grid = { cols: number; rows: number };
 
@@ -46,6 +47,20 @@ export function controlCommands(text: string): object[] {
   }));
 }
 
+/**
+ * Sends `commands` in order until one is refused, and tells `hand` once if herdr took any: what it took reached the
+ * pane, a prefix of a write it cut short too. true only when it took them all, so a cut-short write still fails, and
+ * one the pane's write gate shut out (another connection's typing lease) took none.
+ */
+export function sendCommands(commands: readonly object[], send: (command: object) => boolean, hand: HandOff): boolean {
+  let taken = 0;
+  handOver(hand, () => {
+    while (taken < commands.length && send(commands[taken]!)) taken++;
+    return taken > 0;
+  });
+  return taken === commands.length;
+}
+
 export interface WindowsControlOptions extends Grid {
   command: string;
   socket: string;
@@ -62,7 +77,7 @@ export class WindowsControl {
   private live = true;
   private granted = false;
   private leaving?: ReturnType<typeof setTimeout>;
-  private resumeRead?: ReturnType<typeof Promise.withResolvers<void>>;
+  private resumeRead?: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   private readonly opening: ReturnType<typeof setTimeout>;
   constructor(options: WindowsControlOptions) {
     // Herdr derives its client socket from the API path and adds the pipe prefix itself.
@@ -114,7 +129,7 @@ export class WindowsControl {
     return this.live && this.granted && !this.leaving && writeLine(this.child.stdin, `${JSON.stringify(frame)}\n`);
   }
   resize(cols: number, rows: number): boolean { return this.send({ type: "terminal.resize", cols, rows }); }
-  write(text: string): boolean { return controlCommands(text).every((command) => this.send(command)); }
+  write(text: string, hand: HandOff = UNNAMED): boolean { return sendCommands(controlCommands(text), (command) => this.send(command), hand); }
   pause(): void { this.resumeRead ??= Promise.withResolvers<void>(); }
   resume(): void { this.resumeRead?.resolve(); this.resumeRead = undefined; }
   leave(): void {

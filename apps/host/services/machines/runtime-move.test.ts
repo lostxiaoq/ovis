@@ -1,6 +1,8 @@
-import { describe, expect, it } from "bun:test";
-import type { PaneInfo, PaneLayoutSnapshot, SessionSnapshot } from "../../../../packages/protocol/herdr-api.generated.ts";
-import { moveUnavailable, planMove, tabTree, type MoveFacts } from "./runtime-move.ts";
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { PaneInfo, PaneLayoutSnapshot, SessionSnapshot } from "../../../../packages/protocol/runtime-api.ts";
+import { herdrImportSocket, importUnavailable, moveUnavailable, planMove, tabTree, type MoveFacts } from "./runtime-move.ts";
 
 // herdr 0.9.5's answer for a tab split right, then its right pane split down (isolated test session)
 const layout: PaneLayoutSnapshot = {
@@ -23,6 +25,46 @@ describe("moveUnavailable", () => {
     expect(moveUnavailable("herdr", facts, "linux")).toBeNull();
     // the move ends panes through Unix process groups, and its lock refuses Windows (runtime-move-lock.ts)
     expect(moveUnavailable("herdr", facts, "win32")).toBe("runtime_locked");
+  });
+});
+
+describe("the desktop app's import", () => {
+  it("is offered while herdr's socket is on this PC, never on Windows", () => {
+    expect(importUnavailable("/home/u/.config/herdr/herdr.sock", "linux")).toBeNull();
+    expect(importUnavailable("/home/u/.config/herdr/herdr.sock", "darwin")).toBeNull();
+    expect(importUnavailable(null, "linux")).toBe("no_herdr_tui");
+    // the wait ends commands through Unix process groups, and the move's lock refuses Windows (runtime-move-lock.ts)
+    expect(importUnavailable("C:\\Users\\u\\AppData\\Roaming\\herdr\\herdr.sock", "win32")).toBe("runtime_locked");
+  });
+
+  const root = mkdtempSync("/tmp/ovis-import-sock-");
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  /** a socket something listens on, as herdr's is while it runs */
+  const listening = (path: string) => {
+    mkdirSync(join(path, ".."), { recursive: true });
+    return Bun.listen({ unix: path, socket: { data() {} } });
+  };
+
+  it("reads herdr's own socket in its config folder, then in ~/.config/herdr, and never the one HERDR_SOCKET names", () => {
+    const home = join(root, "a");
+    const xdg = join(home, "xdg");
+    const named = listening(join(home, "named", "herdr.sock"));
+    const fallback = listening(join(home, ".config", "herdr", "herdr.sock"));
+    const env = { HOME: home, XDG_CONFIG_HOME: xdg, HERDR_SOCKET: join(home, "named", "herdr.sock") };
+    try {
+      expect(herdrImportSocket(env, "linux")).toBe(join(home, ".config", "herdr", "herdr.sock"));
+      const own = listening(join(xdg, "herdr", "herdr.sock"));
+      try { expect(herdrImportSocket(env, "linux")).toBe(join(xdg, "herdr", "herdr.sock")); } finally { own.stop(true); }
+    } finally { named.stop(true); fallback.stop(true); }
+  });
+
+  it("finds none where only a plain file sits, nor on Windows", () => {
+    const home = join(root, "b");
+    mkdirSync(join(home, ".config", "herdr"), { recursive: true });
+    writeFileSync(join(home, ".config", "herdr", "herdr.sock"), "");
+    expect(herdrImportSocket({ HOME: home }, "linux")).toBeNull();
+    const sock = listening(join(root, "c", ".config", "herdr", "herdr.sock"));
+    try { expect(herdrImportSocket({ HOME: join(root, "c"), APPDATA: join(root, "c") }, "win32")).toBeNull(); } finally { sock.stop(true); }
   });
 });
 

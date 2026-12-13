@@ -7,12 +7,13 @@
  */
 import { accountAddRelay, type AccountAddRelay, type AccountAddTarget } from "../../../../../packages/protocol/machines.ts";
 import { importPublicKey } from "../../../../../packages/mux/relay-e2ee.ts";
-import { apiFetch } from "../api-request-id.ts";
+import { apiFetch } from "../host.ts";
 import { ownWindowHere } from "./addThisPc.ts";
 import type { PcAccountStatus } from "./join.ts";
-import { AccountServiceError, sameSignIn, type AccountService } from "./service.ts";
+import type { AccountService } from "../../../../../packages/account/service.ts";
+import { AccountServiceError, sameSignIn } from "../../../../../packages/account/service-wire.ts";
 import { noteAct } from "./seenPcs.ts";
-import type { AccountSession } from "./store.ts";
+import type { AccountSession } from "../../../../../packages/account/store.ts";
 
 /**
  * - `added`: that PC took the admission, is in the account, and its relay is online.

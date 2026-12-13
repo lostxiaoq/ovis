@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, watch, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeDescriptor } from "./bridge.ts";
+import { newBridgeKey } from "./bridge-channel.ts";
+import { fixtureChannel, onPortRelease, squatReleasedPorts } from "./machine-tunnel.fixture.ts";
+import { createServer } from "../../index.ts";
+import { BRIDGE_PORT_TAKEN } from "./machine-setup.ts";
 import type { CompletionTracker } from "../../panes/completion.ts";
 import { MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 import { forwardSaysReady, refusalHint, SshConnection, sshClient, sshVerboseLine, stdioSocketForward, sweepSshDirs } from "./ssh.ts";
 import { posixHost, type HostInspection } from "./remote-host.ts";
 import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
@@ -73,7 +76,20 @@ const debug = (where, message) => say('debug1: ' + ('$FAKE_LOG_VERBOSE' ? where 
 if ('$verbose') debug('ssh.c:2015 ssh_init_forwarding():', 'Local connections to $lhost:$port forwarded to remote address $rhost:$rport');
 if ('$verbose') debug('channels.c:3810 channel_setup_fwd_listener_tcpip():', 'Local forwarding listening on $lhost port $port.');
 let opened = 0;
-try { Bun.listen({ hostname: '$lhost', port: $port, socket: { open() { if (++opened === Number(process.env.FAKE_TUNNEL_ENDS_AT)) process.exit(0); }, data() {} } }); }
+const relay = (socket) => {
+  socket.data = { queue: [] };
+  Bun.connect({ hostname: '$rhost', port: $rport, socket: {
+    open(peer) { socket.data.peer = peer; for (const chunk of socket.data.queue) peer.write(chunk); },
+    data(peer, chunk) { socket.write(chunk); },
+    close() { socket.end(); },
+    error() { socket.end(); },
+  } }).catch(() => socket.end());
+};
+try { Bun.listen({ hostname: '$lhost', port: $port, socket: {
+  open(socket) { if (++opened === Number(process.env.FAKE_TUNNEL_ENDS_AT)) process.exit(0); if (process.env.FAKE_RELAY) relay(socket); },
+  data(socket, chunk) { if (socket.data?.peer) socket.data.peer.write(chunk); else socket.data?.queue.push(Buffer.from(chunk)); },
+  close(socket) { socket.data?.peer?.end(); },
+} }); }
 catch { say('bind [$lhost]:$port: Address already in use'); say('channel_setup_fwd_listener_tcpip: cannot listen to port: $port'); say('Could not request local forwarding.'); process.exit(255); }
 if ('$verbose') debug('clientloop.c:1470 client_loop():', 'Entering interactive session.');
 "
@@ -99,7 +115,7 @@ for (const line of readFileSync(process.argv.at(-1), "utf8").trim().split("\n"))
 }' "$file"
 `;
 
-const FAKE_KEYS = ["FAKE_DIR", "FAKE_BUN", "FAKE_PASSPHRASE", "FAKE_PROMPT", "FAKE_HOSTKEY_LINE", "FAKE_INTRUDER", "FAKE_CONFIG_FORWARD", "FAKE_TUNNEL_ENDS_AT", "FAKE_FLOOD", "FAKE_AUTH_GATE", "FAKE_JUMP", "FAKE_LOG_VERBOSE", "FAKE_HOLD_STDERR"];
+const FAKE_KEYS = ["FAKE_DIR", "FAKE_BUN", "FAKE_PASSPHRASE", "FAKE_PROMPT", "FAKE_HOSTKEY_LINE", "FAKE_INTRUDER", "FAKE_CONFIG_FORWARD", "FAKE_TUNNEL_ENDS_AT", "FAKE_FLOOD", "FAKE_AUTH_GATE", "FAKE_JUMP", "FAKE_LOG_VERBOSE", "FAKE_HOLD_STDERR", "FAKE_RELAY"];
 
 describe.skipIf(process.platform === "win32")("SSH without connection sharing", () => {
   const cleanups: (() => void | Promise<void>)[] = [];
@@ -254,10 +270,8 @@ describe.skipIf(process.platform === "win32")("SSH without connection sharing", 
     it("closes an individual browser forward without ending the machine connection", async () => {
       const { ssh, ask, calls } = fixture();
       await ssh.start(ask("unused"));
-      const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const port = free.port;
-      free.stop(true);
-      const forward = await ssh.forward(port, 5173, true);
+      const forward = await ssh.forward(5173, true);
+      const { port } = forward;
       expect(forward.listening()).toBe(true);
       // a browser's forward reaches the remote loopback by name, so a dev server on ::1 alone is reached too
       expect(calls().some((call) => call.includes(`127.0.0.1:${port}:localhost:5173`))).toBe(true);
@@ -271,10 +285,8 @@ describe.skipIf(process.platform === "win32")("SSH without connection sharing", 
     it("binds an IPv6-only browser forward and recognizes OpenSSH's bare IPv6 readiness line", async () => {
       const { ssh, ask, calls } = fixture();
       await ssh.start(ask("unused"));
-      const free = Bun.listen({ hostname: "::1", port: 0, socket: { data() {} } });
-      const port = free.port;
-      free.stop(true);
-      const forward = await ssh.forward(port, 5173, true, "[::1]");
+      const forward = await ssh.forward(5173, true, "[::1]");
+      const { port } = forward;
       expect(calls().some((call) => call.includes(`[::1]:${port}:localhost:5173`))).toBe(true);
       const socket = await Bun.connect({ hostname: "::1", port, socket: { data() {} } });
       socket.end();
@@ -287,27 +299,19 @@ describe.skipIf(process.platform === "win32")("SSH without connection sharing", 
       await ssh.start(ask("unused"));
       const ended = Promise.withResolvers<void>();
       ssh.onExit = () => ended.resolve();
-      const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const port = free.port;
-      free.stop(true);
-      await ssh.forward(port, 7317);
+      const { port } = await ssh.forward(7317);
       const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
       socket.end();
       await ended.promise;
       expect(ssh.connected()).toBe(false);
     });
 
-    // freePort() closes the port it found before ssh binds it, and another process on this PC may
-    // take it in between: the bridge's token must never reach that process.
     it("ends a forward still waiting for ssh at once when the connection closes, though a child holds ssh's stderr", async () => {
       const { root, ssh, ask } = fixture({ FAKE_HOLD_STDERR: "1" });
       await ssh.start(ask("unused"));
       const gate = join(root, "auth");
       await Bun.$`mkfifo ${gate}`;
       process.env["FAKE_AUTH_GATE"] = gate;
-      const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-      const port = free.port;
-      free.stop(true);
       // the second holder's pid: the fake's `echo $! > holder.pid` makes the file before the pid is in it, and
       // process.kill(0) (an empty file's Number) would signal this test's own process group
       const holderPid = (): number | null => {
@@ -317,46 +321,95 @@ describe.skipIf(process.platform === "win32")("SSH without connection sharing", 
       const holding = Promise.withResolvers<void>();
       const watcher = watch(root, (_event, name) => { if (name === "holder.pid" && holderPid() !== null) holding.resolve(); });
       cleanups.push(() => watcher.close());
-      const forwarding = ssh.forward(port, 7317);
+      const forwarding = ssh.forward(7317);
       forwarding.catch(() => {});
       await holding.promise;
       ssh.close();
       await expect(forwarding).rejects.toThrow("Connection cancelled");
     }, 5_000);
 
-    // a ProxyJump's ssh enters its own session before this ssh has even authenticated
+    // A direct-mode forward lets go of the port it found free before ssh binds it (ssh.ts unusedPort), and another process
+    // on this PC may take it in between: the bridge's token must never reach that process. A ProxyJump's ssh enters its own
+    // session before this ssh has even authenticated.
     for (const [how, extra] of [["", {}], [", behind a ProxyJump", { FAKE_JUMP: "1" }], [", with LogVerbose", { FAKE_LOG_VERBOSE: "1" }]] as const) it(`never hands the bridge token to a process that took the port before ssh bound it${how}`, async () => {
       const { root, ssh, ask } = fixture({ ...extra });
       await ssh.start(ask("unused"));
-      const gate = join(root, "auth");
-      await Bun.$`mkfifo ${gate}`;
-      process.env["FAKE_AUTH_GATE"] = gate;
       const token = "b".repeat(64);
       let heard = "";
-      const forward = ssh.forward.bind(ssh);
-      ssh.forward = async (port: number, remotePort: number) => {
-        const squatter = Bun.listen({ hostname: "127.0.0.1", port, socket: { data(socket, data) {
-          heard += data.toString();
-          socket.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
-        } } });
-        cleanups.push(() => squatter.stop(true));
-        const opened = forward(port, remotePort);
-        await writeFile(gate, "\n");
-        return opened;
-      };
+      cleanups.push(squatReleasedPorts((socket, data) => {
+        heard += data.toString();
+        socket.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+      }));
       const manager = new MachineManager(join(root, "manager"), {} as PushService, {} as CompletionTracker);
       cleanups.push(() => manager.stop());
-      const descriptor = { port: 7317, token, pid: process.pid, socket_path: "/s", bridge_protocol: 0, bundle_version: "" } as BridgeDescriptor;
+      const descriptor = { port: 7317, token, pid: process.pid, socket_path: "/s", bridge_protocol: 0, bundle_version: "", ...fixtureChannel(7317) } as BridgeDescriptor;
       const verify = (manager as unknown as { verify(ssh: SshConnection, descriptor: BridgeDescriptor, socket: string): Promise<unknown> }).verify.bind(manager);
       const told = await verify(ssh, descriptor, "/s").then(() => "verified", (error: Error) => error.message);
       expect(heard).not.toContain(token);
       expect(told).toContain("Could not request local forwarding.");
     });
 
+    // Windows' own OpenSSH says nothing of its forward on a pipe, so the first listener on the port is taken for it: a
+    // program that took the port first answers there, and gets only the handshake for a key it does not hold
+    it("never hands the bridge token to a program that took the port, where ssh says nothing of its forward", async () => {
+      const { root, ssh, ask } = fixture();
+      await ssh.start(ask("unused"));
+      ssh["saysReady"] = false;
+      const token = "b".repeat(64);
+      let heard = "";
+      const forward = ssh.forward.bind(ssh);
+      ssh.forward = async (remotePort: number) => {
+        cleanups.push(squatReleasedPorts((socket, data) => {
+          heard += data.toString();
+          socket.end("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+        }, true));
+        return forward(remotePort);
+      };
+      const manager = new MachineManager(join(root, "manager"), {} as PushService, {} as CompletionTracker);
+      cleanups.push(() => manager.stop());
+      const descriptor = { port: 7317, token, pid: process.pid, socket_path: "/s", bridge_protocol: 0, bundle_version: "", ...fixtureChannel(7317) } as BridgeDescriptor;
+      const verify = (manager as unknown as { verify(ssh: SshConnection, descriptor: BridgeDescriptor, socket: string): Promise<unknown> }).verify.bind(manager);
+      const told = await verify(ssh, descriptor, "/s").then(() => "verified", (error: Error) => error.message);
+      expect(heard).toContain("e2ee_hello");
+      expect(heard).not.toContain(token);
+      expect(told).toBe(BRIDGE_PORT_TAKEN);
+    });
+
+    it("opens the PC's bridge's protected channel through a forward ssh says nothing of, and reaches the bridge in it", async () => {
+      const { root, ssh, ask, calls } = fixture({ FAKE_RELAY: "1" });
+      await ssh.start(ask("unused"));
+      ssh["saysReady"] = false;
+      const token = "e".repeat(64);
+      const stateDir = join(root, "bridge");
+      // as remote-entry.ts starts it: reached with its own token, through a channel with a key of its own
+      const key = newBridgeKey();
+      const bridge = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token, bridgeChannel: key.keyPair, bridgeOnly: true, machines: false, sidecar: false, tailscaleOwner: null });
+      cleanups.push(() => bridge.stop());
+      const manager = new MachineManager(join(root, "manager"), {} as PushService, {} as CompletionTracker);
+      cleanups.push(() => manager.stop());
+      const descriptor = { port: bridge.port, token, pid: process.pid, socket_path: "/s", bridge_protocol: 0, bundle_version: "", bridge_key: key.publicKey, channel_port: bridge.bridgeChannelPort } as BridgeDescriptor;
+      const tunnel = (manager as unknown as { tunnel(ssh: SshConnection, descriptor: BridgeDescriptor): Promise<{ url: string; token: string }> }).tunnel.bind(manager);
+      const endpoint = await tunnel(ssh, descriptor);
+      expect(endpoint.token).not.toBe(token);
+      // the bridge's own answer, to its own token, through ssh's forward and the channel
+      expect((await fetch(`${endpoint.url}/api/system`, { headers: { authorization: `Bearer ${endpoint.token}` } })).status).toBe(200);
+      expect((await fetch(`${endpoint.url}/api/system`)).status).toBe(401);
+      expect(calls().some((call) => call.includes(" -v "))).toBe(false);
+    });
+
     it("refuses a host whose SSH config adds forwards of its own", async () => {
       const { ssh, ask } = fixture({ FAKE_CONFIG_FORWARD: "1" });
       await ssh.start(ask("unused"));
-      await expect(ssh.forward(40_000, 7317)).rejects.toThrow("LocalForward, RemoteForward or DynamicForward");
+      await expect(ssh.forward(7317)).rejects.toThrow("LocalForward, RemoteForward or DynamicForward");
+    });
+
+    it("starts no ssh once the connection closed while the forward was finding its port", async () => {
+      const { ssh, ask, calls } = fixture();
+      await ssh.start(ask("unused"));
+      let atClose = 0;
+      cleanups.push(onPortRelease(() => { atClose = calls().length; ssh.close(); }, true));
+      await expect(ssh.forward(7317)).rejects.toThrow();
+      expect(calls()).toHaveLength(atClose);
     });
   });
 

@@ -1,3 +1,4 @@
+import type { RelayChannel } from "../../../../packages/mux/relay-channel.ts";
 
 export interface WebSocketLike {
   readonly CONNECTING: 0;
@@ -36,13 +37,45 @@ export interface Transport {
   readonly route?: "relay" | "direct" | undefined;
   /** While a relay transport reconnects: `pc`, the relay has nobody for the PC; `relay`, no relay was reached. */
   readonly unreached?: "pc" | "relay" | undefined;
+  /**
+   * The suite a relay transport's carrier runs now, with `notice` when it is weaker than the strongest this device had with
+   * the PC (DESIGN 2.3, "What the user sees"); undefined while it reconnects. One value per carrier, so a new one is told.
+   */
+  readonly security?: RelayChannel["security"] | undefined;
+  /**
+   * The banner drew `security`'s notice on a visible page: a one-time notice of that very carrier is no longer owed
+   * (DESIGN 2.3, Q13). Nothing else uses one up: this app passes no onSecurityNotice.
+   */
+  acknowledgeNotice?(security: RelayChannel["security"]): void;
   /** Calls `listener` each time the carrier goes up, down or changes, and when `unreached` changes. */
   onRouteChange?(listener: () => void): () => void;
-  /** Checks whether an open relay carrier still answers when a stream timed out without a close, tearing it down to reconnect if half-open. */
-  probeCarrier?(): void;
+  /**
+   * Checks whether an open relay carrier still answers when a stream timed out without a close, tearing it down to
+   * reconnect if half-open. A transport that resumes says what it found: `lost`, its session is held for a resume.
+   */
+  probeCarrier?(): Promise<"alive" | "lost"> | void;
+  /** The session up now resumes a lost carrier, so a stream over it outlives the carrier (DESIGN 2.5). */
+  readonly resumable?: boolean;
+  /** Tells `listener` when a resume's carrier turns provisional, is proven, or is given up (Q23). */
+  onResumeNotice?(listener: (notice: ResumeNotice) => void): () => void;
+  /** `check` says its owner holds nothing the PC has not confirmed: a resume after a gap past LATE_INPUT_MS needs every one to. */
+  onResumeCheck?(check: () => boolean): () => void;
   /** Reopen the page's own lost carrier now, without waiting for its automatic retry. */
   reconnectNow?(): void;
+  /**
+   * The transport that opens a socket to `url` and carries it, whose resume, notices and probes are that socket's: a
+   * router names the PC it routes `url` to. This transport itself when absent.
+   */
+  carrierFor?(url: string): Transport;
 }
+
+/**
+ * A resume's carrier (DESIGN 2.5, Q23, Sol4 M3): provisional, with its attempt and that attempt's deadline on the resume
+ * session's clock, which counts the time a sleep took (`now` reads it); proven; or given up. Each names its attempt.
+ */
+export type ResumeNotice =
+  | { readonly state: "provisional"; readonly attempt: number; readonly deadline: number; readonly now: () => number }
+  | { readonly state: "proven" | "given-up"; readonly attempt: number };
 
 /**
  * A request the relay transport could not carry because its carrier is down while it reconnects: the PC never

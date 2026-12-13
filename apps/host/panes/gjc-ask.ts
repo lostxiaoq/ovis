@@ -1,12 +1,12 @@
 import { askedQuestions } from "../../../packages/protocol/askQuestions.ts";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
-import { paneTranscript } from "./conversation.ts";
+import { paneTranscript } from "./transcript-paths.ts";
 import { ConversationUnavailable } from "../agents/common/conversation-shared.ts";
 import { gjcMenuShown } from "../dialogs/fallback.ts";
 import { gjcRecord } from "../dialogs/gjc-record.ts";
 import { commandCut } from "../dialogs/record.ts";
 import { parsedByPublicPrompt, publicPrompt } from "../dialogs/shared.ts";
-import { OmoAskReader, ompAsksAfter, type OmoAsks } from "../agents/omo/omo-ask.ts";
+import { OmoAskReader, ompAsksAfter, type OmoAsks } from "../agents/common/omo-ask.ts";
 import { alike, cardDrawn, drawn, shows } from "../agents/omp/omp-ask.ts";
 import { withGjcRecordAt } from "./record-cards.ts";
 

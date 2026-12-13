@@ -1,12 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import type { WebSocketLike } from "../transport.ts";
-import { LinkUnavailableError, socketLink, StreamEndedError } from "./link.ts";
-import { linkSupport } from "./support.ts";
+import type { Transport, WebSocketLike } from "../transport.ts";
+import { createWebOvisTransport } from "../api-request-id.ts";
+import { LinkUnavailableError, OvisError, socketLink, StreamEndedError } from "./link.ts";
+import { linkSupport, transportLinkSupport } from "./support.ts";
 
 /** A socket held in memory: the test opens or refuses it, reads what the link sent, and answers. */
 function fakeSocket() {
   const sent: Record<string, unknown>[] = [];
   const waiters: ((frame: Record<string, unknown>) => void)[] = [];
+  let closeCalls = 0;
   const socket = {
     CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3,
     readyState: 0, bufferedAmount: 0, binaryType: "blob" as BinaryType,
@@ -19,7 +21,7 @@ function fakeSocket() {
       const waiter = waiters.shift();
       if (waiter) waiter(frame); else sent.push(frame);
     },
-    close() { socket.readyState = 3; socket.onclose?.({ code: 1000 } as CloseEvent); },
+    close() { closeCalls += 1; socket.readyState = 3; socket.onclose?.({ code: 1000 } as CloseEvent); },
     addEventListener() {}, removeEventListener() {},
   };
   return {
@@ -28,6 +30,7 @@ function fakeSocket() {
     refuse() { socket.readyState = 3; socket.onerror?.({} as Event); socket.onclose?.({ code: 1006 } as CloseEvent); },
     answer(frame: object) { socket.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent); },
     next: () => sent.length > 0 ? Promise.resolve(sent.shift() as Record<string, unknown>) : new Promise<Record<string, unknown>>((resolve) => waiters.push(resolve)),
+    closed: () => closeCalls,
   };
 }
 
@@ -111,6 +114,20 @@ describe("the web's agent link", () => {
     // the stopped call took no id: the next call is the second request on this socket
     void link.call("thread_list", {});
     expect(await fake.next()).toMatchObject({ id: 2, method: "call" });
+  });
+
+  it("refuses a greeting whose caller stopped it in the same turn the reply came", async () => {
+    const fake = fakeSocket();
+    const link = socketLink(() => fake.socket);
+    const stop = new AbortController();
+    const ready = link.hello(stop.signal);
+    fake.open();
+    expect(await fake.next()).toMatchObject({ id: 1, method: "hello" });
+    // the reply arrives, and the view closes before its continuation runs
+    fake.answer({ jsonrpc: "2.0", id: 1, result: HELLO });
+    stop.abort();
+    expect(((await ready.catch((caught: unknown) => caught)) as LinkUnavailableError).why).toEqual({ reason: "closed" });
+    expect(await link.call("thread_list", {})).toMatchObject({ kind: "error", error: { details: { reason: "link_closed" } } });
   });
 
   it("refuses an op the host did not offer, or an empty one, without sending it", async () => {
@@ -301,4 +318,222 @@ describe("the web's agent link", () => {
     expect(await fake.next()).toEqual({ jsonrpc: "2.0", method: "cancel", params: { id: 2 } });
   });
 
+  it("keeps socketLink strictly local on /ws/fap and refuses remote machineId cleanly", async () => {
+    const paths: string[] = [];
+    const localFake = fakeSocket();
+    const localLink = socketLink((path) => { paths.push(path); return localFake.socket; });
+    const localReady = localLink.hello();
+    localFake.open();
+    await localFake.next();
+    localFake.answer({ jsonrpc: "2.0", id: 1, result: HELLO });
+    await localReady;
+    expect(paths).toEqual(["/ws/fap"]);
+    await localLink.close();
+
+    let caught: unknown;
+    try {
+      socketLink(() => fakeSocket().socket, { machineId: "pc-east" });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(OvisError);
+    expect(caught).toMatchObject({ kind: "unsupported", code: "remote_fap_unsupported" });
+  });
+
+  it("createWebOvisTransport attaches x-herdr-machine: 1 on /api/machines requests only", async () => {
+    const seen: { path: string; headers: Headers }[] = [];
+    const baseTransport: Transport = {
+      kind: "native",
+      async fetch(input, init) {
+        const path = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        seen.push({ path, headers: new Headers(init?.headers) });
+        return Response.json({ ok: true });
+      },
+      openSocket: () => fakeSocket().socket,
+      openEventSource: () => ({ readyState: 0, onopen: null, onmessage: null, onerror: null, addEventListener() {}, close() {} }),
+      resourceUrl: (path) => path,
+    };
+
+    const webTransport = createWebOvisTransport(baseTransport);
+    await webTransport.fetch("/api/session/passive", {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
+    await webTransport.fetch("/api/machines?compact=1");
+    await webTransport.fetch("/api/machines/pc-2/session?passive=1", {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
+
+    expect(seen[0]?.headers.get("x-herdr-machine")).toBeNull();
+    expect(seen[0]?.headers.get("accept")).toBe("application/json");
+    expect(seen[1]?.headers.get("x-herdr-machine")).toBe("1");
+    expect(seen[2]?.headers.get("x-herdr-machine")).toBe("1");
+    expect(seen[2]?.headers.get("accept")).toBe("application/json");
+  });
+
+  it("closes the in-progress socket immediately and skips probe when connect() is aborted mid-hello (A4-1)", async () => {
+    let probeCalls = 0;
+    const sockets: ReturnType<typeof fakeSocket>[] = [];
+    const support = linkSupport(
+      () => {
+        const fake = fakeSocket();
+        sockets.push(fake);
+        return fake.socket;
+      },
+      async () => { probeCalls += 1; return 200; },
+      () => true,
+    );
+
+    const stop = new AbortController();
+    const connecting = support.connect("boot-abort", { signal: stop.signal });
+    expect(sockets).toHaveLength(1);
+    const first = sockets[0]!;
+    first.open();
+    expect(await first.next()).toEqual({ jsonrpc: "2.0", id: 1, method: "hello", params: { versions: [1] } });
+
+    // Hold hello unanswered and abort signal: socket must close immediately without answering or probing.
+    stop.abort();
+    expect(first.closed()).toBe(1);
+    expect(await connecting).toEqual({ unavailable: { reason: "closed" } });
+    expect(probeCalls).toBe(0);
+
+    // Abort must not poison the not_offered cache for boot-abort.
+    const secondConnect = support.connect("boot-abort");
+    expect(sockets).toHaveLength(2);
+    const second = sockets[1]!;
+    second.open();
+    expect(await second.next()).toMatchObject({ id: 1, method: "hello" });
+    second.answer({ jsonrpc: "2.0", id: 1, result: HELLO });
+    const connected = await secondConnect;
+    expect("link" in connected).toBe(true);
+    if ("link" in connected) await connected.link.close();
+  });
+
+  it("closes a still-connecting socket immediately before onopen when connect() is aborted, and skips probe", async () => {
+    let probeCalls = 0;
+    const sockets: ReturnType<typeof fakeSocket>[] = [];
+    const support = linkSupport(
+      () => {
+        const fake = fakeSocket();
+        sockets.push(fake);
+        return fake.socket;
+      },
+      async () => { probeCalls += 1; return 200; },
+      () => true,
+    );
+
+    const stop = new AbortController();
+    const connecting = support.connect("boot-connecting", { signal: stop.signal });
+    expect(sockets).toHaveLength(1);
+    stop.abort();
+    expect(sockets[0]!.closed()).toBe(1);
+    expect(await connecting).toEqual({ unavailable: { reason: "closed" } });
+    expect(probeCalls).toBe(0);
+  });
+
+  it("opens nothing and skips probe when connect() is called with an already-aborted signal", async () => {
+    let opens = 0;
+    let probeCalls = 0;
+    const support = linkSupport(
+      () => { opens += 1; return fakeSocket().socket; },
+      async () => { probeCalls += 1; return 200; },
+      () => true,
+    );
+    const stop = new AbortController();
+    stop.abort();
+    expect(await support.connect("boot-preaborted", { signal: stop.signal })).toEqual({ unavailable: { reason: "closed" } });
+    expect(opens).toBe(0);
+    expect(probeCalls).toBe(0);
+  });
+
+  it("aborts an in-flight probe without caching not_offered when connect() is aborted after refusal", async () => {
+    const probeGate = Promise.withResolvers<number>();
+    const probeStarted = Promise.withResolvers<void>();
+    const sockets: ReturnType<typeof fakeSocket>[] = [];
+    const support = linkSupport(
+      () => {
+        const fake = fakeSocket();
+        sockets.push(fake);
+        queueMicrotask(() => fake.refuse());
+        return fake.socket;
+      },
+      () => { probeStarted.resolve(); return probeGate.promise; },
+      () => true,
+    );
+    const stop = new AbortController();
+    const connecting = support.connect("boot-probe-abort", { signal: stop.signal });
+    await probeStarted.promise;
+    stop.abort();
+    expect(await connecting).toEqual({ unavailable: { reason: "closed" } });
+    probeGate.resolve(200);
+    // Next connect must still try opening a fresh socket (not_offered was not cached).
+    const retryStop = new AbortController();
+    const retrying = support.connect("boot-probe-abort", { signal: retryStop.signal });
+    expect(sockets).toHaveLength(2);
+    retryStop.abort();
+    expect(await retrying).toEqual({ unavailable: { reason: "closed" } });
+  });
+
+  it("closes the socket and removes the abort listener when link.hello(signal) is aborted mid-handshake", async () => {
+    const fake = fakeSocket();
+    let listeners = 0;
+    const abortCallbacks: (() => void)[] = [];
+    const signal = {
+      aborted: false,
+      addEventListener: (_type: "abort", fn: () => void) => { listeners += 1; abortCallbacks.push(fn); },
+      removeEventListener: (_type: "abort", fn: () => void) => {
+        const idx = abortCallbacks.indexOf(fn);
+        if (idx >= 0) { abortCallbacks.splice(idx, 1); listeners -= 1; }
+      },
+    };
+    const link = socketLink(() => fake.socket);
+    const greeting = link.hello(signal);
+    fake.open();
+    expect(await fake.next()).toMatchObject({ id: 1, method: "hello" });
+    expect(listeners).toBe(1);
+    signal.aborted = true;
+    for (const fn of [...abortCallbacks]) fn();
+    expect(fake.closed()).toBe(1);
+    const caught = await greeting.catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(LinkUnavailableError);
+    expect((caught as LinkUnavailableError).why).toEqual({ reason: "closed" });
+    expect(listeners).toBe(0);
+  });
+
+  it("shares one transportLinkSupport handle per Transport so remounts reuse cached not_offered without re-probing", async () => {
+    let opens = 0;
+    let probes = 0;
+    const transport: Transport = {
+      kind: "native",
+      async fetch(input) {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "/ws/fap") {
+          probes += 1;
+          return new Response("<html></html>", { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+      openSocket() {
+        opens += 1;
+        const fake = fakeSocket();
+        queueMicrotask(() => fake.refuse());
+        return fake.socket;
+      },
+      openEventSource: () => ({ readyState: 0, onopen: null, onmessage: null, onerror: null, addEventListener() {}, close() {} }),
+      resourceUrl: (path) => path,
+    };
+
+    const firstHandle = transportLinkSupport(transport, () => true);
+    expect(await firstHandle.connect("boot-shared")).toEqual({ unavailable: { reason: "not_offered" } });
+    expect(opens).toBe(1);
+    expect(probes).toBe(1);
+
+    // Second view/remount acquires transportLinkSupport for the same transport and boot -> 0 extra probes or sockets.
+    const secondHandle = transportLinkSupport(transport, () => true);
+    expect(secondHandle).toBe(firstHandle);
+    expect(await secondHandle.connect("boot-shared")).toEqual({ unavailable: { reason: "not_offered" } });
+    expect(opens).toBe(1);
+    expect(probes).toBe(1);
+  });
 });

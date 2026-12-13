@@ -4,9 +4,19 @@ A desktop app that carries everything Ovis needs: the Ovis server, [herdr-core](
 (`hc`, which runs the terminals) and Bun (which runs the server). Nothing else has to be installed:
 no herdr, no plugin, no Bun on the PATH. Linux, macOS and Windows (x64).
 
-The app runs its own hc core (`HC_SESSION=ovis`) and starts the same Ovis server the installer runs,
-on `127.0.0.1` with its own state folder (`<user data>/server`). Quitting the app leaves hc, its
+The app runs its terminals on an hc core and starts the same Ovis server the installer runs, on
+`127.0.0.1` with its own state folder (`<user data>/server`). Quitting the app leaves hc, its
 terminals and their agents running. The logs are in `<user data>/logs/ovis.log`.
+
+A new install uses hc's shared session (`default`), the one hc's command line and the Herdr app use,
+so their terminals show in the app too. An install from before keeps the app's own session (`ovis`)
+until Settings → Runtime → Shared terminals switches it, after a confirm. A switch stops no core:
+the app first asks S3's lock whether another Ovis already serves `default` (`ovis-server core-free`)
+and changes nothing if one does; the terminals in `ovis` keep running, and Settings says so and
+offers the way back to an install that switched (the session it left is kept beside the choice). The choice is saved only once the app serves `default`,
+in `<user data>/core-session` (`src/coreSession.ts`); `HC_SESSION` overrides it. On `default` the
+app never updates, restarts or stops the core (it may be the user's own), writes nothing into hc's
+settings file by itself, and a second Ovis on that core is refused, as on any core.
 
 `<user data>` is Electron's: `~/.config/Ovis` on Linux, `~/Library/Application Support/Ovis` on macOS,
 `%APPDATA%\Ovis` on Windows.
@@ -42,23 +52,46 @@ terminals and their agents running. The logs are in `<user data>/logs/ovis.log`.
 
 ## Removing the app
 
-Removing the app stops its core (`herdr-core server stop` for the `ovis` session), with the
-terminals and agents in it. Ovis's own data stays.
+At each launch the app records the hc session it starts its core on in `<userData>/hc-session`
+(`default` or `ovis`, as chosen above, unless `HC_SESSION` names another; `packages/hc/app-session.ts`). Removing the app (.deb or
+Windows) stops the herdr-core server of that session, with the terminals and agents in it, only
+when all of these hold:
 
-- **.deb**: the package's `prerm` (`linux/before-remove.sh`) stops it for the user who removed the
-  package with `sudo` or `pkexec`. A removal by root alone (no `SUDO_UID` or `PKEXEC_UID`) or an app
-  that ran with its data outside `~/.config/Ovis` leaves it running.
-- **AppImage** and **macOS** run nothing as they go. Stop the core first:
+- `hc-session` is there, names a session hc takes, and that session is not `default` (the shared
+  session is never the app's to stop);
+- hc's config (`config.toml`) is known to name no `socket` (one there means the address no longer
+  tells the session): it is not there, or every line before its first table is blank, a comment, or
+  `<bare key other than socket> = <scalar>` with the scalar whole on that line (a basic or literal
+  string, a number, `true` or `false`, maybe followed by a comment). Any other line (an array, an
+  inline table, a multiline string, a quoted or dotted key, a value going on to the next line) or a
+  file that cannot be read counts as naming one;
+- a server listens on exactly that session's own socket, or its pipe on Windows. A stale socket file
+  is not a server, and on Windows a listed pipe whose name differs from it only in case means
+  nothing is stopped;
+- on Linux, exactly one listener is bound there, and every process holding it serves the session
+  by its own environment (`HC_SESSION`, and its `HC_SOCKET` or the socket hc derives from it). On
+  Windows the pipe is opened once, the process serving that very connection must serve the session
+  by its own environment, and the stop is asked on that same connection.
 
-  ```sh
-  HC_SESSION=ovis ~/.config/Ovis/bin/herdr-core server stop                                # Linux
-  HC_SESSION=ovis ~/Library/Application\ Support/Ovis/bin/herdr-core server stop          # macOS
-  ```
+Then it asks hc to stop the server at exactly that address (`HC_SOCKET` set to it, so an inherited
+`HC_SOCKET` or a config cannot point elsewhere) and counts it as stopped only when hc says so. In
+every other case it stops nothing, never starts a core (hc is not asked at all), and says why. A
+core on any other session keeps running. Ovis's own data stays.
 
-- **Windows** (Settings > Apps, or `Uninstall Ovis.exe`): stops the core and removes
-  `%LOCALAPPDATA%\ovis-desktop-updater`. `%APPDATA%\Ovis` stays. A core started under another
-  `HC_SESSION` or from another `--user-data-dir` (the try-it setups below) is not found: stop it by
-  hand.
+- **.deb**: the package's `prerm` (`linux/before-remove.sh`) does it for the user who removed the
+  package with `sudo` or `pkexec`, reading `~/.config/Ovis`. A removal by root alone (no `SUDO_UID`
+  or `PKEXEC_UID`), an app that ran with its data elsewhere, or one launched with its own
+  `XDG_RUNTIME_DIR` (the removal works out `/run/user/<uid>`) stops nothing it cannot find.
+- **Windows** (Settings > Apps, or `Uninstall Ovis.exe`): does it through `windows/stop-ovis-core.ps1`,
+  and removes `%LOCALAPPDATA%\ovis-desktop-updater`. `%APPDATA%\Ovis` stays. A core started from
+  another `--user-data-dir` (the try-it setups below) is not looked for.
+- **AppImage** and **macOS** run nothing as they go: removing the app leaves its core and terminals
+  running.
+
+Stopping a core yourself is a separate, deliberate step: first check which core listens on the
+session's socket, then run hc's `server stop` with `HC_SOCKET` set to that socket. Without it,
+`server stop` addresses whatever an `HC_SOCKET` in your environment or a `socket` in hc's config
+names, and `server status` starts a core when none runs.
 
 On Windows the installer replaces Ovis for Windows (`apps/mobile/windows`) through
 `windows/replace-old-setup.ps1`. It never runs that app's own Remove, and herdr, the Ovis server it

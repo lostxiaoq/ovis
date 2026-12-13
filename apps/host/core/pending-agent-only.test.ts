@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as herdr from "../herdr/client.ts";
 import * as processStart from "../platform/process-start.ts";
-import * as gjcRuntime from "../agents/gjc/gjc-runtime.ts";
+import * as agentProcesses from "../agents/common/agent-processes.ts";
 import * as omoModule from "../agents/omo/omo.ts";
 import { connectionData } from "./connections.ts";
 import { createPendingDelivery } from "./pending.ts";
@@ -31,7 +31,7 @@ function delivery(foreground: { pid: number; name: string; argv0?: string; argv?
     hooks.read?.();
     return { text } as Awaited<ReturnType<typeof herdr.paneRead>>;
   });
-  const hooks: { paste?: () => void; keys?: () => void; read?: () => void; submitText?: () => void } = {};
+  const hooks: { paste?: (() => void) | undefined; keys?: () => void; read?: (() => void) | undefined; submitText?: () => void } = {};
   spyOn(herdr, "paneSendText").mockImplementation(async (_pane, text) => { if (count.atPaste < 0) count.atPaste = count.reads; writes.push(text); hooks.paste?.(); if (afterPaste !== undefined) screen = afterPaste; });
   spyOn(herdr, "paneSendKeys").mockImplementation(async (_pane, keys) => { if (count.atEnter < 0) count.atEnter = count.reads; writes.push(keys.join(",")); hooks.keys?.(); });
   const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as Frame); return 1; } };
@@ -52,6 +52,28 @@ function delivery(foreground: { pid: number; name: string; argv0?: string; argv?
   const setStatus = (next: string) => { pane.agent_status = next; pending.pending.status("p", next as never); pending.drainPending("p"); };
   return { writes, submitted, submit, sendNow, result, front, count, setStatus, hooks, pane, frames, screen: (text: string) => { screen = text; }, settled: () => tail };
 }
+
+it("refuses malformed pending targets and targets on the wrong delivery path", async () => {
+  const d = delivery({ pid: 41001, name: "codex" }, "idle");
+  for (const [index, extra] of [{ agent_only: undefined }, { delivery: "immediate" }, { pending_target: {} }, { pending_target: "" },
+    { expected_target: "immediate" }].entries()) {
+    await d.submit(index, "hold", undefined, { pending_target: "target", ...extra });
+    expect(d.result("submit-result", index)).toMatchObject({ ok: false, code: "invalid_delivery" });
+  }
+  expect(d.submitted).toEqual([]);
+  expect(d.writes).toEqual([]);
+});
+
+it("refuses a target on any path that cannot check it at delivery", async () => {
+  const d = delivery({ pid: 41001, name: "codex" }, "idle");
+  for (const [index, extra] of [{ agent_only: undefined }, { delivery: "hold" }, { delivery: "queue" },
+    { expected_target: {} }, { expected_target: "" }, { resend_id: "old-copy" }, { send_anyway: true }].entries()) {
+    await d.submit(index, "immediate", undefined, { expected_target: "target", ...extra });
+    expect(d.result("submit-result", index)).toMatchObject({ ok: false, code: "invalid_delivery" });
+  }
+  expect(d.submitted).toEqual([]);
+  expect(d.writes).toEqual([]);
+});
 
 // #511: herdr can keep naming an agent that has exited; the pane's own shell in front is no agent for a message
 // whose `> quote` lines a shell would run as redirects
@@ -265,7 +287,7 @@ it("judges the process by the last read: a shell that replaced Codex between two
 it("refuses an agent-only message on Windows, even with Codex running under the pane's shell", async () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
-  spyOn(gjcRuntime, "recentProcessTable").mockResolvedValue([
+  spyOn(agentProcesses, "recentProcessTable").mockResolvedValue([
     { pid: 41000, parent: 1, path: "C:\\Windows\\pwsh.exe", commandLine: "pwsh.exe" },
     { pid: 41002, parent: 41000, path: "C:\\tools\\codex.exe", commandLine: "codex.exe" },
   ]);

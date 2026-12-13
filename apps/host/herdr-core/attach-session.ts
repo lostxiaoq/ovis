@@ -1,5 +1,8 @@
 import { TERMINAL_REPLAY_LINES } from "../../../packages/protocol/terminal-flow.ts";
 import type { Channel, HcConnection } from "../../../packages/hc/connection.ts";
+import { encodeKey } from "./key-encoding.ts";
+import { KeyModeTracker } from "./key-modes.ts";
+import { type Admission, type HandOff, handOver, handOverAs, UNNAMED } from "../herdr/channel.ts";
 
 /** Asks the viewer's terminal for its colours, cursor colour and cell size; DA1 marks the end (as `hc attach` asks). */
 const ASK_DISPLAY = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[16t\x1b[c";
@@ -30,7 +33,7 @@ export const CURSOR_KEY = /^\x1b[[O]([ABCDHF])$/;
 /** The key a CURSOR_KEY names, as hc's `terminal.keys` names it. */
 export const CURSOR_KEY_NAMES: Record<string, string> = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
 
-type Display = { fg?: string; bg?: string; cursor?: string; cell?: [number, number] };
+type Display = { fg?: string | undefined; bg?: string | undefined; cursor?: string | undefined; cell?: [number, number] };
 
 /** Where terminal output stands: between sequences, or inside an escape, a CSI, or an OSC/DCS/APC/PM/SOS string. */
 type SequenceState = "ground" | "escape" | "csi" | "string" | "string-escape";
@@ -151,7 +154,9 @@ export interface CoreAttachOptions {
   onData: (data: string, source?: "display-query") => void;
   /** hc's first paint is all in onData now (its PAINT_END came): what follows is the program's live output */
   onPaintEnd: () => void;
-  onExit: (code: number | null) => void;
+  onExit: (code: number | null, terminalFinished?: boolean) => void;
+  /** A joiner's private output stream. The original channel still owns all typing and size changes. */
+  observer?: { onResize(cols: number, rows: number): void };
 }
 
 /**
@@ -170,7 +175,8 @@ export class CoreAttachSession {
   private closed = false;
   private paused = false;
   private owed = 0;
-  private typed: { data: string; automatic: boolean }[] = [];
+  /** writes made while the attach opens, each admitted at the pane's write gate when it was made (HandOff) */
+  private typed: { data: string; automatic: boolean; admission: Admission }[] = [];
   private display: Display = {};
   private sentDisplay = "{}";
   /**
@@ -178,27 +184,27 @@ export class CoreAttachSession {
    * `ESC[?1004h` with a focus report, so turning them on again for each focus-in made every focused
    * viewer answer the others' focus-in, endlessly (#2815).
    */
-  private readonly ask: (focusOn?: boolean) => void;
+  readonly askDisplay: (focusOn?: boolean) => void;
   private cols: number;
   private rows: number;
-  private readonly end: (code: number | null) => void;
+  private readonly end: CoreAttachOptions["onExit"];
   /**
-   * The program's cursor mode (DECCKM) as hc's stream last said. The viewer's terminal learns it a link's round trip
-   * later: a key typed in between was encoded in the old mode.
+   * The program's keyboard modes as hc's stream last said. The viewer's terminal learns them a link's round trip
+   * later: a key typed in between was encoded in the old modes.
    */
-  private applicationCursor = false;
-  /** where hc's stream stands in a sequence that may change the cursor mode, carried from frame to frame */
-  private modeParse: "ground" | "escape" | "csi" | "private" | "bang" = "ground";
-  private modeParams = "";
+  private readonly keyModes = new KeyModeTracker();
+  /** the stream was paused: what hc sent meanwhile may not all have come, and the keyboard modes may be stale (keyboardModesCurrent) */
+  private pausedOnce = false;
   /** where hc's stream stands, so a display query never lands inside a sequence a frame boundary cut */
   private sequence: SequenceState = "ground";
   /** an ask that came while hc's stream stood inside a sequence (whether it turns focus reports on), made once it ends */
   private askWaiting: boolean | null = null;
 
-  constructor(options: CoreAttachOptions) {
+  constructor(private readonly options: CoreAttachOptions) {
     this.cols = options.cols;
     this.rows = options.rows;
-    this.ask = (focusOn = false) => {
+    this.askDisplay = (focusOn = false) => {
+      if (this.closed) return;
       if (this.sequence !== "ground") this.askWaiting = (this.askWaiting ?? false) || focusOn;
       else options.onData((focusOn ? FOCUS_ON : "") + ASK_DISPLAY, "display-query");
     };
@@ -209,24 +215,44 @@ export class CoreAttachSession {
     let first = true;
     /** the stream's last bytes while the first paint lasts, as a PAINT_END split across hc's frames needs them */
     let paintTail: string | null = "";
-    this.end = (code) => {
+    this.end = (code, terminalFinished) => {
       if (ended) return;
       ended = true;
       this.closed = true;
+      for (const { admission } of this.typed.splice(0)) admission.leave();
       const tail = decoder.decode();
       if (tail) options.onData(tail);
-      options.onExit(code);
+      options.onExit(code, terminalFinished);
       resolve();
     };
-    options.hc.open("terminal.attach", { terminal: options.terminal, cols: options.cols, rows: options.rows, history: TERMINAL_REPLAY_LINES }, {
+    const { observer } = options;
+    options.hc.open("terminal.attach", {
+      terminal: options.terminal, cols: options.cols, rows: options.rows, history: TERMINAL_REPLAY_LINES,
+      ...(observer && { observe: true, resize_notifications: true }),
+    }, {
       credit: "manual",
+      ...(observer && { onResize: (cols: number, rows: number) => {
+        if (this.closed) return;
+        paintTail = "";
+        observer.onResize(cols, rows);
+      } }),
       onData: (payload) => {
+        if (this.closed) return;
         this.owed += payload.length;
         this.settle();
         let text = decoder.decode(payload, { stream: true });
         this.trackCursorMode(text);
         this.sequence = sequenceAfter(this.sequence, text);
-        const painted = paintTail !== null && PAINT_ENDED.test(paintTail + text);
+        const end = paintTail === null ? null : PAINT_ENDED.exec(paintTail + text);
+        const painted = end !== null;
+        // A channel frame can contain the end of the paint and live bytes.
+        // Do not discard a live clipboard event as part of the joiner's replay.
+        let after = "";
+        if (observer && end) {
+          const boundary = end.index + end[0].length - (paintTail?.length ?? 0);
+          after = text.slice(boundary);
+          text = text.slice(0, boundary);
+        }
         if (paintTail !== null) paintTail = painted ? null : (paintTail + text).slice(-PAINT_END.length);
         if (text && first) {
           first = false;
@@ -236,26 +262,41 @@ export class CoreAttachSession {
         // insert right after FOCUS_OFF so a trailing incomplete escape sequence at a 16 KiB chunk boundary stays intact
         if (text) options.onData(text.includes(FOCUS_OFF) ? text.replaceAll(FOCUS_OFF, FOCUS_OFF + FOCUS_ON) : text);
         if (painted) options.onPaintEnd();
+        if (after && !this.closed) options.onData(after.includes(FOCUS_OFF) ? after.replaceAll(FOCUS_OFF, FOCUS_OFF + FOCUS_ON) : after);
         if (this.askWaiting !== null && this.sequence === "ground") {
           const focusOn = this.askWaiting;
           this.askWaiting = null;
-          this.ask(focusOn);
+          this.askDisplay(focusOn);
         }
       },
-      onClose: (reason) => this.end(typeof reason?.["exit_code"] === "number" ? reason["exit_code"] : null),
+      onClose: (reason) => this.end(typeof reason?.["exit_code"] === "number" ? reason["exit_code"] : null,
+        reason != null && "finished_ms" in reason),
     }).then(({ channel }) => {
       if (this.closed) {
         void channel.close().then(() => this.end(null));
         return;
       }
       this.channel = channel;
-      if (this.cols !== options.cols || this.rows !== options.rows) channel.resize(this.cols, this.rows);
-      for (const { data, automatic } of this.typed) this.send(data, automatic);
-      this.typed = [];
-      this.settle();
-      this.report();
-      // the viewer's terminal answers through write(), as it answered `hc attach`
-      this.ask(true);
+      if (observer) {
+        this.settle();
+        return;
+      }
+      const queued = this.typed.splice(0);
+      try {
+        if (this.cols !== options.cols || this.rows !== options.rows) channel.resize(this.cols, this.rows);
+        for (const { data, automatic, admission } of queued) handOverAs(admission, () => automatic ? channel.writeAutomatic(data) : channel.write(data));
+        this.settle();
+        this.report();
+        // the viewer's terminal answers through write(), as it answered `hc attach`
+        this.askDisplay(true);
+      } catch (error) {
+        // a line that broke under the first writes: the session ends as on any lost line
+        console.error(`herdr-core attach for ${options.terminal} failed as it opened: ${error instanceof Error ? error.message : String(error)}`);
+        this.end(null);
+      } finally {
+        // every queued write is done at the gate, the ones never written too: none keeps the pane from a lease
+        for (const { admission } of queued) admission.leave();
+      }
     }, (error: unknown) => {
       // the old `hc attach` printed why in the pane; the server log is where it goes now
       console.error(`herdr-core attach for ${options.terminal} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -263,75 +304,81 @@ export class CoreAttachSession {
     });
   }
 
+  /** hc queues a snapshot and every subsequent byte on one channel. A separate
+   * terminal.read followed by the shared stream would have no common byte offset. */
+  observe(view: Pick<CoreAttachOptions, "onData" | "onPaintEnd" | "onExit"> & { onResize(cols: number, rows: number): void }): Pick<CoreAttachSession, "pause" | "resume" | "kill" | "exited" | "askDisplay"> {
+    return new CoreAttachSession({
+      hc: this.options.hc, terminal: this.options.terminal, cols: this.cols, rows: this.rows,
+      observer: view, onData: view.onData, onPaintEnd: view.onPaintEnd, onExit: view.onExit,
+    });
+  }
+
   /**
    * `automatic`: the viewer's terminal made these bytes itself (a query's answer), nobody typed them.
    * The tag comes from a client, so it holds only for what a reply looks like: escape sequences with
    * no line break. Anything else (a command and its Enter) goes as typing, whatever the client says.
+   * `hand` is told when the bytes reach hc's channel (a write queued while the attach opens, once it opened), never
+   * for what the session took as the viewer's own reply or focus, nor for a write after it closed. false: nothing went,
+   * also when the pane's write gate is shut (another connection holds its typing lease).
    */
-  write(data: string, automatic = false): boolean {
+  write(data: string, automatic = false, hand: HandOff = UNNAMED): boolean {
     if (this.closed) return false;
     automatic &&= /^\x1b[^\r\n]*$/.test(data);
     const { rest, focus } = takeReplies(data, this.display);
     this.report();
     for (const focused of focus) {
       this.channel?.focus(focused);
-      if (focused) this.ask();
+      if (focused) this.askDisplay();
     }
     if (!rest) return true;
     // a lone cursor key goes in the form the program reads now, whichever the viewer's terminal still believed in
     const key = automatic ? null : CURSOR_KEY.exec(rest);
-    const typed = key ? `${this.applicationCursor ? "\x1bO" : "\x1b["}${key[1]}` : rest;
-    if (this.channel) this.send(typed, automatic);
-    else this.typed.push({ data: typed, automatic });
-    return true;
+    const typed = key ? `${this.keyModes.applicationCursor ? "\x1bO" : "\x1b["}${key[1]}` : rest;
+    return this.send(typed, automatic, hand);
   }
 
   /**
-   * Follows DECCKM as xterm does: `CSI ? … 1 … h/l` with 1 a top-level parameter (`?01h` too, `?1004:1h` is mode
-   * 1004's), and the resets that put it back to normal mode, RIS (`ESC c`) and DECSTR (`CSI ! p`).
+   * What a person's named keys (`esc`, `ctrl+c`, `up`) type now, in the keyboard modes hc's stream last set, for
+   * typeKeys(): typed as the person's own keystrokes they go at once, where hc's `terminal.keys` holds a key until
+   * nobody has typed for ~3 s (#6311). null while those modes may be stale (keyboardModesCurrent) or are not known
+   * (KeyModeTracker.keyboard), or for a key or mode encodeKey leaves to hc.
    */
-  private trackCursorMode(text: string): void {
-    let at = this.modeParse === "ground" ? text.indexOf("\x1b") : 0;
-    while (at !== -1 && at < text.length) {
-      const char = text[at]!;
-      if (char === "\x1b") this.modeParse = "escape";
-      else {
-        switch (this.modeParse) {
-          case "ground":
-            break;
-          case "escape":
-            if (char === "c") this.applicationCursor = false;
-            this.modeParse = char === "[" ? "csi" : "ground";
-            break;
-          case "csi":
-            this.modeParams = "";
-            this.modeParse = char === "?" ? "private" : char === "!" ? "bang" : "ground";
-            break;
-          case "bang":
-            if (char === "p") this.applicationCursor = false;
-            this.modeParse = "ground";
-            break;
-          case "private": {
-            const code = char.charCodeAt(0);
-            if ((code >= 0x30 && code <= 0x39) || code === 0x3b || code === 0x3a) {
-              if (this.modeParams.length < 256) this.modeParams += char;
-              break;
-            }
-            if ((char === "h" || char === "l") && hasParamOne(this.modeParams)) {
-              this.applicationCursor = char === "h";
-            }
-            this.modeParse = "ground";
-            break;
-          }
-        }
-      }
-      at = this.modeParse === "ground" ? text.indexOf("\x1b", at + 1) : at + 1;
+  encodeKeys(keys: readonly string[]): string | null {
+    if (!this.keyboardModesCurrent) return null;
+    const modes = this.keyModes.keyboard;
+    if (modes === null) return null;
+    let bytes = "";
+    for (const key of keys) {
+      const encoded = encodeKey(key, modes);
+      if (encoded === null) return null;
+      bytes += encoded;
     }
+    return bytes;
   }
 
-  private send(data: string, automatic: boolean): void {
-    if (automatic) this.channel!.writeAutomatic(data);
-    else this.channel!.write(data);
+  /**
+   * Types bytes a person made (what encodeKeys made of their keys, text they typed that waited its turn) as they are:
+   * not read for the viewer terminal's replies the way write() reads its input (`ESC [ I` in them, a legacy Alt+[ then
+   * I or a paste, is not a focus-in).
+   */
+  typeLiterally(bytes: string, hand: HandOff = UNNAMED): boolean {
+    if (this.closed) return false;
+    return this.send(bytes, false, hand);
+  }
+
+  /** Follows the program's keyboard modes in hc's stream (KeyModeTracker). */
+  private trackCursorMode(text: string): void {
+    this.keyModes.feed(text);
+  }
+
+  /** Writes now, or queues the write admitted while the attach opens. */
+  private send(data: string, automatic: boolean, hand: HandOff): boolean {
+    const channel = this.channel;
+    if (channel) return handOver(hand, () => automatic ? channel.writeAutomatic(data) : channel.write(data)) !== false;
+    const admission = hand.enter();
+    if (admission === null) return false;
+    this.typed.push({ data, automatic, admission });
+    return true;
   }
 
   resize(cols: number, rows: number): void {
@@ -347,15 +394,37 @@ export class CoreAttachSession {
   winch(): void {}
 
   /**
-   * Whether the cursor mode this attach parsed is hc's latest: while the stream is paused (a viewer behind on output
-   * holds hc's credit back), hc may hold output that changed the mode, and only hc's `terminal.keys` reads it.
+   * Whether a lone cursor key can go in the cursor mode (DECCKM) this attach tracks, as write() sends it: once hc's
+   * first paint has ended (before it, the paint's mode bytes may not have come), and not while the stream is paused
+   * (a viewer behind on output holds hc's credit back), as hc may hold output that changed the mode and only hc's
+   * `terminal.keys` reads it. Otherwise the key goes through `terminal.keys`, which holds it until nobody has typed
+   * for ~3 s (#6311).
+   *
+   * This is a trade-off, not proof the mode is fresh. resume() gives hc credit back; it does not show that what hc
+   * held has come. A DECCKM change (or a reset that clears it) still on its way when the person presses an arrow right
+   * after a resume sends the arrow, and every repeat until that output lands, in the old cursor form. That window is
+   * the one every lone cursor key had before #6315; a named key, where a stale kitty or modifyOtherKeys mode would type
+   * a different key, never takes it (keyboardModesCurrent).
    */
-  get modeCurrent(): boolean {
-    return !this.paused;
+  get cursorModeCurrent(): boolean {
+    return this.keyModes.painted && !this.paused;
+  }
+
+  /**
+   * Whether the keyboard modes this attach parsed are hc's latest, for a person's named keys (encodeKeys): once hc's
+   * first paint has set them, and never again after the stream was paused. Output hc sent or held meanwhile may have
+   * changed them (a kitty push, where a wrong guess types the wrong key, not just the other cursor form), and nothing
+   * proves it has all come: this attach counts the bytes it received, not the ones hc sent, and the stream carries no
+   * mark that says it caught up. So from the first pause until the attach ends (a new attach starts from hc's first
+   * paint again), named keys go through hc's `terminal.keys`, which reads hc's own screen.
+   */
+  private get keyboardModesCurrent(): boolean {
+    return this.keyModes.painted && !this.pausedOnce;
   }
 
   pause(): void {
     this.paused = true;
+    this.pausedOnce = true;
   }
 
   resume(): void {
@@ -392,25 +461,3 @@ export class CoreAttachSession {
   }
 }
 
-/** True when a CSI private parameter list contains a top-level numeric parameter equal to 1 (e.g. "1", "01", "25;1"). */
-function hasParamOne(params: string): boolean {
-  let start = 0;
-  const len = params.length;
-  while (start < len) {
-    let end = params.indexOf(";", start);
-    if (end === -1) end = len;
-    if (end > start) {
-      let digitsOnly = true;
-      let val = 0;
-      for (let i = start; i < end; i++) {
-        const c = params.charCodeAt(i);
-        if (c < 0x30 || c > 0x39) { digitsOnly = false; break; }
-        val = val * 10 + (c - 0x30);
-        if (val > 1) { digitsOnly = false; break; }
-      }
-      if (digitsOnly && val === 1) return true;
-    }
-    start = end + 1;
-  }
-  return false;
-}

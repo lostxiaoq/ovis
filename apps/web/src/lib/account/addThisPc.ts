@@ -8,16 +8,16 @@ import { accountLabel, type AccountOs } from "../../../../../packages/protocol/a
 import { importPublicKey } from "../../../../../packages/mux/relay-e2ee.ts";
 import { decodeOffer, type RelayOffer } from "../../../../../packages/mux/relay-offer.ts";
 import { closeRelayLink, fetchHealth, requestRelayLink } from "../api.ts";
-import { apiFetch } from "../api-request-id.ts";
+import { apiFetch } from "../host.ts";
 import { tailedName } from "../pcNames.ts";
 import { deviceOs, isLoopbackHost } from "../phone.ts";
 import { serverIdOfPath } from "../shellMode.ts";
 import { pcAccountStatus, within } from "./join.ts";
-import { NEW_PC_MS } from "./myPcs.ts";
 import { noteAct } from "./seenPcs.ts";
-import { ownPcProof } from "./pcProof.ts";
-import { AccountServiceError, sameSignIn, SIGN_IN_AGAIN_CODES, type AccountService } from "./service.ts";
-import type { AccountSession } from "./store.ts";
+import { ownPcProof } from "../../../../../packages/account/pcProof.ts";
+import type { AccountService } from "../../../../../packages/account/service.ts";
+import { AccountServiceError, sameSignIn, SIGN_IN_AGAIN_CODES, NEW_PC_MS } from "../../../../../packages/account/service-wire.ts";
+import type { AccountSession } from "../../../../../packages/account/store.ts";
 
 /**
  * Whether this window is this PC's own window, as the server's ownWindow judges it (server/dispatch.ts): its owner
@@ -34,7 +34,7 @@ export async function thisPcAccount(): Promise<string | null> {
 
 /**
  * The account this PC belongs to (null while it is in none), and whether it still waits for its first member's
- * enrollment (docs/account.md, "Enrolling a PC"): until that ends, the account's other devices are not let in.
+ * enrollment: until that ends, the account's other devices are not let in.
  */
 export async function thisPcMembership(): Promise<{ readonly account: string | null; readonly enrolling: boolean }> {
   const status = await pcAccountStatus(apiFetch);
@@ -220,7 +220,7 @@ export function labelTaken(label: string, serverId: string, listed: readonly { r
  * PC of the account has, the given one too, throws PcNameTaken before anything is written. A wait's own listing again
  * (`for`) keeps the name it was listed under and asks nothing.
  */
-export async function listThisPc(service: AccountService, options: { relistMs: number; for?: ListedFor; as?: ListedAs; opened?: (windowId: string) => void; name?: string }): Promise<ListedPc> {
+export async function listThisPc(service: AccountService, options: { relistMs: number; for?: ListedFor | undefined; as?: ListedAs; opened?: (windowId: string) => void; name?: string }): Promise<ListedPc> {
   const wait = options.for;
   const as = options.as;
   // asked before the window: one is never opened on another PC than the wait's

@@ -16,7 +16,7 @@ import { basename, dirname, join, sep } from "node:path";
 import type { ConversationPart, ConversationTurn } from "../../../../packages/protocol/protocol.ts";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { openBound } from "../common/conversation-shared.ts";
-import { runsAgent } from "../gjc/gjc-runtime.ts";
+import { runsAgent } from "../common/agent-processes.ts";
 import { paneProcessInfo } from "../../herdr/client.ts";
 import { processAlive, processStartedAt, processStartUpperBound } from "../../platform/process-start.ts";
 import { trimOutput } from "../common/tool-output.ts";
@@ -208,7 +208,7 @@ function historyAfterProof(path: string | undefined, previous: { path: string; s
  * nobody has typed /sessions or /resume there (which switch to an existing session without a write
  * or a lock until its next prompt), its last session is still the one it shows.
  */
-const proven = new Map<string, { path: string; pid: number; since?: number; started: number | null; program: string; store: number; history?: { path: string; size: number }; probeSeq?: number }>();
+const proven = new Map<string, { path: string; pid: number; since?: number | undefined; started: number | null; program: string; store: number; history?: { path: string; size: number } | undefined; probeSeq?: number }>();
 
 export function kimiWireForPane(paneId: string, pids: number[], home = homedir(), identity: ProcessIdentity = nativeProcessIdentity, preserveOnMiss = false, probeSeq?: number): string | null {
   const existing = proven.get(paneId);
@@ -337,7 +337,7 @@ export function kimiWireForWindowsProcesses(paneId: string, shellPid: number, ro
 export async function kimiTranscriptForPane(
   pane: HerdrPane,
   home = homedir(),
-  options: { fresh?: boolean; freshAfter?: number } = {},
+  options: { fresh?: boolean; freshAfter?: number | undefined } = {},
 ): Promise<{ path: string; owner: string | null } | null> {
   const info = await paneProcessInfo(pane.pane_id).catch(() => null);
   if (!info) return null;

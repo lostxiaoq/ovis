@@ -94,6 +94,15 @@ jobs:
             echo "tag=beta/v$beta"
             echo "version=$beta"
           } >> "$GITHUB_OUTPUT"
+      # main's tree check lets a pending gate's first half stand alone; a beta, its host and its nightly APK may not
+      # (scripts/release-gates-workflow.test.ts). Every job that publishes waits for this one.
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: none
+      - name: Check the release gates on the selected commit
+        env:
+          SHA: ${{ steps.version.outputs.sha }}
+        run: bun scripts/release-guards.ts --gates-at "$SHA" --artifact host,desktop,mobile
       - name: Locate the mobile app in the selected commit
         id: mobile
         env:
@@ -269,7 +278,7 @@ jobs:
         with:
           bun-version: 1.4.4
           no-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false
@@ -421,7 +430,7 @@ jobs:
         with:
           bun-version: 1.4.4
           no-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false

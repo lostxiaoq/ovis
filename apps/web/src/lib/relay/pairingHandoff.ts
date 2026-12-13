@@ -1,11 +1,11 @@
-import { signInIdOf } from "../account/service.ts";
+import { signInIdOf } from "../../../../../packages/account/service-wire.ts";
 import type { PendingConsent, RelayDeviceStore, SavedDevice, ShellDeviceStore } from "./device.ts";
-import type { AccountStore, PairingHandoff, AccountSession } from "../account/store.ts";
+import type { AccountStore, PairingHandoff, AccountSession } from "../../../../../packages/account/store.ts";
 import type { RelayOffer } from "../../../../../packages/mux/relay-offer.ts";
 import { offerDigest } from "./shellState.ts";
 import { setShellRoute, shellRoute } from "./shellRoute.ts";
 
-export type { PairingHandoff } from "../account/store.ts";
+export type { PairingHandoff } from "../../../../../packages/account/store.ts";
 
 const HANDOFF_MS = 60_000;
 
@@ -38,13 +38,6 @@ export async function takeHandoff(store: AccountStore, offer: RelayOffer | null)
     return found.back ? { ...found, back: { ...found.back, at: 0 } } : undefined;
   }
   return found;
-}
-
-/** Carry a pre-upgrade restriction. New confirmations are part of the admitted pairing row. */
-export async function keepPairingSubject(store: AccountStore, serverId: string, signIn: string | null): Promise<void> {
-  const id = crypto.randomUUID();
-  await store.update("pairing_subjects", (all) => ({ ...all, [id]: { server_id: serverId, sign_in_id: signIn } }));
-  setShellRoute({ subject: { id, serverId } });
 }
 
 /** AUTH_OK writes the pairing and the exact consent in the same transaction. A reconnect of

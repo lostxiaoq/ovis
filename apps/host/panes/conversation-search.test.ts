@@ -5,8 +5,11 @@ import { join } from "node:path";
 import type { ConversationSearchResponse } from "../../../packages/protocol/conversation-search.ts";
 import { conversationTurnAnchor, searchPattern } from "../../../packages/protocol/conversation-search.ts";
 import * as conversation from "./conversation.ts";
-import { forgetTranscriptState, HistoryChanged, MAX_PAGE_PROMPTS, transcriptPage, type ConversationPage, type RecognizedConversation } from "./conversation.ts";
+import { HistoryChanged, type ConversationPage, type RecognizedConversation } from "./conversation.ts";
+import { forgetTranscriptState } from "./transcript-state.ts";
+import { MAX_PAGE_PROMPTS, transcriptPage } from "./transcript-pages.ts";
 import { SEARCH_MATCHES, SEARCH_PAGES, searchConversationPages } from "./conversation-search.ts";
+import { AgentController, SessionManager } from "../core/index.ts";
 import { handlePaneRequest } from "../routes/pane-routes.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "conversation-search-"));
@@ -93,9 +96,10 @@ it("refuses a conversation gone after a page of it was searched, and says a pane
   await expect(searchConversationPages(none, searchPattern("x")!, {})).rejects.toBeInstanceOf(conversation.ConversationUnavailable);
 });
 
+const agents = new AgentController({}, new SessionManager(() => "test"));
 const ask = (query: string) => {
   const url = new URL(`http://x/api/pane/conversation/search?pane_id=w1:p1&${query}`);
-  return handlePaneRequest(new Request(url), url, "/api/pane/conversation/search", {});
+  return handlePaneRequest(new Request(url), url, "/api/pane/conversation/search", {}, agents);
 };
 
 it("answers the route from the pane's pages, and refuses a query it cannot search", async () => {

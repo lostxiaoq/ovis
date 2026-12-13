@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 
 import "./ConfirmDialog.css";
 
-import { ApiError } from "../lib/api.ts";
+import { ApiError } from "@ovis/sdk/host";
 import { useT } from "../lib/i18n.ts";
 import { nativeModalOver, useFocusTrap } from "../lib/useFocusTrap.ts";
 import { useSheetSwipe } from "../lib/sheets.ts";
@@ -19,7 +19,7 @@ interface Props {
   body: string;
   confirmLabel?: string;
   onConfirm?: () => Promise<void>;
-  escalation?: { label: string; code: string; run: () => Promise<void> };
+  escalation?: { label: string; code: string; run: () => Promise<void> } | undefined;
   onClose: () => void;
   /** what the question also covers, below its body (DevicesPanel: the Tailscale devices a removal keeps out) */
   children?: ReactNode;

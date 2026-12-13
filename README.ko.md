@@ -39,17 +39,11 @@ Ovis는 에이전트가 돌아가는 바로 그 컴퓨터에서 실행되고, �
 
 **데스크톱 앱:** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg) ([Intel](https://ovis.sh/Ovis-mac-x64.dmg)) · [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb) ([모든 빌드](docs/guide.md#the-desktop-app)). 따로 설치할 것이 없습니다. 터미널은 이 앱이 직접 띄운 것만 보입니다. herdr나 Herdr 앱에서 쓰던 터미널을 보려면 데스크톱 앱 대신 아래 명령으로 설치하세요.
 
-**herdr나 Herdr 앱을 쓰고 있다면:** 명령 한 줄로 Ovis를 함께 설치합니다. Linux나 macOS에서:
+**터미널에서,** 세 단계로:
 
-```bash
-curl -fsSL https://ovis.sh/install.sh | sh
-```
-
-Windows에서는 PowerShell에서:
-
-```powershell
-irm https://ovis.sh/install.ps1 | iex
-```
+1. **설치:** Linux나 macOS에서는 `curl -fsSL https://ovis.sh/install.sh | sh`, Windows에서는 PowerShell에서 `irm https://ovis.sh/install.ps1 | iex`.
+2. **열기:** http://127.0.0.1:7317 (화면이 있는 PC라면 설치 프로그램이 대신 열어 줍니다).
+3. **런타임:** Linux와 macOS에 새로 설치하면 herdr-core를 설치해 씁니다(Herdr 앱이 있으면 그 앱의 것을 씁니다). herdr나 예전에 설치한 Ovis 플러그인이 있으면 herdr를 그대로 씁니다. Herdr 앱이 있어도 그 herdr-core가 응답하지 않으면 herdr를 쓰고, herdr-core를 내려받지 않습니다. Windows에서는 herdr-core만 있고 herdr가 없을 때를 빼고 herdr를 쓰며, 다른 방법으로 시작한 Ovis도 herdr를 씁니다. 어느 쪽인지는 **설정 > 런타임**에서 보고, 지원하는 릴리스에서는 바꿀 수 있습니다.
 
 **휴대폰에서:** iPhone 앱은 [App Store](https://apps.apple.com/app/id6824664162)에, Android 앱은 [Google Play](https://play.google.com/store/apps/details?id=sh.ovis.app)에 있습니다(또는 서명된 [GitHub APK / Obtainium](docs/guide.md#android-apk-without-google-play)). 앱을 열면 **PC 연결** 화면이 나옵니다. [휴대폰 설정 →](docs/guide.md#on-your-phone)
 

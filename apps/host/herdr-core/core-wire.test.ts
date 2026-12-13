@@ -4,10 +4,10 @@ import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrError, herdrRpc, paneGet, paneProcessInfo, paneRead, paneSendKeys, paneSendText, sessionSnapshot, subscribeEvents, type EventFrame, paneClose, paneMoveBeside, paneMoveToNewTab, tabClose, tabCreate, tabMove, tabRename, workspaceClose, workspaceCreate, workspaceRename, agentManifests, agentPrompt, agentStart, ping, worktreeCreate, worktreeList, worktreeOpen, worktreeRemove } from "../herdr/client.ts";
-import { wireAt } from "../herdr/wire.ts";
+import { forwarding, serveWire, wireAt } from "../herdr/wire.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
 import { claudeInputDraft, viewportShowsLive } from "../agents/claude/claude-input.ts";
-import { type AdapterOptions, DRAFT_HOLD_MS, paintedScreen, type SeenObserver, sessionLabeler, startCoreWire } from "./core-wire.ts";
+import { type AdapterOptions, coreWire, type SeenObserver, sessionLabeler, startCoreWire } from "./core-wire.ts";
 import { SeenMarker } from "../../../packages/hc/seen-label.ts";
 import { AUTOMATIC_INPUT_FEATURE, encodeFrame, FRAME_AUTOMATIC_INPUT, FRAME_CLOSE, FRAME_DATA, HcConnection, HcError, type HcTransport, makeFrameReader } from "../../../packages/hc/connection.ts";
 import { MachineScopedConnection } from "./machine-scope.ts";
@@ -20,6 +20,11 @@ import { type HcTerminal, LAYOUT_DOC } from "../../../packages/hc/snapshot.ts";
 import { hermesLauncherArgv } from "../fixtures/hermes-installed-launcher.ts";
 import { opencodeRootSessions, opencodeSessionsTitled } from "../agents/opencode/opencode.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../packages/protocol/opencode-session.ts";
+import { DRAFT_HOLD_MS, paintedScreen } from "./core-wire-parts.ts";
+import { inputLedger, ovisWriter, typingOf, inputController } from "../terminal/input-ledger.ts";
+import { typingLeases } from "../terminal/typing-lease.ts";
+import type { LeaseServerFrame } from "../../../packages/protocol/typing-lease.ts";
+import { testGitEnv } from "../../../scripts/test-git.ts";
 
 type Handler = (params: Record<string, unknown>) => unknown;
 
@@ -29,9 +34,13 @@ class FakeCore implements HcTransport {
   readonly typed: { channel: number; text: string }[] = [];
   readonly automatic: { channel: number; text: string }[] = [];
   readonly closed: number[] = [];
-  readonly calls: { id?: number; method: string; params: Record<string, unknown> }[] = [];
+  readonly calls: { id?: number | undefined; method: string; params: Record<string, unknown> }[] = [];
   replyTail: Uint8Array = new Uint8Array(0);
   killed = false;
+  /** false: a viewer's CLOSE is left unanswered, as hc gone silent */
+  answerClose = true;
+  /** told when typed bytes arrive on a stream channel */
+  onTyped?: () => void;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private endExited!: () => void;
   private plain = true;
@@ -76,12 +85,12 @@ class FakeCore implements HcTransport {
 
   private onFrame(channel: number, kind: number, payload: Uint8Array): void {
     if (channel !== 0) {
-      if (kind === FRAME_DATA) this.typed.push({ channel, text: new TextDecoder().decode(payload) });
+      if (kind === FRAME_DATA) { this.typed.push({ channel, text: new TextDecoder().decode(payload) }); this.onTyped?.(); }
       if (kind === FRAME_AUTOMATIC_INPUT) this.automatic.push({ channel, text: new TextDecoder().decode(payload) });
       if (kind === FRAME_CLOSE) {
         this.closed.push(channel);
         // hc answers a viewer's CLOSE with its own
-        this.controller.enqueue(encodeFrame(channel, FRAME_CLOSE, new Uint8Array(0)));
+        if (this.answerClose) this.controller.enqueue(encodeFrame(channel, FRAME_CLOSE, new Uint8Array(0)));
       }
       return;
     }
@@ -142,7 +151,7 @@ for (const method of ["call", "open"] as const) {
     }
   });
 }
-async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {}, observeSeen?: SeenObserver, machine?: string, pc: Pick<AdapterOptions, "platform" | "processTable" | "terminalEnv" | "opencodeRoots" | "opencodeTitled"> = {}) {
+async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {}, observeSeen?: SeenObserver, machine?: string, pc: Pick<AdapterOptions, "platform" | "processTable" | "terminalEnv" | "opencodeRoots" | "opencodeTitled" | "codexSession"> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ovis-hc-"));
   const socket = join(dir, "herdr.sock");
   const cores: FakeCore[] = [];
@@ -867,6 +876,22 @@ it("asks for a fresh snapshot when a report's kind, message or progress changes,
     expect((await sessionSnapshot(socket)).panes[0]!.agent_status).toBe("idle");
   });
 
+  it("publishes the local Codex selection to the roster and pane reads only for its foreground job", async () => {
+    const status = { app: "codex", state: "idle" };
+    const front = { pid: 123, name: "codex", argv: ["codex", "--remote", "unix:///example"] };
+    const t1 = terminal("t1", { status, foreground: front });
+    const t2 = terminal("t2", { status, foreground: { ...front, pid: 124 } });
+    const selection = { agent: "codex", kind: "id", source: "ovis:codex", value: "thread", selection: "fresh" };
+    const { socket } = await setup([t1, t2], {}, undefined, undefined, {
+      codexSession: (id, pid, argv) => id === "t1" && pid === front.pid && argv[2] === front.argv[2] ? selection : null,
+    });
+    const sessions = async () => (await sessionSnapshot(socket)).panes.map(p => p.agent_session ?? null);
+    expect(await sessions()).toEqual([selection, null]);
+    expect((await paneGet("t1", socket)).agent_session).toEqual(selection);
+    t1.foreground = { ...front, pid: 125 };
+    expect(await sessions()).toEqual([null, null]);
+  });
+
   it("binds an OpenCode pane to the named session its terminal title shows, through rest, a background tab, a switch and its exit", async () => {
     const opencode = (state: string) => ({ app: "opencode", state });
     const t1 = terminal("t1", { title: "OC | first", status: opencode("working"), records: { ses_first: opencode("working") } });
@@ -921,7 +946,11 @@ it("asks for a fresh snapshot when a report's kind, message or progress changes,
       const bound = (await sessionSnapshot(socket)).panes[0]!.agent_session;
       return bound ? `${bound.value} ${bound.source}` : null;
     };
-    const show = (state: HcTerminal) => { t1.title = state.title; t1.status = state.status; t1.records = state.records ?? {}; };
+    const show = (state: HcTerminal) => {
+      if (state.title === undefined) delete t1.title; else t1.title = state.title;
+      if (state.status === undefined) delete t1.status; else t1.status = state.status;
+      t1.records = state.records ?? {};
+    };
     const busy = { app: "opencode", state: "working" };
     // nothing proves an untitled session is the one on screen (a record names the family shown; at rest there is none):
     // it is only the session last seen there, through work, rest, a permission ask and its answer. Chat reads the home
@@ -1207,7 +1236,7 @@ describe("herdr-core adapter, new and closed terminals", () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "ovis-hc-worktree-")));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const repo = join(dir, "app");
-    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=ovis test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=ovis test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir, env: testGitEnv(), stdout: "pipe", stderr: "pipe" });
     expect(git("init", "-q", "-b", "main", repo).exitCode).toBe(0);
     writeFileSync(join(repo, "README.md"), "worktree fixture\n");
     expect(git("-C", repo, "add", "README.md").exitCode).toBe(0);
@@ -1320,6 +1349,24 @@ describe("herdr-core adapter, new and closed terminals", () => {
       .rejects.toMatchObject({ code: "worktree_other_core", message: "The Ovis server serves another core" });
     expect(existsSync(checkout)).toBeFalse();
     expect(git("-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/misdirected").exitCode).toBe(1);
+  });
+
+  it.each(["clean", "dirty", "committed", "locked"])("rolls back only an unchanged checkout after runtime loss (%s)", async state => {
+    const { dir, repo, git } = repository();
+    const checkout = join(dir, "cancelled");
+    const { socket } = await labeling([terminal("t1", { cwd: repo, labels: { "herdr.space": "S", "herdr.tab": "T" } })]);
+    const current = () => {
+      if (!existsSync(join(checkout, "README.md"))) return true;
+      if (state === "dirty") writeFileSync(join(checkout, "untracked"), "keep me");
+      if (state === "committed") expect(git("-C", checkout, "commit", "-q", "--allow-empty", "-m", "another client").exitCode).toBe(0);
+      if (state === "locked") expect(git("-C", repo, "worktree", "lock", checkout).exitCode).toBe(0);
+      return false;
+    };
+    const creating = worktreeCreate({ workspaceId: "S", branch: "cancelled", path: checkout }, socket, current);
+    await expect(creating).rejects.toMatchObject({ code: state === "clean" ? "cancelled" : "worktree_checkout_retained" });
+    expect(existsSync(checkout)).toBe(state !== "clean");
+    expect(git("-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/cancelled").exitCode).toBe(state === "clean" ? 1 : 0);
+    if (state === "dirty") expect(existsSync(join(checkout, "untracked"))).toBe(true);
   });
 
   it("makes, lists, opens and removes a worktree with git on a core Ovis lays out, grouped under the repository's workspace", async () => {
@@ -1898,6 +1945,43 @@ describe("herdr-core adapter, agents", () => {
     await expect(agentStart({ name: "amp-1", kind: "amp", paneId: "t1" }, failed.socket)).rejects.toMatchObject({ code: "agent_start_failed" });
   });
 
+  it("closes the attach without typing when the runtime changes while the launch opens it", async () => {
+    const shell = { pid: 10, name: "bash" };
+    const record = terminal("t1", { pid: 10, argv: ["/bin/bash"], foreground: shell });
+    let current = true;
+    const { socket, cores } = await posix([record], {
+      "terminal.attach": () => { current = false; return { channel: 1, terminal: record }; },
+    });
+    const starting = inputController.startAgent(ovisWriter("agent"), { name: "claude-1", kind: "claude", paneId: "t1", timeoutMs: 2_000 }, socket, () => current);
+    await expect(starting).rejects.toMatchObject({ code: "cancelled" });
+    expect(cores[0]!.typed).toEqual([]);
+    expect(cores[0]!.closed).toEqual([1]);
+  });
+
+  it("looks at the shell only once the write gate let the start go: a program the lease holder started meanwhile gets no line (r4 H2)", async () => {
+    const shell = { pid: 10, name: "bash" };
+    const record = terminal("t1", { pid: 10, argv: ["/bin/bash"], foreground: shell });
+    let front: { pid: number; name: string } = shell;
+    const { socket, cores } = await posix([record], { "terminal.get": () => ({ ...record, foreground: front }) });
+    const revoked = Promise.withResolvers<void>();
+    let seq = 0;
+    typingLeases.request("t1", "holder", (frame) => {
+      if (frame.type === "lease-grant") seq = frame.seq;
+      if (frame.type === "lease-revoke") revoked.resolve();
+    });
+    try {
+      const starting = inputController.startAgent(ovisWriter("agent"), { name: "claude-1", kind: "claude", paneId: "t1", timeoutMs: 2_000 }, socket);
+      await revoked.promise;
+      // the holder runs vim in that shell, then gives the lease back
+      front = { pid: 12, name: "vim" };
+      typingLeases.ack("t1", "holder", seq);
+      await expect(starting).rejects.toMatchObject({ code: "agent_pane_busy" });
+      expect(cores.flatMap((core) => core.typed)).toEqual([]);
+    } finally {
+      typingLeases.release("t1", "holder", seq);
+    }
+  });
+
   it("waits past programs a login shell still loading its rc files runs in front, before it reads the typed line (#5061)", async () => {
     const shell = { pid: 10, name: "zsh" };
     const record = terminal("t1", { pid: 10, argv: ["-zsh"], foreground: shell });
@@ -2380,6 +2464,30 @@ describe("herdr-core adapter, Ovis's layout document", () => {
     await herdrRpc("tab.create", { workspace_id: "S", ...given }, socket);
     return runs[0]!;
   };
+
+  it.each(["workspace", "tab"])("rechecks the %s create after preparing the terminal environment", async kind => {
+    let current = true;
+    const { socket, cores } = await setup([labeled("t1")], documents().handlers, undefined, undefined, {
+      terminalEnv: async () => { current = false; return {}; },
+    });
+    const created = kind === "workspace" ? workspaceCreate({}, socket, () => current) : tabCreate({ workspaceId: "S" }, socket, () => current);
+    await expect(created).rejects.toMatchObject({ code: "cancelled" });
+    expect(cores.flatMap(core => core.calls.map(call => call.method))).not.toContain("terminal.run");
+  });
+
+  it.each(["close", "move"])("rechecks a %s after looking up the layout in hc", async operation => {
+    let current = true;
+    const { socket, cores } = await setup([], {
+      ...documents().handlers,
+      "terminal.list": () => {
+        current = false;
+        return { terminals: [labeled("t1"), labeled("t2", "elsewhere", "other")], hidden_finished: 0 };
+      },
+    });
+    const writing = operation === "close" ? tabClose("T", socket, () => current) : paneMoveToNewTab("t1", "elsewhere", null, socket, () => current);
+    await expect(writing).rejects.toMatchObject({ code: "cancelled" });
+    expect(cores.flatMap(core => core.calls.filter(call => ["terminal.kill", "terminal.rm", "terminal.label"].includes(call.method)))).toEqual([]);
+  });
 
   it("starts a new tab in the folder its caller gives, also when the space's first pane's folder is gone", async () => {
     expect((await tabRun("/nonexistent/removed-worktree", { cwd: "/nonexistent/given" }))["cwd"]).toBe("/nonexistent/given");
@@ -3031,8 +3139,8 @@ describe("reads of the core at once", () => {
     const call = wire.call.bind(wire);
     let snapshots = 0;
     const third = Promise.withResolvers<void>();
-    spyOn(wire, "call").mockImplementation((method, params) => {
-      const answer = call(method, params);
+    spyOn(wire, "call").mockImplementation((method, params, handOff) => {
+      const answer = call(method, params, handOff);
       if (method === "session.snapshot" && ++snapshots === 3) third.resolve();
       return answer;
     });
@@ -3147,5 +3255,279 @@ describe("a pane's screen read", () => {
     await detection("t1", socket);
     await detection("t1", socket);
     expect(cores[0]!.calls.filter((call) => call.method === "terminal.list").length - before).toBe(2);
+  });
+});
+
+describe("herdr-core adapter, the input ledger's hand-over", () => {
+  /** The stamp of output hc reads now, for a viewer whose previous frame reached `after`. */
+  const readNow = (after: number) => inputLedger.stamp("t1", after, inputLedger.mark("t1"), "viewer");
+  const kind = (stamp: { unknown?: true }) => stamp.unknown ? "unknown" : "foreign";
+
+  it("records a typed write where hc's channel takes it, never while the attach it waits for is still opening", async () => {
+    const asked = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<void>();
+    const { socket, cores } = await setup([terminal("t1")], {
+      "terminal.attach": () => { asked.resolve(); return opened.promise.then(() => ({ channel: cores.at(-1)!.channel(), terminal: terminal("t1") })); },
+    });
+    const start = inputLedger.mark("t1");
+    const sending = paneSendText("t1", "x", socket, undefined, undefined, undefined, inputLedger.handOff("t1", ovisWriter("http")));
+    await asked.promise;
+    // output read while hc opens the attach came before the write: no one else's write is in its range
+    const during = readNow(start);
+    expect(kind(during)).toBe("unknown");
+    opened.resolve();
+    await sending;
+    expect(cores[0]!.typed.map((write) => write.text)).toEqual(["x"]);
+    expect(kind(readNow(during.through))).toBe("foreign");
+  });
+
+  it("records a prompt where hc takes it and again once hc answers, as hc may type it any time between", async () => {
+    const arrived = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<{ turn: number }>();
+    const { socket } = await setup([terminal("t1", { status: { app: "claude", state: "idle" } })], {
+      "terminal.send": () => { arrived.resolve(); return answer.promise; },
+    });
+    const start = inputLedger.mark("t1");
+    const prompt = agentPrompt("t1", "hello", socket, undefined, inputLedger.handOff("t1", ovisWriter("composer", "viewer")));
+    await arrived.promise;
+    const first = readNow(start);
+    // while hc holds it nothing new is recorded: a later read can't tell
+    const second = readNow(first.through);
+    expect([kind(first), kind(second)]).toEqual(["foreign", "unknown"]);
+    answer.resolve({ turn: 1 });
+    await prompt;
+    const after = readNow(second.through);
+    expect([kind(after), kind(readNow(after.through))]).toEqual(["foreign", "unknown"]);
+  });
+
+  it("records named keys where hc's terminal.keys takes them", async () => {
+    const arrived = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<{ turn: number }>();
+    const { socket } = await setup([terminal("t1")], { "terminal.keys": () => { arrived.resolve(); return answer.promise; } });
+    const start = inputLedger.mark("t1");
+    const pressing = paneSendKeys("t1", ["Escape"], socket, undefined, undefined, undefined, inputLedger.handOff("t1", ovisWriter("card")));
+    await arrived.promise;
+    const first = readNow(start);
+    expect([kind(first), kind(readNow(first.through))]).toEqual(["foreign", "unknown"]);
+    answer.resolve({ turn: 0 });
+    await pressing;
+  });
+
+  it("records the agent launch line typed into the pane's shell", async () => {
+    const shell = { pid: 10, name: "bash" };
+    const record = terminal("t1", { pid: 10, argv: ["/bin/bash"], foreground: shell });
+    const { socket, cores } = await setup([record], {
+      "terminal.get": () => ({ ...record, foreground: cores[0]!.typed.length > 0 ? { pid: 11, name: "claude" } : shell }),
+    }, undefined, undefined, { platform: "linux", processTable: () => { throw new Error("no process table off Windows"); } });
+    const start = inputLedger.mark("t1");
+    await agentStart({ name: "claude-1", kind: "claude", paneId: "t1" }, socket, inputLedger.handOff("t1", ovisWriter("agent")));
+    expect(kind(readNow(start))).toBe("foreign");
+  });
+});
+
+describe("herdr-core adapter, the typing lease's write gate", () => {
+  /** A viewer holding t1's lease, and the revokes it is told: its ack withheld until the test sends it. */
+  const holding = () => {
+    const revoked = Promise.withResolvers<number>();
+    let seq = 0;
+    ask("holder", (frame) => {
+      if (frame.type === "lease-grant") seq = frame.seq;
+      if (frame.type === "lease-revoke") revoked.resolve(frame.seq);
+    });
+    return { revoked: revoked.promise, ack: () => typingLeases.ack("t1", "holder", seq) };
+  };
+  /** Asks t1's lease for `connection`, keeping each grant so the test's end gives it back, the holder's own word. */
+  const granted: { connection: string; seq: number }[] = [];
+  const ask = (connection: string, tell: (frame: LeaseServerFrame) => void) => typingLeases.request("t1", connection, (frame) => {
+    if (frame.type === "lease-grant") granted.push({ connection, seq: frame.seq });
+    tell(frame);
+  });
+  const herdrSocket = process.env["HERDR_SOCKET"];
+  afterEach(() => {
+    for (const { connection, seq } of granted.splice(0)) typingLeases.release("t1", connection, seq);
+    typingLeases.fresh("t1");
+    if (herdrSocket === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = herdrSocket;
+  });
+  /** The adapter as the server's own writers reach it: the ledger's sendText and sendKeys, through herdr's client to HERDR_SOCKET. */
+  const served = async (...args: Parameters<typeof setup>) => {
+    const core = await setup(...args);
+    process.env["HERDR_SOCKET"] = core.socket;
+    return core;
+  };
+  const keysSent = (cores: { calls: { method: string }[] }[]) => cores.flatMap((core) => core.calls).filter((call) => call.method === "terminal.keys").length;
+
+  it("types no foreign byte into hc before the holder acks, then types it once, through the ledger's own sendText (#10)", async () => {
+    const { cores } = await served([terminal("t1")]);
+    const lease = holding();
+    const sending = inputController.sendText(ovisWriter("http"), "t1", "x");
+    await lease.revoked;
+    expect(cores.flatMap((core) => core.typed)).toEqual([]);
+    expect(cores.flatMap((core) => core.calls).some((call) => call.method === "terminal.attach")).toBe(false);
+    lease.ack();
+    await sending;
+    expect(cores[0]!.typed.map((write) => write.text)).toEqual(["x"]);
+  });
+
+  it("hands hc no named key before the holder acks and exactly one after, through the ledger's own sendKeys (#10)", async () => {
+    const { cores } = await served([terminal("t1")]);
+    const lease = holding();
+    const pressing = inputController.sendKeys(ovisWriter("card"), "t1", ["Escape"]);
+    await lease.revoked;
+    expect(keysSent(cores)).toBe(0);
+    lease.ack();
+    await pressing;
+    expect(keysSent(cores)).toBe(1);
+  });
+
+  it("grants no other connection while the holder's own typing waits for hc's attach, and types it once that opens (#1)", async () => {
+    const asked = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<void>();
+    const { cores } = await served([terminal("t1")], {
+      "terminal.attach": () => { asked.resolve(); return opened.promise.then(() => ({ channel: cores.at(-1)!.channel(), terminal: terminal("t1") })); },
+    });
+    let seq = 0;
+    ask("holder", (frame) => { if (frame.type === "lease-grant") seq = frame.seq; });
+    const typing = inputController.sendText(typingOf("holder"), "t1", "own");
+    await asked.promise;
+    typingLeases.release("t1", "holder", seq);
+    const told: string[] = [];
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-end"]);
+    opened.resolve();
+    await typing;
+    expect(cores[0]!.typed.map((write) => write.text)).toEqual(["own"]);
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-end", "lease-grant"]);
+  });
+
+  for (const run of ["typed", "named"] as const) {
+    it(`hands no ${run} key of a card that went stale while the revoke was out, and says cancelled (#4)`, async () => {
+      const { socket, cores } = await setup([terminal("t1")]);
+      const lease = holding();
+      let live = true;
+      const keys = run === "typed" ? ["y"] : ["Escape"];
+      const pressing = paneSendKeys("t1", keys, socket, () => live, undefined, true, inputLedger.handOff("t1", ovisWriter("card")))
+        .then(() => null, (error: unknown) => (error instanceof HerdrError ? error.code : String(error)));
+      await lease.revoked;
+      live = false;
+      lease.ack();
+      expect(await pressing).toBe("cancelled");
+      expect([cores.flatMap((core) => core.typed), keysSent(cores)]).toEqual([[], 0]);
+    });
+  }
+
+  it("asks a card's confirmation again after the revoke: one refused then types nothing (#4)", async () => {
+    const { socket, cores } = await setup([terminal("t1")]);
+    const lease = holding();
+    let answers = 0;
+    const confirm = async () => ++answers === 1;
+    const sending = paneSendText("t1", "2", socket, undefined, confirm, true, inputLedger.handOff("t1", ovisWriter("card")))
+      .then(() => null, (error: unknown) => (error instanceof HerdrError ? error.code : String(error)));
+    await lease.revoked;
+    lease.ack();
+    expect(await sending).toBe("cancelled");
+    expect([answers, cores.flatMap((core) => core.typed)]).toEqual([2, []]);
+  });
+
+  it("grants no lease on a pane whose named key hc was given and the line then lost, until its attach is fresh (#3)", async () => {
+    const pressed = Promise.withResolvers<void>();
+    const { socket, cores } = await setup([terminal("t1")], { "terminal.keys": () => { pressed.resolve(); return new Promise(() => {}); } });
+    const pressing = paneSendKeys("t1", ["Escape"], socket, undefined, undefined, undefined, inputLedger.handOff("t1", ovisWriter("card")))
+      .then(() => null, () => "lost");
+    await pressed.promise;
+    cores[0]!.kill();
+    expect(await pressing).toBe("lost");
+    const told: string[] = [];
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-end"]);
+    typingLeases.fresh("t1");
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-end", "lease-grant"]);
+  });
+
+  it("hands hc no prompt before the holder acks", async () => {
+    const { socket, cores } = await setup([terminal("t1", { status: { app: "claude", state: "idle" } })], { "terminal.send": () => ({ turn: 1 }) });
+    const lease = holding();
+    const prompt = agentPrompt("t1", "hello", socket, undefined, inputLedger.handOff("t1", ovisWriter("composer", "holder")));
+    await lease.revoked;
+    expect(cores[0]!.calls.filter((call) => call.method === "terminal.send")).toEqual([]);
+    lease.ack();
+    await prompt;
+    expect(cores[0]!.calls.filter((call) => call.method === "terminal.send")).toHaveLength(1);
+  });
+
+  it("keeps the gate through the runtime's own served registration: no named key before the ack, exactly one after (r3 #1)", async () => {
+    const { cores, hc } = await setup([terminal("t1")]);
+    const dir = mkdtempSync(join(tmpdir(), "ovis-forwarding-"));
+    const core = coreWire(hc);
+    const unserve = serveWire(join(dir, "herdr.sock"), forwarding(core.wire, () => {}));
+    cleanups.push(async () => { unserve(); await core.stop(); rmSync(dir, { recursive: true, force: true }); });
+    process.env["HERDR_SOCKET"] = join(dir, "herdr.sock");
+    const lease = holding();
+    const pressing = inputController.sendKeys(ovisWriter("http"), "t1", ["Escape"]);
+    await lease.revoked;
+    expect(keysSent(cores)).toBe(0);
+    lease.ack();
+    await pressing;
+    expect(keysSent(cores)).toBe(1);
+  });
+
+  it("reports no success, and leaves the pane uncertain, when the line to hc is lost after the typing and before hc took its close (r3 #4b)", async () => {
+    const { socket, cores, hc } = await setup([terminal("t1")]);
+    await hc.hello();
+    const line = cores.at(-1)!;
+    line.answerClose = false;
+    line.onTyped = () => line.kill();
+    const sending = paneSendText("t1", "x", socket, undefined, undefined, undefined, inputLedger.handOff("t1", ovisWriter("http")))
+      .then(() => "typed", () => "failed");
+    expect(await sending).toBe("failed");
+    expect(line.typed.map((write) => write.text)).toEqual(["x"]);
+    const told: string[] = [];
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-end"]);
+  });
+
+  it("returns cancellation after opening an attach even if hc never acknowledges the close", async () => {
+    let current = true;
+    const { socket, cores } = await setup([terminal("t1")], {
+      "terminal.attach": () => {
+        const core = cores.at(-1)!;
+        core.answerClose = false;
+        current = false;
+        return { channel: core.channel(), terminal: terminal("t1") };
+      },
+    });
+    await expect(paneSendText("t1", "x", socket, () => current, undefined, undefined, inputLedger.handOff("t1", ovisWriter("http"))))
+      .rejects.toMatchObject({ code: "cancelled" });
+    expect(cores.flatMap(core => core.typed)).toEqual([]);
+  });
+
+  it("fails a typing whose stream hc closed as the attach answered, typing and recording nothing (r4 M5)", async () => {
+    const { cores } = await served([terminal("t1")], {
+      "terminal.attach": () => {
+        const core = cores.at(-1)!;
+        const channel = core.channel();
+        // the answer and hc's CLOSE in one read: the stream is over before the writer resumes
+        core.replyTail = encodeFrame(channel, FRAME_CLOSE, JSON.stringify({ reason: "exited" }));
+        return { channel, terminal: terminal("t1") };
+      },
+    });
+    const before = inputLedger.mark("t1");
+    const typing = inputController.sendText(ovisWriter("http"), "t1", "x").then(() => "typed", () => "failed");
+    expect(await typing).toBe("failed");
+    expect(cores.flatMap((core) => core.typed)).toEqual([]);
+    expect(inputLedger.mark("t1")).toBe(before);
+    // nothing of unknown outcome either: the pane still takes a lease
+    const told: string[] = [];
+    ask("other", (frame) => told.push(frame.type));
+    expect(told).toEqual(["lease-grant"]);
+  });
+
+  it("lets the holder's own typing through at once, with no revoke", async () => {
+    const { socket, cores } = await setup([terminal("t1")]);
+    let revokes = 0;
+    ask("holder", (frame) => { if (frame.type === "lease-revoke") revokes++; });
+    await paneSendText("t1", "own", socket, undefined, undefined, undefined, inputLedger.handOff("t1", typingOf("holder")));
+    expect([cores[0]!.typed.map((write) => write.text), revokes]).toEqual([["own"], 0]);
   });
 });

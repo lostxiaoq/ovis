@@ -1,4 +1,3 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,10 +8,13 @@ import { workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneRead }
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openLens } from "./header-lens.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("sticky-modifiers-regression");
+await import("./test-herdr.ts");
 const root = mkdtempSync(join(tmpdir(), "herdr-sticky-qa-"));
 const owned: string[] = [];
-const server = createServer({ port: 0, stateDir: join(root, "state"), token: "" });
+const server = createServer({ distDir: runClientDir(), port: 0, stateDir: join(root, "state"), token: "" });
 // launched inside the try: a missing Chrome must still stop the server and remove the temp directory
 let launched: Browser | undefined;
 const BRACKETED_PASTE_OFF = "\x1b[?2004l";

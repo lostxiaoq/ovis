@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { recordConfirmation } from "./pushConfirm.ts";
 import type { AlertPrefs } from "../../../../packages/protocol/notify-policy.ts";
-import type { Settings } from "./settings.ts";
-import { ApiError, sendTestPush } from "./api.ts";
+import type { Settings } from "./settings-model.ts";
+import { ApiError } from "@ovis/sdk/host";
+import { sendTestPush } from "./api.ts";
 import { notificationState, refreshNotificationState, requestNotificationPermission, type NotificationState } from "./notifications.ts";
 import { ensurePushSubscription, pushSupported, registeredPushEndpoint, removePushSubscription } from "./push.ts";
 import { refreshPushHealth, resetPushHealth, runPushAction, type PushActionOutcome, type PushActionResult } from "./pushHealth.ts";

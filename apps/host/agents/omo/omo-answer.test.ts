@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { parsedByPublicPrompt, type ParsedPrompt } from "../../dialogs/shared.ts";
 import { answerOmoPending, omoAnswerOf } from "./omo-answer.ts";
 import { openOmoAsks } from "./omo-questions.ts";
-import { parseInteractivePrompt } from "../../panes/prompt.ts";
+import { parseInteractivePrompt } from "../../panes/prompt-read.ts";
 
 const fixture = (name: string) => readFileSync(new URL(`../../fixtures/omo-pending-5.1.30-${name}`, import.meta.url), "utf8");
 
@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 /**
- * OmO's terminal control socket as senpi 2026.11.19-5 serves it (docs/rpc.md, "terminal control"): the 32-byte secret
+ * OmO's terminal control socket as senpi 2026.11.19-5 serves it (senpi/docs/rpc.md, "terminal control"): the 32-byte secret
  * first, then one JSON request a line, each answered by a `response` with its id. It holds `sessionFile` and answers an
  * `extension_ui_response` with `reply`, or not at all (null).
  */

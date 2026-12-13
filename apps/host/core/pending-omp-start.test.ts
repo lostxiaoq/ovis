@@ -23,7 +23,7 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
   const calls: string[] = [], frames: Frame[] = [];
   const pane: Record<string, unknown> = { pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "omp", agent_status: "idle", focused: false, revision: 0,
     ...(setup.reported ? { agent_session: SESSION } : {}) };
-  const hooks: { look?: (looks: number) => void; read?: (reads: number) => void | Promise<void>; authorize?: () => void;
+  const hooks: { look?: ((looks: number) => void) | undefined; read?: ((reads: number) => void | Promise<void>) | undefined; authorize?: () => void;
     processes?: (start: boolean) => "fail" | "empty" | undefined } = {};
   let looks = 0, reads = 0, asked = 0, allowed = true, skew = 0, typedCount = 0;
   const herdrNow = { silent: false, paneGone: false };
@@ -397,6 +397,31 @@ it("leaves nothing of a first message taken with its pane for the next pane of t
   d.clients.add(page);
   d.delivery.attached(page as never, "p");
   expect(told.filter((frame) => frame.type === "pending-messages" && ((frame["messages"] as unknown[]).length > 0 || frame["removed"] !== undefined))).toEqual([]);
+});
+
+it("replays a queued immediate send only for its original session selection", async () => {
+  const d = omp();
+  await d.first();
+  await d.eventually("the wait for omp", () => d.looks() >= 2);
+  const message = { type: "submit", id: 5, pane_id: "p", text: "second", payload: "second", delivery: "immediate", agent_only: true } as const;
+  for (const frame of [message, message, { ...message, expected_target: "different selection" }]) {
+    await d.delivery.pendingFrames.submit(d.owner as never, frame);
+  }
+  const results = d.frames.filter(frame => frame.type === "submit-result" && frame.id === 5);
+  expect(results).toMatchObject([
+    { ok: true, pending: { id: expect.any(String), text: "second" } },
+    { ok: true, pending: results[0]!["pending"] },
+    { ok: false, code: "invalid_submit_id" },
+  ]);
+  d.report();
+  await d.eventually("the first message's send", () => d.calls.includes("Enter"));
+  d.pane["agent_status"] = "working";
+  d.delivery.pending.status("p", "working");
+  d.delivery.drainPending("p");
+  await d.settled();
+  d.pane["agent_status"] = "idle";
+  await d.rest();
+  expect(d.typed()).toEqual([PASTE, "Enter", "\u001b[200~second\u001b[201~", "Enter"]);
 });
 
 it("queues a chat message sent at once behind a first message that waits for omp, and sends them in that order", async () => {

@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PiAskBridgeState, PiAskSubmitReply, PiAskSubmitRequest } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
-import { socketAddress } from "../herdr/client.ts";
-import { handlePromptRequest, promptWaitEnded } from "../panes/prompt.ts";
+import { socketAddress } from "../herdr/legacy/socket.ts";
+import { promptWaitEnded } from "../panes/prompt-askings.ts";
+import { handlePromptRequest } from "../panes/prompt.ts";
 import fixture from "../fixtures/pi-ask-user-1.2.0-bridge.json";
 
 /**
@@ -29,12 +30,12 @@ interface Bridge {
 async function withBridgedPane(run: (pane: {
   status: string;
   foreground: number;
-  onState?: () => void;
+  onState?: (() => void) | undefined;
   keys: string[];
-  onScreen?: () => void;
-  screen?: string;
-  foregroundList?: number[];
-  argv?: string[];
+  onScreen?: (() => void) | undefined;
+  screen?: string | undefined;
+  foregroundList?: number[] | undefined;
+  argv?: string[] | undefined;
   others: Map<number, PiAskBridgeState>;
   bridge: Bridge;
   session: string;

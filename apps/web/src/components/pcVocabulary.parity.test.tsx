@@ -7,12 +7,12 @@ import type { AppActions } from "../lib/actions.ts";
 import { ACCOUNT_PCS_CHANGED_EVENT, OFFLINE_AFTER_MS, type MyPc } from "../lib/account/myPcs.ts";
 import { desktopSignedIn } from "../lib/account/desktopSignedIn.test-helpers.ts";
 import { readKeyPcs, useDesktopKeyPcs } from "../lib/account/desktopPcs.ts";
-import { AccountService } from "../lib/account/service.ts";
-import { ACCOUNT_SESSION_EVENT } from "../lib/account/store.ts";
+import { AccountService } from "../../../../packages/account/service.ts";
+import { ACCOUNT_SESSION_EVENT } from "../../../../packages/account/store.ts";
 import { requestedSettingsPage } from "../lib/paletteSettings.ts";
 import { takeAddConnection } from "../lib/addConnectionRequest.ts";
 import { bounded } from "../../../host/relay/test-helpers.ts";
-import type { AccountPcState } from "../lib/api.ts";
+import type { AccountPcState } from "@ovis/sdk/host";
 import { sweepLocks } from "../lib/relay/pcSweepLocks.fixture.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { pcRow } from "../lib/relay/pcRow.ts";
@@ -58,6 +58,8 @@ beforeEach(() => { page = openPage(); Object.defineProperty(page.window.navigato
 afterEach(() => page.close());
 
 const machine: Machine = { id, server_id: id, kind: "relay", name: "Desk", state: "connected", enabled: true, error: null, snapshot: null };
+// the same machine without its server id: what a relay tree starts from
+const { server_id: _desk, ...keyless } = machine;
 const actions = new Proxy({}, { get: () => noop }) as AppActions;
 const tree = (machines: Machine[], watching = false) => <MachineSidebar watching={watching} machines={machines} actions={actions} selectedMachineId={id} selectedPaneId={null}
   activity={{ seqs: () => new Map(), status: () => undefined }} onSelect={noop} onNew={noop} onSetup={noop} onUsageLogin={noop} />;
@@ -485,7 +487,7 @@ async function sshOfAccountPc(state: "ready" | "offline", serverId = id, relayRo
   const desktop = failedOpen ? { pcs: [{ server_id: serverId, name: "P3" }], failures: new Map([[serverId, "pc-unresponsive" as const]]), status: new Map<string, PcStatus>(),
     accountOff: new Set<string>(), signInAgain: null, recheck: noop, fallbackFor: () => false } as unknown as Parameters<typeof PagePcs>[0]["desktop"] : undefined;
   // with `relayRoute`, this host also reaches the PC through the relay right now
-  const relay: Machine = { ...machine, id: "relay-p3", name: "P3 relay", server_id: undefined, route: "relay", relay: { server_id: serverId, relay: "wss://relay.example" } };
+  const relay: Machine = { ...keyless, id: "relay-p3", name: "P3 relay", route: "relay", relay: { server_id: serverId, relay: "wss://relay.example" } };
   const roster: Machine[] = [{ ...machine, id: "local", kind: "local", name: "P1", server_id: "c".repeat(32) }, ssh, ...(relayRoute ? [relay] : [])];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs: [{ ...desk, name: "P3", ...desk.join }] }), admit: async () => {} };
   const saved = globalThis.fetch;
@@ -570,7 +572,7 @@ it("draws the account PCs whose roster trees an older PC forwards with the word 
   const lab = "b".repeat(32);
   // a 0.5.15 PC's page: its roster forwards its relay trees to the account's PCs, and it answers no pc-links
   const forwarded = (key: string, name: string, server: string, state: Machine["state"]): Machine =>
-    ({ ...machine, id: key, kind: "relay", name, server_id: undefined, relay: { server_id: server, relay: "wss://relay.example" }, state });
+    ({ ...keyless, id: key, kind: "relay", name, relay: { server_id: server, relay: "wss://relay.example" }, state });
   const trees = [forwarded("desk-tree", "Desk", id, "connecting"), forwarded("lab-tree", "Lab", lab, "connected")];
   const roster: Machine[] = [{ ...machine, id: "local", kind: "local", name: "Old", server_id: "c".repeat(32) }, ...trees];
   const directory = [{ ...desk, ...desk.join }, { ...desk, ...desk.join, server_id: lab, name: "Lab" }];
@@ -607,7 +609,7 @@ it("draws an account PC with two registrations here, before the account's first 
   devices.set([]);
   const ssh: Machine = { ...machine, id: "ssh-p3", kind: "ssh", name: "p3-ssh", server_id: id, state: "reconnecting",
     error: "ssh: connect to host p3.lan port 22: Connection refused", target: { destination: "me@p3.lan" } };
-  const tree: Machine = { ...machine, id: "tree-p3", kind: "relay", name: "P3", server_id: undefined, route: "relay", relay: { server_id: id, relay: "wss://relay.example" } };
+  const tree: Machine = { ...keyless, id: "tree-p3", kind: "relay", name: "P3", route: "relay", relay: { server_id: id, relay: "wss://relay.example" } };
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs: [{ ...desk, name: "P3", ...desk.join }] }), admit: async () => {} };
   const saved = globalThis.fetch;
   // the account's check of P3 never answers: the map draws it before the first answer
@@ -660,7 +662,7 @@ it.each(oldPageChecks)("words the account PCs an older PC's page lists by its ow
   devices.set([]);
   const others = [["N3", "d"], ["N4", "e"], ["O4", "f"]].map(([name, c]) => ({ name: name!, server_id: c!.repeat(32) }));
   // the PCs this page lists as trees, folded, and its own check of each through the relay as the case has it
-  const trees: Machine[] = others.map(pc => ({ ...machine, id: `shell-pc-${pc.server_id}`, kind: "relay", name: pc.name, server_id: undefined, state: "disconnected",
+  const trees: Machine[] = others.map(pc => ({ ...keyless, id: `shell-pc-${pc.server_id}`, kind: "relay", name: pc.name, state: "disconnected",
     relay: { server_id: pc.server_id, relay: "wss://relay.example" } }));
   const checked = { pcs: others, failures: new Map(), status: new Map<string, PcStatus>(status === null ? [] : others.map(pc => [pc.server_id, status])), accountOff: new Set<string>(), signInAgain: null,
     recheck: noop, fallbackFor: () => false } as unknown as Parameters<typeof PagePcs>[0]["desktop"];
@@ -695,7 +697,7 @@ async function refusedPairing(sshUp: boolean) {
   await RelayOrbitStage.preload();
   const devices = createDeviceListStore();
   devices.set([]);
-  const refused: Machine = { ...machine, id: "relay-p3", name: "P3", server_id: undefined, relay: { server_id: id, relay: "wss://relay.example" },
+  const refused: Machine = { ...keyless, id: "relay-p3", name: "P3", relay: { server_id: id, relay: "wss://relay.example" },
     state: "error", pairing_refused: true, error: pairingRecovery };
   const ssh: Machine = { ...machine, id: "ssh-p3", kind: "ssh", name: "p3-ssh", server_id: id, state: "connected", error: null, target: { destination: "me@p3.lan" } };
   const regs = sshUp ? [refused, ssh] : [refused];

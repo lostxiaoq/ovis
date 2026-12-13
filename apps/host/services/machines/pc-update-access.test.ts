@@ -7,7 +7,7 @@ import type { CompletionTracker } from "../../panes/completion.ts";
 import { createServer } from "../../index.ts";
 import { handleMachineRequest } from "../../routes/machine-api.ts";
 import { MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 
 // Changing what runs on this PC's PCs is the owner's, from any device he paired (relay included): never an open-LAN
 // visitor's, a Portal visitor's or a watching device's.
@@ -22,13 +22,13 @@ describe("who may update every PC", () => {
     expect(owner({ loopback: false, tokenMatched: true, tokenConfigured: true })).toBe(true);
     expect(owner({ loopback: false, device: drive, gated: true })).toBe(true);
     expect(owner({ loopback: true, tailscaleLogin: "me@x.com", owner: "me@x.com", forwardedFor: "100.64.0.9" })).toBe(true);
-    expect(owner({ relayPeer: { ...drive } as AccessInput["relayPeer"] })).toBe(true);
+    expect(owner({ relayPeer: { ...drive } as NonNullable<AccessInput["relayPeer"]> })).toBe(true);
   });
   it("is never an open-LAN visitor (nothing paired), a Portal visitor, or a device that only watches", () => {
     expect(owner({ loopback: false })).toBe(false);
     expect(owner({ loopback: false, device: { ...drive, role: "watch" }, gated: true })).toBe(false);
     expect(owner({ portal: { proven: true, user: "guest", auth: "credential", role: "drive" } })).toBe(false);
-    expect(owner({ relayPeer: { ...drive, role: "watch" } as AccessInput["relayPeer"] })).toBe(false);
+    expect(owner({ relayPeer: { ...drive, role: "watch" } as NonNullable<AccessInput["relayPeer"]> })).toBe(false);
   });
 });
 
@@ -45,7 +45,7 @@ describe("the update routes", () => {
   };
   const ask = (pcs: MachineManager, path: string, owner: boolean, headers: Record<string, string> = { "x-herdr-update": "1" }, method = "POST") =>
     handleMachineRequest(new Request(`http://localhost:7317/api/machines/${path}`, { method, headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", ...headers } }),
-      pcs, undefined, undefined, false, undefined, undefined, undefined, undefined, owner);
+      pcs, { readOnly: false, owner });
   for (const path of ["update-all", "00000000-0000-4000-8000-000000000001/update"]) it(`refuses ${path} to anyone but the owner, and without its update header or with a query`, async () => {
     const pcs = manager();
     const refused = await ask(pcs, path, false);

@@ -33,6 +33,9 @@ const REVERSE_SGR_RE = /\x1b\[([\d;:]*)m/g;
 export class AttachReverseVideo {
   private partial = "";
 
+  /** the length of the style a read cut short, held for the rest of it */
+  get cut(): number { return this.partial.length; }
+
   push(data: string): string {
     const text = this.partial ? this.partial + data : data;
     // a style a read cut short waits for the rest of it, as the terminal it goes to would; herdr's longest is far shorter

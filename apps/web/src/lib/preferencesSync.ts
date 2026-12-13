@@ -5,10 +5,13 @@
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { mirrorPalette, SHARED_SETTING_KEYS, type PreferencesChange, type PreferencesPut, type SharedPreferences, type SharedSettingKey } from "../../../../packages/protocol/preferences.ts";
-import { ApiError, fetchPreferences, PreferencesConflictError, savePreferences } from "./api.ts";
+import { ApiError, PreferencesConflictError } from "@ovis/sdk/host";
+import { fetchPreferences, savePreferences } from "./api.ts";
 import { rebasePreferenceList } from "./preferencesList.ts";
 import { DEFAULT_THEME } from "./themes.ts";
-import { sanitizeSettings, sharedSettings, useSettings, type Settings } from "./settings.ts";
+import { sharedSettings, useSettings } from "./settings.ts";
+import type { Settings } from "./settings-model.ts";
+import { sanitizeSettings } from "./settings-sanitize.ts";
 import { currentPaneMutes, setPaneMutes, subscribePaneMutes } from "./paneMutes.ts";
 import { currentSidebarPins, loadSharedPins, saveSharedPins, setSidebarPins, subscribeSidebarPins } from "./sidebarPins.ts";
 import { attachmentTabLabel, currentTabLabels, setTabLabels, subscribeTabLabels } from "./tabLabels.ts";

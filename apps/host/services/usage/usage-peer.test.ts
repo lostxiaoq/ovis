@@ -11,17 +11,17 @@ import { handleRequest, type ServerContext } from "../../routes/dispatch.ts";
 import { createServer } from "../../index.ts";
 import { legacyGrokPlaceKey, UsageService, USAGE_PROVIDERS } from "./usage.ts";
 import type { UsageContext, UsageProvider } from "./usage-read.ts";
+import { PeerUsageSync } from "./usage-peer.ts";
 import {
   MAX_PEER_ACCOUNTS,
   PEER_FAIL_BACKOFF_MS,
   PEER_POLL_MS,
   PEER_TIMEOUT_RETRY_MS,
   PEER_WARMING_RETRY_MS,
-  PeerUsageSync,
   usageAccountHash,
   type PeerSyncReportResult,
   type UsagePeer,
-} from "./usage-peer.ts";
+} from "./usage-peer-records.ts";
 
 const START = Date.parse("2026-10-01T12:00:00.000Z");
 const MINUTE = 60_000;
@@ -67,7 +67,7 @@ function directFetch(targets: Record<string, DirectTarget>) {
     target.onRequest?.(JSON.parse(rawBody) as PeerUsageSyncRequest, rawBody);
     const sync = typeof target.sync === "function" ? target.sync() : target.sync;
     const response = await sync.handleSync(
-      new Request(url, { method: init.method ?? "POST", headers: init.headers, body: rawBody }),
+      new Request(url, { method: init.method ?? "POST", headers: init.headers ?? {}, body: rawBody }),
       {
         senderId: target.senderId,
         isEnabled: target.isEnabled,
@@ -917,12 +917,12 @@ describe("PeerUsageSync", () => {
         now += 4;
         if (url.startsWith(peerConA.endpoint.url)) {
           sentReadings.push({ to: "C", hadReading: req.accounts.some((a) => a.reading !== undefined) });
-          return syncC.handleSync(new Request(url, { method: "POST", headers: init.headers, body: raw }), {
+          return syncC.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
             senderId: "bridge", isEnabled: () => true, report: async () => reportC(), cachedReport: reportC,
           });
         }
         sentReadings.push({ to: "B", hadReading: req.accounts.some((a) => a.reading !== undefined) });
-        return syncB.handleSync(new Request(url, { method: "POST", headers: init.headers, body: raw }), {
+        return syncB.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
           senderId: "bridge", isEnabled: () => true, report: async () => reportB(), cachedReport: reportB,
         });
       },
@@ -938,7 +938,7 @@ describe("PeerUsageSync", () => {
         const req = JSON.parse(raw) as PeerUsageSyncRequest;
         now += 4;
         sentReadings.push({ to: "A", hadReading: req.accounts.some((a) => a.reading !== undefined) });
-        return syncA.handleSync(new Request(url, { method: "POST", headers: init.headers, body: raw }), {
+        return syncA.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
           senderId: "bridge", isEnabled: () => true, report: async () => reportA(), cachedReport: reportA,
         });
       },
@@ -992,7 +992,7 @@ describe("PeerUsageSync", () => {
         const req = JSON.parse(raw) as PeerUsageSyncRequest;
         deliveredReadings.push(req.accounts.some((a) => a.reading !== undefined));
         if (peerStatus !== 200) return new Response(null, { status: peerStatus });
-        return peerSync.handleSync(new Request(url, { method: "POST", headers: init.headers, body: raw }), {
+        return peerSync.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
           senderId: "bridge", isEnabled: () => true, report: async () => reportB(), cachedReport: reportB,
         });
       },
@@ -2152,7 +2152,8 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     })).status).toBe(403);
 
     // 5. Account-joined relay row (phone or openAccountPc window tunnel): read-only pull OK (can_publish: false), push REFUSED 403
-    const { fixture, device, serverId } = await createListedPc((close) => closes.push(close));
+    // the stand-in usage, as every other server here: the real one reads this machine's own sign-ins
+    const { fixture, device, serverId } = await createListedPc((close) => closes.push(close), undefined, undefined, { usage: fakeUsage(20, now - 10 * MINUTE) });
     fixture.app.context.services.preferences.set({ settings: { showUsage: true } });
     const listedCtx: ServerContext = {
       ...fixture.app.context,

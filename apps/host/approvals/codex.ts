@@ -12,7 +12,9 @@
  * also brings back any request already waiting). Codex sends an approval to every subscribed client, the TUI draws its
  * own dialog for it, and whichever answers first wins: the server tells both with `serverRequest/resolved`, which
  * releases the card's held request, and a later answer is ignored (measured on 0.169.0, 0.171.0, 0.172.0 and 0.173.0; on 0.174.0
- * the request, Ovis's answer from its card with the TUI on the server, and `serverRequest/resolved`). The held request
+ * the request, Ovis's answer from its card with the TUI on the server, and `serverRequest/resolved`; on 0.175.0, 0.176.1 and
+ * 0.177.3 the request reached both the TUI's dialog and Ovis, Ovis's answer ended the turn, and `serverRequest/resolved`
+ * came). The held request
  * goes through the approval hub (hub.ts `hold`): its card is the dialog the screen reader finds (dialogs/codex.ts),
  * with the command as Codex runs it, its `/bin/bash -lc` taken off, where the screen may have cut or wrapped it.
  * A turn's end comes from `turn/completed` (servedTurnEnd; ServedTurn for the chat queue), a subagent's aside. What the
@@ -23,379 +25,67 @@
  * the launcher does not know, a server that does not come up (the launcher then starts plain `codex`), a connection
  * that fails or ends, and a request this file does not take.
  */
-import { createHash } from "node:crypto";
-import { lstatSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { meetsMinVersion, parseVersion } from "../../../packages/protocol/agent-catalog.ts";
-import { terminalWire } from "../../../packages/protocol/agent-descriptions.ts";
+import { watch, type FSWatcher } from "node:fs";
 import type { PaneContext } from "../../../packages/protocol/protocol.ts";
-import { codexArgsAt } from "../agents/codex/codex-executable.ts";
-import { shellCommandLine } from "../agents/common/shell-agent.ts";
+import { VIEW_CHOICE, parseViewerMessage, publishChoice, validViewerId, viewerSelection, type ViewerChoice } from "./codex-selection.ts";
 import { askOf, tokenContext, type CodexAsk, type ServedStatus, type ServedThreadSettings } from "./codex-status.ts";
 import { modelPage, type CodexModel } from "./codex-models.ts";
 import type { PaneModelState } from "../../../packages/protocol/pane-model.ts";
-import type { ApprovalDecision, ApprovalHub, ApprovalRequest, ApprovalSource } from "./hub.ts";
+import type { ApprovalHub } from "./hub.ts";
 import { publishConversationDelta } from "../agents/common/conversation-delta.ts";
+import { APPROVAL_METHODS, codexAnswer, codexCard, COMMAND_MS, COMPLETED_KEPT, isObject, MODEL_PAGES, runsTurn, SOURCE, supportsCodexServer, tellOutside, text, type FileChange, type Json, type ServedTurn, type ThreadBinding, type TurnEnd } from "./codex-server-wire.ts";
+import type { CodexServers } from "./codex-servers.ts";
+import { socketHandler } from "../platform/socket-handler.ts";
 
-/** The Codex versions measured with a TUI on its own server: its description's `tested.sdk` (shared/agents/codex.json). */
-const MEASURED = terminalWire("codex")!.tested.sdk!;
-
-/**
- * Whether `version` is one measured, read as the server's `initialize` names it (its first dotted number): a suffix such
- * as `-alpha.1` or `+vendor` neither lets a version through at launch that the server's own answer then refuses, nor
- * keeps one out.
- */
-export function supportsCodexServer(version: string): boolean {
-  const numeric = parseVersion(version);
-  return numeric !== null && meetsMinVersion(numeric, MEASURED.from) && !meetsMinVersion(numeric, MEASURED.below);
-}
-
-const toldOutside = new Set<string>();
-
-/** Says once per version, in the server's log, that a Codex not measured runs as before, on the screen reader. */
-function tellOutside(version: string): void {
-  if (toldOutside.has(version)) return;
-  toldOutside.add(version);
-  console.warn(`codex server: Codex ${version} is outside the versions measured (${MEASURED.from} and later, below ${MEASURED.below}); its approvals and turn ends are read from the screen`);
-}
-
-/** How long the server may take to come up before Ovis stops waiting for it (the launcher waits 8 s). */
-const CONNECT_MS = 30_000;
-/** How long a command sent as data waits for the server's answer before it counts as unknown. */
-const COMMAND_MS = 5_000;
-/** How often a socket that is there but not yet up is looked at again. */
-const SOCKET_LOOK_MS = 50;
-/** How many ended turns of a pane's own thread are remembered, for a turn/start answered after its turn was over. */
-const COMPLETED_KEPT = 32;
-/** The most pages of `model/list` read (0.171.0 answers its whole list in one). */
-const MODEL_PAGES = 8;
-const SOCKET_NAME = "codex.sock";
-const LAUNCH_PREFIX = "ovis-codex-";
-/** A path a `unix://` address and a `ws+unix://` URL both take as it is, and under the shortest limit on one. */
-const PLAIN_PATH = /^[A-Za-z0-9._/-]{1,100}$/;
-
-type Json = Record<string, unknown>;
-const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
-const text = (value: unknown): string | null => typeof value === "string" && value.trim() !== "" ? value : null;
-
-/**
- * The words of a POSIX shell line, as `sh` splits them (quotes, backslashes, white space), or null for one it would read
- * otherwise (an unclosed quote, or anything that would expand).
- */
-function shellWords(line: string): string[] | null {
-  const words: string[] = [];
-  let word: string | null = null;
-  for (let at = 0; at < line.length; at++) {
-    const char = line[at]!;
-    if (char === "'") {
-      const end = line.indexOf("'", at + 1);
-      if (end < 0) return null;
-      word = (word ?? "") + line.slice(at + 1, end);
-      at = end;
-    } else if (char === '"') {
-      let inner = "";
-      for (at++; at < line.length && line[at] !== '"'; at++) {
-        if (line[at] === "\\" && line[at + 1] === "\n") at++;
-        else if (line[at] === "\\" && at + 1 < line.length && '$`"\\'.includes(line[at + 1]!)) inner += line[++at];
-        else if (line[at] === "$" || line[at] === "`") return null;
-        else inner += line[at];
+/** The private TUI's own requests distinguish an idle /resume from the
+ * observer's subscriptions. Keep only the pending RPC id and the last choice. */
+export function createViewerSelection(dir: string) {
+  let pending: { request: string | number; resume?: string; fresh: boolean } | null = null;
+  let current: string | null = null;
+  const publish = (choice: ViewerChoice | null) => {
+    current = choice?.threadId ?? null;
+    publishChoice(dir, choice);
+  };
+  return {
+    request(text: string) {
+      const packet = parseViewerMessage(text);
+      const method = packet?.["method"];
+      const request = packet?.["id"];
+      if (typeof request !== "number" && typeof request !== "string") return;
+      const params = packet?.["params"];
+      if (!isObject(params)) return;
+      if (method === "thread/unsubscribe" && current && params["threadId"] === current) {
+        publish(null);
+        return;
       }
-      if (at >= line.length) return null;
-      word = (word ?? "") + inner;
-    } else if (char === "\\") {
-      if (at + 1 >= line.length) return null;
-      if (line[at + 1] === "\n") at++;
-      else word = (word ?? "") + line[++at];
-    } else if (char === " " || char === "\t" || char === "\n") {
-      if (word !== null) words.push(word);
-      word = null;
-    } else if (/[$`;&|<>(){}*?[\]~#]/.test(char)) {
-      return null;
-    } else {
-      word = (word ?? "") + char;
-    }
-  }
-  if (word !== null) words.push(word);
-  return words;
+      if (method !== "thread/start" && method !== "thread/resume" && method !== "thread/fork") return;
+      if (params["ephemeral"] === true || (params["threadSource"] != null && params["threadSource"] !== "user")) return;
+      const resume = params["threadId"];
+      pending = { request, fresh: method === "thread/start", ...(method === "thread/resume" && validViewerId(resume) ? { resume } : {}) };
+      publish(null);
+    },
+    response(text: string) {
+      if (!pending) return;
+      const packet = parseViewerMessage(text);
+      if (!packet || packet["method"] !== undefined || packet["id"] !== pending.request) return;
+      const which = pending;
+      pending = null;
+      const result = packet["result"];
+      const thread = isObject(result) ? result["thread"] : null;
+      if (packet["error"] || !isObject(thread) || thread["ephemeral"] === true || thread["parentThreadId"] != null) return;
+      const threadId = thread["id"];
+      if (!validViewerId(threadId) || (which.resume && which.resume !== threadId)) return;
+      publish({ threadId, selection: crypto.randomUUID(), fresh: which.fresh });
+    },
+    close() {
+      pending = null;
+      publish(null);
+    },
+  };
 }
-
-const SHELL = /^(?:\/(?:usr\/)?bin\/)?(?:bash|zsh|sh)$/;
-
-/** The script a `/bin/bash -lc '<script>'` command runs, as the shell gets it; any other command as it is. */
-export function shellScript(command: string): string {
-  const words = shellWords(command);
-  return words !== null && words.length === 3 && SHELL.test(words[0]!) && (words[1] === "-lc" || words[1] === "-c") ? words[2]! : command;
-}
-
-const APPROVAL_METHODS = new Set([
-  "item/commandExecution/requestApproval",
-  "item/fileChange/requestApproval",
-  "item/permissions/requestApproval",
-]);
-
-/** A file change Codex announced (item/started), for the card of its approval. */
-export interface FileChange { path: string; kind: string; diff: string; movePath?: string }
-
-/** The permissions spelled out, one line each (none for an empty profile), or null for any the card could not spell out. */
-const permissionLines = (permissions: unknown): string[] | null => {
-  if (!isObject(permissions)) return null;
-  const lines: string[] = [];
-  const network = permissions["network"];
-  if (isObject(network) && network["enabled"] === true) lines.push("network: on");
-  const files = permissions["fileSystem"];
-  if (isObject(files)) {
-    for (const access of ["read", "write"] as const) {
-      const paths = files[access];
-      if (Array.isArray(paths) && paths.every((path) => typeof path === "string") && paths.length) lines.push(`${access}: ${paths.join(", ")}`);
-    }
-    if (Array.isArray(files["entries"]) && files["entries"].length) return null;
-  }
-  return lines;
-};
-
-/**
- * The card of an approval Codex asks (`method` and its params), or null for one Ovis leaves to the TUI's own dialog and
- * the screen reader: a command of another kind than a plain one (writing to a running command's input, a network
- * approval), a file change whose edits were not announced, and permissions it cannot spell out. An MCP server's
- * elicitation is no approval here: Codex's TUI draws it as a form of its own, which stays the TUI's.
- */
-export function codexCard(method: string, params: unknown, changes?: ReadonlyMap<string, FileChange[]>): ApprovalRequest | null {
-  if (!isObject(params)) return null;
-  const reason = text(params["reason"]);
-  switch (method) {
-    case "item/commandExecution/requestApproval": {
-      const command = text(params["command"]);
-      if (command === null || (params["kind"] !== undefined && params["kind"] !== "command") || params["networkApprovalContext"] != null) return null;
-      const extra = params["additionalPermissions"] == null ? [] : permissionLines(params["additionalPermissions"]);
-      // permissions the card cannot spell out are the terminal's to show
-      if (extra === null) return null;
-      const where = [
-        ...(typeof params["cwd"] === "string" ? [`in ${params["cwd"]}`] : []),
-        ...(typeof params["environmentId"] === "string" && params["environmentId"] !== "local" ? [`environment: ${params["environmentId"]}`] : []),
-        ...extra.map((line) => `with ${line}`),
-      ];
-      const description = [reason, ...where].filter((line): line is string => line !== null).join("\n");
-      return { command: shellScript(command), description: description === "" ? null : description, dialog: "command" };
-    }
-    case "item/fileChange/requestApproval": {
-      const edits = typeof params["itemId"] === "string" ? changes?.get(params["itemId"]) : undefined;
-      if (edits === undefined || edits.length === 0) return null;
-      return { command: edits.map((edit) => `${edit.kind} ${edit.path}${edit.movePath === undefined ? "" : ` -> ${edit.movePath}`}\n${edit.diff}`.trimEnd()).join("\n"), description: reason, dialog: "edit" };
-    }
-    case "item/permissions/requestApproval": {
-      const lines = permissionLines(params["permissions"]);
-      return lines === null || lines.length === 0 ? null : { command: lines.join("\n"), description: reason, dialog: "grant" };
-    }
-    default:
-      return null;
-  }
-}
-
-/** What Codex takes as the answer to `method` for a card's decision, as its TUI answers: No stops the turn (cancel). */
-export function codexAnswer(method: string, params: unknown, decision: ApprovalDecision): Json | null {
-  const input = isObject(params) ? params : {};
-  switch (method) {
-    case "item/commandExecution/requestApproval":
-    case "item/fileChange/requestApproval": {
-      if (decision === "allow") return { decision: "accept" };
-      const offered = Array.isArray(input["availableDecisions"]) ? input["availableDecisions"] : null;
-      return { decision: offered === null || offered.includes("cancel") || !offered.includes("decline") ? "cancel" : "decline" };
-    }
-    case "item/permissions/requestApproval": {
-      const asked = isObject(input["permissions"]) ? input["permissions"] : {};
-      const granted = Object.fromEntries(Object.entries(asked).filter(([, value]) => value !== null));
-      return { permissions: decision === "allow" ? granted : {}, scope: "turn" };
-    }
-    default:
-      return null;
-  }
-}
-
-/**
- * Yes allows once (for a grant, `Yes, grant these permissions for this turn`, the answer codexAnswer sends), No stops
- * the turn; any other option (don't ask again, a grant for the session or with strict auto review) goes to the TUI's
- * dialog as its keys. The labels are Codex 0.171.0's.
- */
-export function codexDecision(label: string): ApprovalDecision | null {
-  return /^Yes, proceed\b/.test(label) || /^Yes, grant these permissions for this turn\b/.test(label) ? "allow" : /^No\b/.test(label) ? "deny" : null;
-}
-
-const SOURCE: ApprovalSource = { kind: "codex", decision: codexDecision };
-
-/** The flags the server takes as they are; the TUI gets them too. */
-const SHARED_FLAGS = new Set(["-c", "--config", "--enable", "--disable"]);
-/** The TUI's own flags that take a value. */
-const TUI_FLAGS = new Set(["-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval"]);
-
-/**
- * A Codex launch's arguments split for its server and its TUI, or null for arguments the launcher does not know (a
- * subcommand, a flag it has not seen, an address of its own): that launch runs as before.
- */
-export function serverArgs(args: readonly string[]): { server: string[]; tui: string[] } | null {
-  const server: string[] = [];
-  for (let at = 0; at < args.length; at++) {
-    const arg = args[at]!;
-    if (arg === "--") break;
-    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
-    if (!SHARED_FLAGS.has(flag) && !TUI_FLAGS.has(flag)) return null;
-    const value = inline ?? args[++at];
-    if (value === undefined) return null;
-    if (SHARED_FLAGS.has(flag)) server.push(flag, value);
-  }
-  return { server, tui: [...args] };
-}
-
-/** What `codex resume` picks a session by, besides its id. */
-const RESUME_PICKS = new Set(["--last", "--all", "--include-non-interactive"]);
-const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * The command that brings a running Codex TUI back on `thread`: `codex resume [flags] <thread>`, its flags the ones
- * `codex resume` takes as the launch gave them (0.171.0's `codex resume --help`). Its server address goes: that server
- * ends with the terminal, and the plain TUI is what the launcher falls back to too. A prompt after `--` was the first
- * message, sent once. Null for arguments read any other way (a subcommand, a flag not known here), which then resume
- * as before: not at all.
- */
-export function codexResumeArgv(argv: readonly string[], thread: string): string[] | null {
-  const at = codexArgsAt(argv);
-  if (at === null || !THREAD_ID.test(thread)) return null;
-  // a Codex resumed before: what it picked (an id, `--last`) and a prompt with it go, `thread` is what it shows now
-  const resumed = argv[at] === "resume";
-  const args = argv.slice(resumed ? at + 1 : at);
-  const kept: string[] = [];
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg === "--") break;
-    if (resumed && (!arg.startsWith("-") || RESUME_PICKS.has(arg))) continue;
-    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
-    if (flag === "--remote") { if (inline === undefined) index++; continue; }
-    if (!SHARED_FLAGS.has(flag) && !TUI_FLAGS.has(flag)) return null;
-    const value = inline ?? args[++index];
-    if (value === undefined) return null;
-    kept.push(flag, value);
-  }
-  return ["codex", "resume", ...kept, thread.toLowerCase()];
-}
-
-/** The launcher the pane runs: the server, then the real TUI on it, or plain `codex` when the server does not come up. */
-export function launcherScript(dir: string, server: readonly string[], tui: readonly string[], plain: readonly string[]): string {
-  const words = (args: readonly string[]) => args.length ? ` ${shellCommandLine("posix", args[0]!, args.slice(1))}` : "";
-  return [
-    "#!/bin/sh",
-    "# Written by Ovis for one Codex launch (server/approvals/codex.ts); removed with its folder when Codex ends.",
-    `dir=${shellCommandLine("posix", dir, [])}`,
-    `socket="$dir/${SOCKET_NAME}"`,
-    "server=",
-    'stop() { if [ -n "$server" ]; then kill "$server" 2>/dev/null; server=; fi; rm -rf "$dir"; }',
-    "trap stop EXIT",
-    "trap 'stop; exit 129' HUP",
-    "trap 'stop; exit 143' TERM",
-    // job control: the server in a process group of its own, the TUI in front of the terminal alone
-    "set -m",
-    `codex${words(["app-server", ...server])} --listen "unix://$socket" </dev/null >/dev/null 2>&1 &`,
-    "server=$!",
-    "tries=0",
-    'while [ ! -S "$socket" ] && kill -0 "$server" 2>/dev/null && [ "$tries" -lt 160 ]; do sleep 0.05; tries=$((tries + 1)); done',
-    'if [ ! -S "$socket" ]; then',
-    "  stop",
-    "  trap - EXIT HUP TERM",
-    `  exec codex${words(plain)}`,
-    "fi",
-    `codex --remote "unix://$socket"${words(tui)}`,
-    "",
-  ].join("\n");
-}
-
-/**
- * Whether `path` is the server's socket, of this account: the socket itself (0.169), or as 0.171 makes it, a link to
- * `<dir>/<sha256 of path>` in a folder of this account only (Codex's own rendezvous, as for its daemon: codex-daemon.ts).
- */
-export function serverSocket(path: string): boolean {
-  const uid = process.getuid?.();
-  try {
-    let entry = lstatSync(path);
-    if (entry.isSymbolicLink()) {
-      const target = resolve(dirname(path), readlinkSync(path));
-      const folder = lstatSync(dirname(target));
-      if (!folder.isDirectory() || folder.uid !== uid || (folder.mode & 0o777) !== 0o700) return false;
-      if (basename(target) !== createHash("sha256").update(path).digest("hex")) return false;
-      entry = lstatSync(target);
-    }
-    return entry.isSocket() && entry.uid === uid;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether only `uid` can rename what is in the last of `folders`, each given from the root down with its owner and
- * mode. Each is that account's or root's. One another account can reach (every folder above it lets others pass) and
- * write in, by its group or by all, must be sticky (as /tmp), where only an entry's owner may rename it; whose group
- * it is does not matter, as another account may share it.
- */
-export function privateChain(folders: readonly { uid: number; mode: number }[], uid: number | undefined): boolean {
-  let reachable = true;
-  for (const entry of folders) {
-    if (entry.uid !== uid && entry.uid !== 0) return false;
-    if (reachable && (entry.mode & 0o022) !== 0 && (entry.mode & 0o1000) === 0) return false;
-    reachable &&= (entry.mode & 0o011) !== 0;
-  }
-  return true;
-}
-
-/**
- * Whether `dir` is a folder Ovis wrote for one Codex launch (CodexServers.launch): its name, this account's alone, with
- * the launcher in it. It outlives an Ovis restart while that launch's Codex runs; the launcher removes it when it ends.
- */
-export function launchFolder(dir: string): boolean {
-  const uid = process.getuid?.();
-  try {
-    const folder = lstatSync(dir);
-    const program = lstatSync(join(dir, "launch"));
-    return basename(dir).startsWith(LAUNCH_PREFIX) && folder.isDirectory() && folder.uid === uid && (folder.mode & 0o777) === 0o700
-      && program.isFile() && program.uid === uid;
-  } catch {
-    return false;
-  }
-}
-
-/** `folder` as the kernel resolves it, when only this account can rename what is in it (privateChain), else null. */
-export function privateFolder(folder: string): string | null {
-  try {
-    const resolved = realpathSync(folder);
-    const up: string[] = [];
-    for (let at = resolved; ; at = dirname(at)) {
-      up.unshift(at);
-      if (at === dirname(at)) break;
-    }
-    return privateChain(up.map((at) => statSync(at)), process.getuid?.()) ? resolved : null;
-  } catch {
-    return null;
-  }
-}
-
-type TurnEnd = "running" | "answered" | "failed";
-
-interface ThreadBinding { readonly threadId: string }
-
-/**
- * A turn of the pane's own thread a chat message met (Connection.startTurn). `started`: Codex took the message as this
- * turn. `running`: nothing went, as the thread runs this turn. `over`: true once the server said the turn ended, however
- * it ended; false once the server can no longer tell (the connection ended, or the pane runs another thread).
- */
-export interface ServedTurn { readonly turn: "started" | "running"; readonly over: Promise<boolean> }
-
-/**
- * Whether a thread runs a turn, as its status says: null for one that says neither. A turn that failed leaves
- * `systemError` until its own turn/completed (measured on 0.171.0, codex-app-server-turn-ends-0.171.0.json).
- */
-const runsTurn = (status: unknown): boolean | null =>
-  !isObject(status) ? null : status["type"] === "active" ? true : status["type"] === "idle" ? false : null;
-
 
 /** Ovis's connection to one pane's Codex server. */
-class Connection {
+export class Connection {
   private readonly socket: WebSocket;
   private next = 1;
   private readonly calls = new Map<number, (message: Json) => void>();
@@ -418,10 +108,58 @@ class Connection {
   turn: TurnEnd | null = null;
   /**
    * The pane's own thread: the one Ovis bound to its chat, or the last main thread Codex started
-   * or ran a turn in. `sure` excludes a guess from the threads loaded when Ovis connected.
+   * or ran a turn in. A thread guessed from the initial loaded list has no writable selection.
    */
   private thread: string | null = null;
-  private sure = false;
+  private selected: CodexSelection | null = null;
+  private viewer: { dir: string; choice: ViewerChoice | null; watch: FSWatcher } | undefined;
+
+  selection(): CodexSelection | null {
+    if (this.viewer) {
+      const live = viewerSelection(this.viewer.dir);
+      if (!live || live.selection !== this.viewer.choice?.selection || live.threadId !== this.thread) return null;
+    }
+    return !this.ready || this.closed || this.following || this.thread === null || this.subagents.has(this.thread)
+      ? null : this.selected;
+  }
+
+  trackViewer(dir: string): void {
+    if (this.closed || this.viewer) return;
+    try {
+      const watcher = watch(dir, (_event, name) => {
+        if (name === VIEW_CHOICE || name === null) this.readViewer();
+      });
+      watcher.on("error", () => this.close());
+      this.viewer = { dir, choice: null, watch: watcher };
+      this.readViewer();
+    } catch { this.close(); }
+  }
+
+  private readViewer(): void {
+    if (!this.viewer || !this.ready || this.closed) return;
+    const choice = viewerSelection(this.viewer.dir);
+    if (choice?.selection === this.viewer.choice?.selection) return;
+    this.viewer.choice = choice;
+    this.following = null;
+    this.retireRequests();
+    this.selected = null;
+    this.thread = null;
+    this.fresh = null;
+    if (!choice) {
+      this.tellTurnEnds(false);
+      publishConversationDelta(this.paneId, { reset: true });
+      changed(this.paneId);
+      return;
+    }
+    this.own(choice.threadId, true);
+    if (choice.fresh) {
+      this.fresh = choice.threadId;
+      this.threadRuns(false);
+    }
+    this.subscribed.delete(choice.threadId);
+    this.resumed.delete(choice.threadId);
+    void this.subscribe(choice.threadId).catch(() => this.close());
+  }
   /** The turn the pane's own thread runs or ran last. */
   private turnId: string | null = null;
   private toldFailedTurn: string | null = null;
@@ -449,10 +187,11 @@ class Connection {
   constructor(path: string, private paneId: string, private readonly hub: ApprovalHub, private readonly onClose: () => void,
     private readonly done: Done[] = []) {
     this.socket = new WebSocket(`ws+unix://${path}:/`);
-    this.socket.onopen = () => void this.start();
-    this.socket.onmessage = (event) => this.receive(String(event.data));
-    this.socket.onclose = () => this.end();
-    this.socket.onerror = () => this.end();
+    const failed = () => this.close();
+    this.socket.onopen = socketHandler(() => this.start(), failed);
+    this.socket.onmessage = socketHandler((event: MessageEvent) => this.receive(String(event.data)), failed);
+    this.socket.onclose = socketHandler(() => this.end(), failed);
+    this.socket.onerror = socketHandler(() => this.end(), failed);
   }
 
   private call(method: string, params: Json): Promise<Json> {
@@ -471,7 +210,8 @@ class Connection {
    * `mayWrite` saying no right before the request), `unknown` when it went and no answer came in time.
    */
   async plan(threadId: string, mayWrite: () => boolean): Promise<"unsent" | "applied" | "unknown"> {
-    const ready = (): boolean => !this.closed && this.thread === threadId && this.runs === false && this.model !== null;
+    const selected = this.selection();
+    const ready = (): boolean => selected?.threadId === threadId && this.selection() === selected && this.runs === false && this.model !== null;
     if (!ready()) return "unsent";
     const [modes, config] = await Promise.all([this.within("collaborationMode/list", {}), this.within("config/read", {})]);
     const plan = modes !== "unknown" && isObject(modes["result"]) && Array.isArray(modes["result"]["data"])
@@ -483,7 +223,7 @@ class Connection {
     // the TUI loads another without telling Ovis which one it shows)
     const loaded = await this.within("thread/loaded/list", {});
     const ids = loaded !== "unknown" && isObject(loaded["result"]) && Array.isArray(loaded["result"]["data"]) ? loaded["result"]["data"] : null;
-    const alone = ids !== null && ids.includes(threadId) && ids.every((id) => id === threadId || (typeof id === "string" && this.subagents.has(id)));
+    const alone = this.loadedForViewer(ids, threadId);
     // read again after the lookups: the thread, its state or its model may have moved meanwhile
     if (!alone || !ready() || !mayWrite()) return "unsent";
     const configured = text(settings["plan_mode_reasoning_effort"]);
@@ -494,9 +234,10 @@ class Connection {
     return answer["error"] === undefined ? "applied" : "unsent";
   }
 
-  /** The models the server offers (codex-models.ts), asked once per connection; null when it did not answer them all. */
-  private models(): Promise<CodexModel[] | null> {
-    this.modelList ??= (async () => {
+  /** Share ordinary reads. A pick must still be offered after the pane's write gate admits it. */
+  private models(refresh: boolean): Promise<CodexModel[] | null> {
+    if (!refresh && this.modelList) return this.modelList;
+    const listing = (async () => {
       const models: CodexModel[] = [];
       let cursor: string | null = null;
       for (let page = 0; page < MODEL_PAGES; page++) {
@@ -508,22 +249,27 @@ class Connection {
         cursor = read.next;
       }
       return null;
-    })().then((models) => { if (models === null) this.modelList = null; return models; });
-    return this.modelList;
+    })();
+    this.modelList = listing;
+    void listing.then(models => {
+      if (models === null && this.modelList === listing) this.modelList = null;
+    });
+    return listing;
   }
 
   /**
    * The pane's own thread's model and effort as `thread/read` says them now, taken into its settings. A client the
-   * thread does not count as a subscriber hears no `thread/settings/updated`: on 0.171.0 a thread with no turn yet has no
+   * thread does not count as a subscriber hears no `thread/settings/updated`: on 0.171.0 and 0.177.3 a thread with no turn yet has no
    * rollout and refuses Ovis's thread/resume, so a change made from Ovis or from the TUI's /model reaches Ovis this way
    * only. Plan mode, which thread/read does not name, stays as last told. Nothing changes where the read fails, nor
    * where settings Codex told while the read was out are newer than its reply (as subscribe keeps them).
    */
   private async readSettings(threadId: string): Promise<void> {
     const before = this.settings;
+    const selected = this.selected;
     const read = await this.within("thread/read", { threadId, includeTurns: false });
     const thread = read !== "unknown" && isObject(read["result"]) && isObject(read["result"]["thread"]) ? read["result"]["thread"] : null;
-    if (thread === null || thread["id"] !== threadId || this.thread !== threadId || this.settings !== before) return;
+    if (thread === null || thread["id"] !== threadId || this.thread !== threadId || this.settings !== before || selected !== this.selected) return;
     const plan = this.settings?.plan ?? null;
     this.tellSettings({ model: thread["model"], effort: thread["reasoningEffort"], ...(plan === null ? {} : { collaborationMode: { mode: plan ? "plan" : "default" } }) }, "update");
   }
@@ -532,10 +278,11 @@ class Connection {
    * The models the server offers and the ones the pane's own thread runs, read from the server now (readSettings):
    * null before the server named the pane's thread or when it did not list its models.
    */
-  async modelState(): Promise<PaneModelState | null> {
+  async modelState(refresh = false): Promise<PaneModelState | null> {
     if (!this.ready || this.thread === null) return null;
-    const [models] = await Promise.all([this.models(), this.readSettings(this.thread)]);
-    if (models === null || this.closed || this.thread === null) return null;
+    const selected = this.selected;
+    const [models] = await Promise.all([this.models(refresh), this.readSettings(this.thread)]);
+    if (models === null || this.closed || this.thread === null || selected !== this.selected) return null;
     const model = this.settings?.model ?? this.model;
     return {
       via: "codex", models: models.map(({ id, label }) => ({ id, label })),
@@ -546,20 +293,22 @@ class Connection {
 
   /**
    * A model or effort for the next turns of the pane's own thread `threadId`, as the TUI's /model sets it
-   * (`thread/settings/update`, measured on 0.171.0: it answers `{}` and tells its subscribers the new settings). It also
+   * (`thread/settings/update`, measured on 0.171.0 and 0.177.3: it answers `{}` and tells its subscribers the new settings). It also
    * holds for a turn the TUI starts itself. Only while that thread is the pane's and the only one loaded besides
    * subagents (a /resume or /new in the TUI loads another without telling Ovis which one it shows). `applied` once the
    * server took it, with the thread's settings read back after its answer (readSettings), `refused` on its error,
-   * `unsent` when nothing went, `unknown` when it went and no answer came.
+   * `unsent` when nothing went (any of that not known, or `mayWrite` saying no right before the request), `unknown`
+   * when it went and no answer came.
    */
-  async changeSettings(threadId: string, change: { model: string } | { effort: string }): Promise<"applied" | "refused" | "unsent" | "unknown"> {
-    const ready = (): boolean => !this.closed && this.sure && this.thread === threadId;
+  async changeSettings(threadId: string, change: { model: string } | { effort: string }, mayWrite: () => boolean = () => true): Promise<"applied" | "refused" | "unsent" | "unknown"> {
+    const selected = this.selection();
+    const ready = (): boolean => selected?.threadId === threadId && this.selection() === selected;
     if (!ready()) return "unsent";
     const loaded = await this.within("thread/loaded/list", {});
     // a list with more pages may hold another main thread: only a whole list shows the thread alone
     const ids = loaded !== "unknown" && isObject(loaded["result"]) && loaded["result"]["nextCursor"] == null && Array.isArray(loaded["result"]["data"]) ? loaded["result"]["data"] : null;
-    const alone = ids !== null && ids.includes(threadId) && ids.every((id) => id === threadId || (typeof id === "string" && this.subagents.has(id)));
-    if (!alone || !ready()) return "unsent";
+    const alone = this.loadedForViewer(ids, threadId);
+    if (!alone || !ready() || !mayWrite()) return "unsent";
     const answer = await this.within("thread/settings/update", { threadId, ...change });
     if (answer === "unknown") return "unknown";
     if (answer["error"] !== undefined) return "refused";
@@ -584,14 +333,14 @@ class Connection {
   /** Steer only the pane's one loaded thread. The RPC id acknowledges this request, not a TUI echo. */
   async steer(threadId: string, input: string, clientId: string, checkPane: () => Promise<void>, writing: () => void): Promise<"accepted" | "unsent" | "changed" | "unknown"> {
     const turn = this.turnId;
-    const ready = () => !this.closed && this.sure && this.thread === threadId && turn !== null && turn === this.turnId
+    const selected = this.selection();
+    const ready = () => selected?.threadId === threadId && this.selection() === selected && turn !== null && turn === this.turnId
       && this.turn === "running" && this.runs !== false && this.waitsOnNone() && this.held.size === 0;
     if (!ready()) return "unsent";
     await checkPane();
     const loaded = await this.within("thread/loaded/list", {});
     const result = loaded !== "unknown" && isObject(loaded["result"]) ? loaded["result"] : null;
-    if (result?.["nextCursor"] !== null || !Array.isArray(result["data"]) || !result["data"].includes(threadId)
-      || !result["data"].every((id) => id === threadId || (typeof id === "string" && this.subagents.has(id)))
+    if (result?.["nextCursor"] !== null || !Array.isArray(result["data"]) || !this.loadedForViewer(result["data"], threadId)
       || this.thread !== threadId || this.closed) return "changed";
     if (!ready()) return "unsent";
     writing();
@@ -610,7 +359,8 @@ class Connection {
    * answer in time, or an error, which does not say the input was not taken.
    */
   async startTurn(threadId: string, input: string, clientId: string, mayWrite: () => boolean): Promise<"unsent" | "unknown" | ServedTurn> {
-    const own = (): boolean => !this.closed && this.sure && this.thread === threadId;
+    const selected = this.selection();
+    const own = (): boolean => selected?.threadId === threadId && this.selection() === selected;
     const quiet = (): boolean => this.waitsOnNone() || (this.fresh === threadId && this.questions().length === 0);
     const ready = (): boolean => own() && this.runs === false && quiet() && this.held.size === 0;
     const taken = (): ServedTurn | "unsent" => (own() ? this.running() : null) ?? "unsent";
@@ -619,8 +369,7 @@ class Connection {
     if (!own()) return "unsent";
     const loaded = await this.within("thread/loaded/list", {});
     const result = loaded !== "unknown" && isObject(loaded["result"]) ? loaded["result"] : null;
-    const alone = result?.["nextCursor"] === null && Array.isArray(result["data"]) && result["data"].includes(threadId)
-      && result["data"].every((id) => id === threadId || (typeof id === "string" && this.subagents.has(id)));
+    const alone = result?.["nextCursor"] === null && Array.isArray(result["data"]) && this.loadedForViewer(result["data"], threadId);
     if (!alone) return "unsent";
     // read again after the lookup: a turn may have started meanwhile
     if (!ready()) return taken();
@@ -632,7 +381,7 @@ class Connection {
     const turn = isObject(reply["result"]) ? reply["result"]["turn"] : null;
     if (!isObject(turn) || typeof turn["id"] !== "string") return "unknown";
     // the connection ended, or the pane came to run another thread, while Codex answered: no end is told here any more
-    if (this.closed || this.thread !== threadId) return { turn: "started", over: Promise.resolve(false) };
+    if (!own()) return { turn: "started", over: Promise.resolve(false) };
     // its end was told before its answer came, or another turn of the thread has started since the request went (the
     // thread ran none then): a thread's turns come one after another, so this one is over
     if (this.completed.includes(turn["id"]) || (this.runningTurn !== null && this.runningTurn !== turn["id"])) return { turn: "started", over: Promise.resolve(true) };
@@ -648,6 +397,14 @@ class Connection {
    */
   private running(): ServedTurn | null {
     return this.runs === true ? { turn: "running", over: this.turnEnd(this.runningTurn) } : null;
+  }
+
+  /** Codex can keep multiple threads loaded after /new and /resume. Only
+   * the TUI's own successful choice can disambiguate those subscriptions. */
+  private loadedForViewer(ids: readonly unknown[] | null, threadId: string): boolean {
+    if (!ids?.includes(threadId) || ids.some(id => typeof id !== "string")) return false;
+    if (this.viewer) return this.selection()?.threadId === threadId;
+    return ids.every(id => id === threadId || (typeof id === "string" && this.subagents.has(id)));
   }
 
   private turnEnd(id: string | null): Promise<boolean> {
@@ -680,10 +437,8 @@ class Connection {
   /**
    * The conversations the server holds for the TUI, as it says now: each loaded thread that is neither a subagent nor
    * one Codex runs aside, with the rollout it writes (null before the server named one) and whether it runs a turn
-   * now. The TUI shows one of them:
-   * the only one, or after a /new or a /resume of a thread still loaded, one Codex does not say which (it announces
-   * no such switch). `unknown` when the server did not answer all of it, or the threads loaded changed while it was
-   * asked. Lookups at the same time share one.
+   * now. With a viewer, only its selected thread is eligible. A changed choice
+   * invalidates the read even if the list of loaded threads stayed the same.
    */
   conversations(): Promise<{ threadId: string; path: string | null; running: boolean }[] | "unknown"> {
     this.asking ??= this.askConversations().finally(() => { this.asking = null; });
@@ -694,6 +449,9 @@ class Connection {
 
   private async askConversations(): Promise<{ threadId: string; path: string | null; running: boolean }[] | "unknown"> {
     if (!this.ready) return "unknown";
+    const viewer = this.viewer;
+    const selected = viewer ? this.selection() : null;
+    if (viewer && !selected) return "unknown";
     const listed = async (): Promise<string[] | null> => {
       const loaded = await this.within("thread/loaded/list", {});
       const result = loaded !== "unknown" && isObject(loaded["result"]) ? loaded["result"] : null;
@@ -701,10 +459,10 @@ class Connection {
       return ids !== null && ids.every((id) => typeof id === "string") ? ids as string[] : null;
     };
     const ids = await listed();
-    if (ids === null) return "unknown";
+    if (ids === null || (selected && !ids.includes(selected.threadId))) return "unknown";
     const threads: { threadId: string; path: string | null; running: boolean }[] = [];
     for (const threadId of ids) {
-      if (this.subagents.has(threadId)) continue;
+      if (this.subagents.has(threadId) || (selected && selected.threadId !== threadId)) continue;
       // read each time: the file a thread writes is the server's to say, not one kept from before
       const read = await this.within("thread/read", { threadId, includeTurns: false });
       const thread = read !== "unknown" && isObject(read["result"]) && isObject(read["result"]["thread"]) ? read["result"]["thread"] : null;
@@ -717,7 +475,8 @@ class Connection {
     }
     // a /new or a /resume while the threads were read: what was read may no longer be what the TUI holds
     const again = await listed();
-    if (this.closed || again === null || again.length !== ids.length || again.some((id, at) => id !== ids[at])) return "unknown";
+    if (this.closed || this.viewer !== viewer || (viewer && this.selection() !== selected)
+      || again === null || again.length !== ids.length || again.some((id, at) => id !== ids[at])) return "unknown";
     return threads;
   }
 
@@ -737,8 +496,9 @@ class Connection {
     this.send({ method: "initialized" });
     const loaded = await this.call("thread/loaded/list", {});
     const ids = isObject(loaded["result"]) && Array.isArray(loaded["result"]["data"]) ? loaded["result"]["data"] : [];
-    for (const id of ids) if (typeof id === "string") void this.subscribe(id);
     this.ready = true;
+    if (this.viewer) return this.readViewer();
+    for (const id of ids) if (typeof id === "string") void this.subscribe(id).catch(() => this.close());
   }
 
   /**
@@ -763,7 +523,7 @@ class Connection {
     const result = answer["result"];
     if (!isObject(result) || !isObject(result["thread"]) || result["thread"]["id"] !== threadId) return;
     const thread = result["thread"];
-    if (following !== undefined && this.following !== following && this.thread !== threadId) return;
+    if (following !== undefined && this.following !== following) return;
     this.started(thread, following !== undefined);
     if (this.thread === threadId) {
       this.threadRuns(runsTurn(thread["status"]));
@@ -781,9 +541,10 @@ class Connection {
    * load an arbitrary saved thread, and refresh its settings even if Ovis once subscribed to it.
    */
   observe(threadId: string): void {
+    if (this.viewer) return;
     if (!this.ready || this.following?.threadId === threadId) return;
     this.following = null;
-    if (this.thread === threadId || this.subagents.has(threadId)) return;
+    if ((this.thread === threadId && this.selected) || this.subagents.has(threadId)) return;
     const following = { threadId };
     this.following = following;
     void this.within("thread/loaded/list", {}).then(async (answer) => {
@@ -820,16 +581,22 @@ class Connection {
     if (typeof thread["id"] !== "string") return;
     if (typeof thread["parentThreadId"] === "string" || thread["ephemeral"] === true) this.subagents.add(thread["id"]);
     else if (announced) this.own(thread["id"], true);
-    else if (this.thread === null || (!this.sure && isObject(thread["status"]) && thread["status"]["type"] === "active")) this.own(thread["id"], false);
+    else if (this.thread === null || (!this.selected && isObject(thread["status"]) && thread["status"]["type"] === "active")) this.own(thread["id"], false);
   }
 
   /** `threadId` is the pane's own thread: what was known of another, its turn's end too, goes. */
   private own(threadId: string, sure: boolean): void {
+    if (this.viewer && this.viewer.choice?.threadId !== threadId) return;
     if (this.subagents.has(threadId)) return;
-    if (this.thread === threadId) { this.sure ||= sure; return; }
+    if (this.thread === threadId && (this.selected || !sure)) return;
     this.following = null;
+    if (this.thread !== null && this.thread !== threadId) this.retireRequests();
+    this.selected = sure ? { threadId, selection: crypto.randomUUID() } : null;
+    if (this.thread === threadId) {
+      changed(this.paneId);
+      return;
+    }
     this.thread = threadId;
-    this.sure = sure;
     this.turn = null;
     this.turnId = null;
     this.toldFailedTurn = null;
@@ -857,6 +624,7 @@ class Connection {
   }
 
   status(): ServedStatus | null {
+    if (this.viewer && this.selection() === null) return null;
     return this.thread === null ? null : {
       threadId: this.thread, context: this.context, model: this.rerouted?.model ?? null,
       ...(this.settings === undefined ? {} : { settings: this.settings }),
@@ -875,7 +643,7 @@ class Connection {
   /** Sends `answers` to question `key` of the pane's own thread, once, while the server still waits on it. */
   answer(key: string, answers: Record<string, { answers: string[] }>): boolean {
     const ask = this.asks.get(key);
-    if (ask === undefined || ask.threadId !== this.thread || this.closed) return false;
+    if (ask === undefined || ask.threadId !== this.selection()?.threadId) return false;
     this.finish(key);
     this.send({ id: JSON.parse(key) as unknown, result: { answers } });
     return true;
@@ -930,7 +698,7 @@ class Connection {
         if (threadId === null || status["type"] !== "active") break;
         if (threadId === this.fresh) this.fresh = null;
         if (this.ownTurn(threadId) && this.turn !== "running") this.turn = "running";
-        void this.subscribe(threadId);
+        void this.subscribe(threadId).catch(() => this.close());
         break;
       }
       case "turn/started": {
@@ -938,6 +706,7 @@ class Connection {
         // a subagent's turn names the parent's turn it runs under as its root (0.171.0)
         if (threadId !== null && typeof turn["rootTurnId"] === "string" && turn["rootTurnId"] !== turn["id"]) this.subagents.add(threadId);
         if (threadId === null || this.subagents.has(threadId)) break;
+        if (this.viewer && this.selection()?.threadId !== threadId) break;
         this.own(threadId, true);
         if (threadId === this.fresh) this.fresh = null;
         const before = this.turnId;
@@ -1068,6 +837,8 @@ class Connection {
    * it was answered; any other request is the TUI's to answer.
    */
   private request(id: unknown, method: string, params: Json): void {
+    const selected = this.selection();
+    if (!selected || selected.threadId !== params["threadId"]) return;
     const key = JSON.stringify(id);
     if (method === "item/tool/requestUserInput") {
       const ask = params["threadId"] === this.thread ? askOf(key, params) : null;
@@ -1080,18 +851,24 @@ class Connection {
     if (card === null) return;
     const release = this.hub.hold(this.paneId, SOURCE, card, (decision) => {
       this.held.delete(key);
-      const result = decision === null ? null : codexAnswer(method, params, decision);
+      const result = decision === null || this.selection() !== selected ? null : codexAnswer(method, params, decision);
       if (result !== null) this.send({ id, result });
     });
     if (release !== null) this.held.set(key, release);
   }
 
-  private end(): void {
-    if (this.closed) return;
-    this.closed = true;
+  private retireRequests(): void {
     for (const release of this.held.values()) release();
     this.held.clear();
     this.asks.clear();
+    this.changes.clear();
+  }
+
+  private end(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.viewer?.watch.close();
+    this.retireRequests();
     this.tellTurnEnds(false);
     publishConversationDelta(this.paneId, { reset: true });
     if (this.thread !== null) changed(this.paneId);
@@ -1113,11 +890,15 @@ class Connection {
 const DONE_KEPT = 16;
 const DONE_MS = 10_000;
 
-interface Done { ask: CodexAsk; at: number }
+export interface Done { ask: CodexAsk; at: number }
 
-interface Served { pane: string; dir: string; connection: Connection | null; stopWaiting: () => void; done: Done[] }
+export const instances = new Set<CodexServers>();
 
-const instances = new Set<CodexServers>();
+export interface CodexSelection { readonly threadId: string; readonly selection: string }
+
+export function servedSelection(paneId: string): CodexSelection | null {
+  return servedConnection(paneId)?.selection() ?? null;
+}
 
 /**
  * The last turn's end of the Codex Ovis started on its own server in `paneId`, as the server said (`turn/completed`):
@@ -1224,22 +1005,16 @@ export async function servedTurn(paneId: string, threadId: string, input: string
   return "unsent";
 }
 
-/** The models of the Codex server Ovis started in `paneId` and the ones its thread runs (Connection.modelState); null where there is none. */
-export async function servedModels(paneId: string): Promise<PaneModelState | null> {
+/**
+ * Ovis's open connection to the Codex server it started in `paneId`, or null: what a control binds to, so a request
+ * never goes through a connection to a launch that took the pane's place since.
+ */
+export function servedConnection(paneId: string): Connection | null {
   for (const servers of instances) {
     const connection = servers.connection(paneId);
-    if (connection) return await connection.modelState();
+    if (connection) return connection;
   }
   return null;
-}
-
-/** Sets the model or effort of thread `threadId` through the Codex server Ovis started in `paneId` (Connection.changeSettings). */
-export async function servedModelChange(paneId: string, threadId: string, change: { model: string } | { effort: string }): Promise<"applied" | "refused" | "unsent" | "unknown"> {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return await connection.changeSettings(threadId, change);
-  }
-  return "unsent";
 }
 
 /**
@@ -1270,150 +1045,4 @@ export function onServedStatus(listener: (paneId: string) => void): () => void {
 
 function changed(paneId: string): void {
   for (const listener of listeners) listener(paneId);
-}
-
-/** The Codex servers of the panes Ovis started Codex in, and its connection to each. */
-export class CodexServers {
-  private readonly panes = new Map<string, Served>();
-  private stopped = false;
-
-  constructor(private readonly hub: ApprovalHub, private readonly options: { tmp?: string; connectMs?: number } = {}) {
-    instances.add(this);
-  }
-
-  /**
-   * The launcher `paneId` runs for Codex at `version` with `args`, written for this launch, or null for a launch that
-   * runs as before. Ovis connects to its server as it comes up.
-   */
-  launch(paneId: string, args: readonly string[] | undefined, version: string | null): string | null {
-    this.forget(paneId);
-    if (this.stopped || version === null) return null;
-    if (!supportsCodexServer(version)) {
-      tellOutside(parseVersion(version) ?? version);
-      return null;
-    }
-    const split = serverArgs(args ?? []);
-    if (split === null) return null;
-    // the pane runs the launcher by its path: a folder another account may rename entries in is no place for it. The
-    // folder is made under the very path that was checked, not under a link to it
-    const tmp = privateFolder(this.options.tmp ?? tmpdir());
-    if (tmp === null) return null;
-    let dir: string;
-    try {
-      dir = mkdtempSync(join(tmp, LAUNCH_PREFIX));
-    } catch (error) {
-      console.error(`codex server: ${error instanceof Error ? error.message : String(error)}`);
-      return null;
-    }
-    const socket = join(dir, SOCKET_NAME);
-    const program = join(dir, "launch");
-    try {
-      if (!PLAIN_PATH.test(socket)) throw new Error(`${socket} is not a plain path`);
-      writeFileSync(program, launcherScript(dir, split.server, split.tui, args ?? []), { mode: 0o700 });
-    } catch (error) {
-      console.error(`codex server: ${error instanceof Error ? error.message : String(error)}`);
-      rmSync(dir, { recursive: true, force: true });
-      return null;
-    }
-    const served: Served = { pane: paneId, dir, connection: null, stopWaiting: () => {}, done: [] };
-    this.panes.set(paneId, served);
-    this.await(served, socket);
-    return program;
-  }
-
-  /** Waits for the server's socket in the launch's own folder (serverSocket), then connects to it. */
-  private await(served: Served, socket: string): void {
-    let done = false;
-    let look: ReturnType<typeof setTimeout> | undefined;
-    const finish = (connect: boolean) => {
-      if (done) return;
-      done = true;
-      watcher?.close();
-      clearTimeout(timer);
-      clearTimeout(look);
-      if (connect && this.panes.get(served.pane) === served) served.connection = new Connection(socket, served.pane, this.hub, () => { if (served.connection?.closed) served.connection = null; }, served.done);
-    };
-    // the link can come before the socket it names is up
-    const check = () => {
-      clearTimeout(look);
-      if (serverSocket(socket)) finish(true);
-      else if (!done) look = setTimeout(check, SOCKET_LOOK_MS);
-    };
-    served.stopWaiting = () => finish(false);
-    const timer = setTimeout(() => finish(false), this.options.connectMs ?? CONNECT_MS);
-    let watcher: ReturnType<typeof watch> | undefined;
-    try {
-      watcher = watch(served.dir, (_event, name) => { if (name === SOCKET_NAME) check(); });
-      watcher.on("error", () => finish(false));
-    } catch {
-      return finish(false);
-    }
-  }
-
-  launchedHere(paneId: string): boolean {
-    return this.panes.has(paneId);
-  }
-
-  /** The connection to the server of this launch, where `argv` is its TUI's: not just the launch's reusable pane id. */
-  private launchOf(paneId: string, argv: readonly string[]): Connection | null {
-    const served = this.panes.get(paneId);
-    const connection = served?.connection;
-    if (!served || !connection || connection.closed || !argv.some((arg, i) =>
-      arg === "--remote" && argv[i + 1] === `unix://${join(served.dir, SOCKET_NAME)}`)) return null;
-    return connection;
-  }
-
-  /** The conversations of this launch's server (Connection.conversations), where `argv` is its TUI's; else null. */
-  async conversations(paneId: string, argv: readonly string[]): Promise<{ threadId: string; path: string | null; running: boolean }[] | "unknown" | null> {
-    return await this.launchOf(paneId, argv)?.conversations() ?? null;
-  }
-
-  /** A call bound to this launch, not just its reusable pane id. */
-  steerTarget(paneId: string, argv: readonly string[]) {
-    const connection = this.launchOf(paneId, argv);
-    const threadId = connection?.status()?.threadId;
-    if (!connection || !threadId) return null;
-    return { threadId, send: (input: string, clientId: string, checkPane: () => Promise<void>, writing: () => void) => connection.steer(threadId, input, clientId, checkPane, writing) };
-  }
-
-  turnEnd(paneId: string): TurnEnd | null {
-    return this.panes.get(paneId)?.connection?.turn ?? null;
-  }
-
-  answered(paneId: string): readonly Done[] | null {
-    return this.panes.get(paneId)?.done ?? null;
-  }
-
-  connection(paneId: string): Connection | null {
-    const connection = this.panes.get(paneId)?.connection;
-    return connection && !connection.closed ? connection : null;
-  }
-
-  /** `paneId` no longer runs that Codex (it moved, ended or closed, or another agent starts there): its connection goes. */
-  forget(paneId: string): void {
-    const served = this.panes.get(paneId);
-    if (served === undefined) return;
-    this.panes.delete(paneId);
-    served.stopWaiting();
-    served.connection?.close();
-  }
-
-  /**
-   * The launch of `program` never ran: its folder goes, and Ovis stops waiting for its server while `paneId` is still
-   * that launch's (another launch there since is left as it is).
-   */
-  abandon(paneId: string, program: string): void {
-    const dir = dirname(program);
-    if (this.panes.get(paneId)?.dir === dir) this.forget(paneId);
-    // only a folder launch made: its name, in the folder launchers go in
-    if (basename(dir).startsWith(LAUNCH_PREFIX) && privateFolder(this.options.tmp ?? tmpdir()) === dirname(dir)) rmSync(dir, { recursive: true, force: true });
-  }
-
-  forgetPanes(): void { for (const paneId of [...this.panes.keys()]) this.forget(paneId); }
-
-  stop(): void {
-    this.stopped = true;
-    this.forgetPanes();
-    instances.delete(this);
-  }
 }

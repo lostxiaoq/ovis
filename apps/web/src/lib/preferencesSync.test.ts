@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { DEFAULT_SETTINGS, sanitizeSettings, sharedSettings, type Settings } from "./settings.ts";
+import { sharedSettings } from "./settings.ts";
+import { DEFAULT_SETTINGS, type Settings } from "./settings-model.ts";
+import { sanitizeSettings } from "./settings-sanitize.ts";
 import { paneStorageId } from "../../../../packages/protocol/machines.ts";
 import { prunePaneMutes } from "./paneMutes.ts";
 import { preferencesChange, takePreferences, type Baseline, type Local } from "./preferencesSync.ts";
@@ -9,11 +11,11 @@ const local = (settings: Settings, pins: readonly string[], muted: readonly stri
 const light: Settings = { ...DEFAULT_SETTINGS, theme: "light" };
 
 describe("preferences sync", () => {
-  it("ignores removed legacy fields such as agentHarnessTool in remote preferences", () => {
-    const remote = { revision: 0, settings: { agentHarnessTool: { level: "view", depth: 1, harnesses: [] }, theme: "light" } };
+  it("ignores a setting it no longer knows in remote preferences", () => {
+    const remote = { revision: 0, settings: { retiredSetting: { level: "view", depth: 1, harnesses: [] }, theme: "light" } };
     const taken = takePreferences(base(DEFAULT_SETTINGS, null), local(DEFAULT_SETTINGS, []), remote, null);
     expect(taken.patch).toEqual({ theme: "light" });
-    expect("agentHarnessTool" in taken.patch).toBe(false);
+    expect("retiredSetting" in taken.patch).toBe(false);
     expect(preferencesChange(taken.base, local({ ...DEFAULT_SETTINGS, ...taken.patch }, []))).toBeNull();
   });
 

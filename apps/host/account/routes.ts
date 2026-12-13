@@ -7,7 +7,6 @@ import type { ServerContext } from "../routes/dispatch.ts";
 import { isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "../platform/http.ts";
 import { sameOrigin } from "../services/access/machine-security.ts";
 import { refuseBlock } from "./block-receipt.ts";
-import { ACCOUNT_HELD_MAX } from "./holds.ts";
 import { AccountAddError } from "../services/machines/machines.ts";
 import { notePressAsk, pressOnce, waitingForAdd } from "./one-press.ts";
 import { applyAccountRecords, applyLink, type LinkRefusal, type RecordOutcome } from "./records.ts";
@@ -19,6 +18,9 @@ const LINK_STATUS: Record<LinkRefusal, number> = {
   replacement_needs_app: 409,
 };
 
+/** The most held keys an enroll body may name. */
+const ACCOUNT_HELD_MAX = 4096;
+
 /**
  * /api/account/* (docs/account.md, "PC API"): drive access only, directly or through the relay,
  * and the app's own mutation guard for changes.
@@ -28,8 +30,8 @@ export async function handleAccountRequest(request: Request, pathname: string, c
   const fail = (code: string, message: string, status: number) => reply({ error: { code, message } }, status);
   const devices = context.services.devices;
   const peer = context.peer;
-  // a device that waits to link (it paired with a code made for a PC in no account; docs/account.md, "Who may admit
-  // a device") makes two calls here: it reads its own status, and sends its link
+  // a device that waits to link (it paired with a code made for a PC in no account; docs/relay.md, "Who gets
+  // in") makes two calls here: it reads its own status, and sends its link
   const waiting = peer.kind === "relay" && peer.device.provisional === true ? peer.device.id : null;
   // Old joiners (including watching devices) treat a 404 as an empty introduction.
   if (pathname === "/api/account/introduction" && request.method === "GET") {

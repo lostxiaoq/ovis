@@ -65,6 +65,10 @@
     <string name="ssh_fail_no_ovis">Ovis is not installed for this account on %1$s. Install it there, in a terminal on that machine:\n\n%2$s</string>
     <string name="ssh_fail_bridge_only">Ovis itself is not installed for this account on %1$s: only a bridge another PC\'s Ovis started runs there, and it serves that PC alone. Install Ovis there:\n\n%2$s</string>
     <string name="ssh_fail_not_started">Ovis is installed on %1$s but did not start. Start it there, then try again:\n\n%2$s</string>
+    <string name="ssh_fail_registry_unsafe">Ovis did not open %1$s: its bridge registration at %2$s is a link, or other users there could change it, so this phone sent nothing to it. Fix the permissions on %2$s there: owned by you, not writable by group or others, and not a link.</string>
+    <string name="ssh_fail_home_unsafe">Ovis did not open %1$s: its home folder %2$s can be changed by other accounts there, so this phone sent nothing to it. Run this on that PC, then try again:\n\n%3$s</string>
+    <string name="ssh_fail_registry_invalid">Ovis did not open %1$s: its bridge registration at %2$s is not one Ovis can read (too big, unreadable, or naming no session), so this phone sent nothing to it. Remove %2$s there, then try again.</string>
+    <string name="ssh_fail_discovery_incomplete">Ovis did not open %1$s: the PC\'s reply ended early, so the phone did not guess from part of it. Try again. If it keeps happening, the reply may be too long for the phone: the bridge registry there (~/.ovis/bridges) may hold many registrations of bridges that are gone, and removing those helps.</string>
     <string name="ssh_fail_not_ovis">Something answers on that machine\'s Ovis port, but not as Ovis.</string>
     <string name="ssh_fail_install_unsupported">Installing from the phone works on Linux and macOS (x64 or arm64); that machine is %1$s.</string>
     <string name="ssh_fail_install_missing_tool">That machine has no %1$s, which the installer needs. Install it there, then try again:\n\n%2$s</string>

@@ -6,11 +6,17 @@
   "references": [
     {
       "path": "./packages/crypto/vendor/paseo-e2ee"
+    },
+    {
+      "path": "./apps/cli/tsconfig.json"
+    },
+    {
+      "path": "./apps/tui/tsconfig.json"
     }
   ],
   "include": [
     "scripts",
-    "apps/cli",
+    "apps/cli/**/*.test.ts",
     "apps/host/integrations",
     "apps/web/site",
     "apps/mobile/scripts"
@@ -31,7 +37,6 @@
     "scripts/composer-send-demo-regression.ts",
     "scripts/compressed-assets.test.ts",
     "scripts/core-history-scroll-demo-regression.ts",
-    "scripts/csp-violations.ts",
     "scripts/deep-link-demo-regression.ts",
     "scripts/demo-file-preview.ts",
     "scripts/device-security-demo-regression.ts",
@@ -60,9 +65,6 @@
     "scripts/phone-glass-header-demo-regression.ts",
     "scripts/phone-safe-area-demo-regression.ts",
     "scripts/phone-setup.contract.test.ts",
-    "apps/cli/plugin-launch.test.ts",
-    "apps/cli/plugin-link.test.ts",
-    "apps/cli/plugin.test.ts",
     "scripts/portal-regression.ts",
     "scripts/prompt-dock-demo-regression.ts",
     "scripts/push-health-demo-regression.ts",
@@ -97,8 +99,8 @@
     "scripts/ui-access-regression.ts",
     "scripts/ui-contexts-checks.ts",
     "scripts/ui-contexts-layout-regression.ts",
-    "scripts/ui-contexts-regression.ts",
     "scripts/ui-contexts-run.ts",
+    "scripts/ui-contexts-settings-regression.ts",
     "scripts/ui-ime-regression.ts",
     "scripts/ui-regression.ts",
     "scripts/ui-terminal-regression.ts",

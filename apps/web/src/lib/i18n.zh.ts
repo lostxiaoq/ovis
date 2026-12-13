@@ -20,6 +20,7 @@ import { PALETTE_ZH } from "./i18n/palette.zh.ts";
 import { RELAY_ZH } from "./i18n/relay.zh.ts";
 import { DASHBOARD_ZH } from "./i18n/dashboard.zh.ts";
 import { RUNTIME_MOVE_ZH } from "./i18n/runtime-move.zh.ts";
+import { MOVE_SUGGESTION_ZH } from "./i18n/move-suggestion.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
 
 /**
@@ -147,6 +148,7 @@ const BASE: Record<string, string> = {
   "{current} of {total}": "第 {current} 个，共 {total} 个",
   "Recent folders": "最近的文件夹",
   "Dismiss": "关闭",
+  "OK": "确定",
   "Input line": "输入框",
   "Settings": "设置",
   "PCs": "PC",
@@ -217,6 +219,12 @@ const BASE: Record<string, string> = {
   "Ovis on this PC is running but not answering right now. Try it again in a moment, or start a new herdr here.": "此 PC 上的 Ovis 正在运行，但现在没有响应。请稍后再试，或在此启动新的 herdr。",
   "The Ovis chosen on this PC serves herdr-core from a socket that is not this SSH account's own, so it was not used. Choose again, or start a new herdr here.": "此 PC 上选择的 Ovis 通过不属于此 SSH 账户的套接字提供 herdr-core，因此未使用。请重新选择，或在此启动新的 herdr。",
   "Choosing this PC's Ovis server over SSH requires Linux or macOS": "通过 SSH 选择此 PC 的 Ovis 服务器需要 Linux 或 macOS",
+  "Another program on this computer answered on the port Ovis opened for its SSH connection to this PC, so Ovis did not send it this PC's access key. Reconnect to try another port; if this keeps happening, close that program.": "这台电脑上的另一个程序在 Ovis 为连接此 PC 的 SSH 打开的端口上作出了响应，因此 Ovis 没有向它发送此 PC 的访问密钥。请重新连接以换一个端口重试；如果反复出现，请关闭那个程序。",
+  "This PC's bridge registration in the folder older releases used offers a protected connection, which only Ovis's own folder may do, so Ovis did not send it its key. Update Ovis on that PC, and check what runs there if you did not change it.": "此 PC 在旧版本使用的文件夹中的桥接注册声称提供受保护连接，而只有 Ovis 自己的文件夹才可以这样做，因此 Ovis 没有发送密钥。请更新该 PC 上的 Ovis；如果你没有改动过它，请检查那里运行着什么。",
+  "This PC's bridge used a protected connection before and now offers none, so Ovis did not send it its key. Update Ovis on that PC, and check what runs there if you did not change it.": "此 PC 的 bridge 之前使用受保护的连接，现在却不再提供，因此 Ovis 没有向它发送密钥。请更新该 PC 上的 Ovis；如果你没有改动过它，请检查那里正在运行什么。",
+  "This PC's bridge registration at {path} is a link, or other users could change it, so Ovis did not trust it. Fix the permissions on {path}: owned by you, not writable by group or others, and not a link.": "此 PC 的 bridge 注册文件 {path} 是一个链接，或者其他用户可以修改它，因此 Ovis 没有信任它。请修正 {path} 的权限：归你所有、组和其他用户不可写，并且不是链接。",
+  "This PC's home folder {path} can be changed by other accounts, so Ovis did not trust it. Run chmod g-w,o-w ~ on that PC, then try again.": "此 PC 的主文件夹 {path} 可以被其他账户修改，因此 Ovis 没有信任它。请在该 PC 上运行 chmod g-w,o-w ~，然后重试。",
+  "Ovis cannot stop this PC's older bridge safely from here, because it cannot be sure the program it would stop is that bridge. Stop that bridge on the PC, then reconnect; herdr sessions keep running.": "Ovis 无法从这里安全地停止此 PC 上的旧 bridge，因为无法确定要停止的程序就是那个 bridge。请在该 PC 上停止这个 bridge，然后重新连接；herdr 会话会继续运行。",
   "Browse files": "浏览文件",
   "Copy link": "复制链接",
   "Find…": "查找…",
@@ -385,6 +393,7 @@ const BASE: Record<string, string> = {
   "This browser is not signed in to this PC any more. Pair it again in Settings → PCs & devices.": "此浏览器已不再登录此电脑。请在设置 → 电脑和设备中重新配对。",
   "That item no longer exists on the PC. Refresh and try again.": "该项目在电脑上已不存在。请刷新后重试。",
   "It changed on the PC while you were acting. Check it and try again.": "你操作期间电脑上的内容已更改。请检查后重试。",
+  "The move's details did not come in time. Try again.": "迁移信息未能及时送达。请重试。",
   "The PC took too long to answer. Try again.": "电脑响应时间过长。请重试。",
   "OpenCode did not confirm the answer. Check the question before sending again.": "未收到 OpenCode 的回答接收确认。请先检查问题，再决定是否重新发送。",
   "The PC could not do that. Try again; if it keeps failing, restart Ovis on the PC.": "电脑无法完成该操作。请重试；如果一直失败，请在电脑上重启 Ovis。",
@@ -740,6 +749,12 @@ const BASE: Record<string, string> = {
   "This can only be done on that PC itself.": "这只能在那台电脑本机上完成。",
   "This PC is locked: only devices approved on its own screen can open it.": "这台电脑已锁定：只有在它自己的屏幕上批准过的设备才能打开它。",
   "Last checked {when}": "上次检查：{when}",
+  "Security downgraded. Update Ovis on {name}.": "安全级别已降低。请更新 {name} 上的 Ovis。",
+  "Update Ovis on {name} for a safer connection.": "为了更安全的连接，请更新 {name} 上的 Ovis。",
+  "An older Ovis helper is still running on {name}. It stops when that PC restarts, or run {command} there. An Ovis on another computer may be out of date; update it.": "{name} 上较旧的 Ovis 助手仍在运行。重启该 PC 后它会停止，也可以在该 PC 上运行 {command}。另一台电脑上的 Ovis 可能已过时，请更新。",
+  "An older Ovis helper is still running on {name}. It stops when that PC restarts. An Ovis on another computer may be out of date; update it.": "{name} 上较旧的 Ovis 助手仍在运行。重启该 PC 后它会停止。另一台电脑上的 Ovis 可能已过时，请更新。",
+  "Security downgraded: {name} turned its stronger encryption off.": "安全级别已降低：{name} 关闭了更强的加密。",
+  "{name} turned off stronger encryption.": "{name} 关闭了增强加密。",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
@@ -761,6 +776,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   relay: RELAY_ZH,
   dashboard: DASHBOARD_ZH,
   "runtime-move": RUNTIME_MOVE_ZH,
+  "move-suggestion": MOVE_SUGGESTION_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

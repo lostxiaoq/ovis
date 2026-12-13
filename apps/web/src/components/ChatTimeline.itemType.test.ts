@@ -5,7 +5,7 @@ import { createChatItemTypes, getItemType, type ChatTimelineRow } from "./ChatTi
 const row = (turn?: ConversationTurn | null): ChatTimelineRow => ({
   key: "k1",
   beforeUser: false,
-  turn,
+  ...(turn === undefined ? {} : { turn }),
 });
 
 describe("ChatTimeline getItemType", () => {

@@ -1,7 +1,33 @@
 import nodePath from "node:path";
 import { AGENT_CATALOG, CATALOG_PLATFORMS, type CatalogPlatform } from "../protocol/agent-catalog.ts";
-import type { AgentSessionInfo, AgentStatus } from "../protocol/herdr-api.generated.ts";
+import type { AgentSessionInfo, AgentStatus } from "../protocol/runtime-api.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../protocol/opencode-session.ts";
+
+export const AGENT_LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  omp: "Oh My Pi",
+  omo: "OmO",
+  gjc: "Gajae Code",
+  pi: "pi",
+  gemini: "Gemini CLI",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  copilot: "GitHub Copilot",
+  kimi: "Kimi",
+  qwen: "Qwen Code",
+  "prime-agent": "Prime Agent",
+  amp: "Amp",
+  hermes: "Hermes",
+  grok: "Grok",
+  agy: "Antigravity",
+  devin: "Devin",
+  cmd: "Command Code",
+  letta: "Letta Code",
+  "dsh-tui": "DeepSeek Harness",
+};
+
+export const SHELL_AGENT_KINDS = ["omo", "gjc", "dsh-tui", "cmd"] as const;
 
 /**
  * Today herdr-core's snapshot names its panes here (herdr's TUI names its own); sessions and status
@@ -9,7 +35,7 @@ import { OPENCODE_LAST_SEEN_SOURCE } from "../protocol/opencode-session.ts";
  */
 export interface PaneFacts {
   /** the app the program reported itself as (herdr-core's OSC 7501 `app`), in the runtime's words */
-  reported?: string | null;
+  reported?: string | null | undefined;
   /** the argv of the process in front of the pane; its name alone when the runtime gives no argv */
   foreground?: readonly string[] | null;
   /** the pid of the process in front, when the runtime tells it (hc's `Foreground.pid`) */

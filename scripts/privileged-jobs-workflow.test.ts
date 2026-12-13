@@ -19,13 +19,15 @@ const REVIEWED_ACTIONS: Record<string, { fetchesArtifact: boolean }> = {
   "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333": { fetchesArtifact: true },
   "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8": { fetchesArtifact: false },
   "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6": { fetchesArtifact: false },
-  "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1": { fetchesArtifact: false },
+  "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce": { fetchesArtifact: false },
+  "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934": { fetchesArtifact: false },
+  "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934": { fetchesArtifact: false },
 };
 const reviewed = (uses: string): boolean => Object.hasOwn(REVIEWED_ACTIONS, uses);
 /** The actions setup-ci's own steps may use, each at the exact reference reviewed. */
 const SETUP_CI_ACTIONS = [
   "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
-  "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+  "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
   "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
   "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
 ];
@@ -566,7 +568,7 @@ describe("jobs that hold a write permission, an environment or a secret", () => 
     ["refuses a secret in a step's condition, an expression without braces", one({ "runs-on": LIGHT, steps: [{ if: "secrets.T != ''", run: "true" }] }), [`x.yml job: runs-on ${JSON.stringify(LIGHT)} with secrets.T`]],
     ["refuses a matrix entry that names the runner axis in another case (GitHub fills os from OS)", one({ "runs-on": "${{ matrix.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"], include: [{ OS: "self-hosted" }] } } }), [`x.yml job: runs-on ${JSON.stringify("${{ matrix.os }}")} with contents: write`]],
     ["refuses two matrix axes that differ only in case", one({ "runs-on": "${{ matrix.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"], OS: ["ubuntu-24.04"] } } }), [`x.yml job: runs-on ${JSON.stringify("${{ matrix.os }}")} with contents: write`]],
-    ["refuses include written in another case", one({ "runs-on": "${{ matrix.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"], Include: [{ os: "self-hosted" }] } } as unknown as AnyJob["strategy"] }), [`x.yml job: runs-on ${JSON.stringify("${{ matrix.os }}")} with contents: write`]],
+    ["refuses include written in another case", one({ "runs-on": "${{ matrix.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"], Include: [{ os: "self-hosted" }] } } as unknown as NonNullable<AnyJob["strategy"]> }), [`x.yml job: runs-on ${JSON.stringify("${{ matrix.os }}")} with contents: write`]],
     ["refuses the matrix context in another case: only the exact form is read", one({ "runs-on": "${{ MATRIX.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"] } } }), [`x.yml job: runs-on ${JSON.stringify("${{ MATRIX.os }}")} with contents: write`]],
     ["refuses a matrix include key with a character outside ASCII", one({ "runs-on": "${{ matrix.os }}", permissions: WRITE, strategy: { matrix: { os: ["ubuntu-24.04"], include: [{ "o\u017f": "self-hosted" }] } } }), [`x.yml job: runs-on ${JSON.stringify("${{ matrix.os }}")} with contents: write`]],
     ["counts the secrets context spelled with U+017F as a secret reference", one({ "runs-on": LIGHT, env: { T: "${{ \u017fecrets.T }}" } }), [`x.yml job: runs-on ${JSON.stringify(LIGHT)} with \u017fecrets.T, an expression with a character outside ASCII`]],
@@ -745,7 +747,7 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
     ["refuses a cache step gated on hosted_only outside a call that passes it", pages(HOSTED_JOB, undefined, { "runs-on": "ubuntu-24.04", steps: [{ uses: CACHE, if: "!inputs.hosted_only" }] }), [`${CHECK}: actions/cache if "!inputs.hosted_only" ${NO_TERM}`]],
     ["refuses a reviewed action at another reference", pages({ ...HOSTED_JOB, steps: [{ uses: "actions/checkout@v7" }] }, { hosted_only: true }, HOSTED_JOB), [`${SIBLING}: uses actions/checkout@v7, which is not a reviewed action reference`]],
     ["refuses an action that is not reviewed", pages({ ...HOSTED_JOB, steps: [{ uses: "Swatinem/rust-cache@v2" }] }, { hosted_only: true }, HOSTED_JOB), [`${SIBLING}: uses Swatinem/rust-cache@v2, which is not a reviewed action reference`]],
-    ["refuses a cache input on an action", pages({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1", with: { cache: "npm" } }] }, { hosted_only: true }, HOSTED_JOB), [`${SIBLING}: actions/setup-node without package-manager-cache: false, or with a cache input`]],
+    ["refuses a cache input on an action", pages({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", with: { cache: "npm" } }] }, { hosted_only: true }, HOSTED_JOB), [`${SIBLING}: actions/setup-node without package-manager-cache: false, or with a cache input`]],
     ["refuses a run that calls the Pages workflow from a self-hosted one", {
       ...pages(HOSTED_JOB, { hosted_only: true }, HOSTED_JOB),
       "site.yml": { ...pages(HOSTED_JOB, { hosted_only: true }, HOSTED_JOB)["site.yml"]!, on: { workflow_call: {} } },
@@ -794,7 +796,7 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
   });
 
   test("does not throw on a null environment", () => {
-    expect(pagesRoots(withDeploy({ "runs-on": "ubuntu-24.04", environment: null as unknown as AnyJob["environment"] }))).toEqual([]);
+    expect(pagesRoots(withDeploy({ "runs-on": "ubuntu-24.04", environment: null as unknown as NonNullable<AnyJob["environment"]> }))).toEqual([]);
   });
 
   const DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333";
@@ -805,7 +807,7 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
     ["finds a job that downloads and publishes, and refuses a self-hosted job in its run", release({ "runs-on": LIGHT }), [`rel.yml: rel.yml build: runs-on ${JSON.stringify(LIGHT)} ${RUNS_ON}`]],
     ["allows a pattern download in a run that is hosted and cacheless as a whole", release(HOSTED_JOB), []],
     ["refuses setup-bun's cache in that run", release({ ...HOSTED_JOB, steps: [{ uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "bun-version": "1.4.2" } }] }), ["rel.yml: rel.yml build: oven-sh/setup-bun without no-cache: true"]],
-    ["refuses setup-node's automatic package cache in that run", release({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1", with: { "node-version": "22" } }] }), ["rel.yml: rel.yml build: actions/setup-node without package-manager-cache: false, or with a cache input"]],
+    ["refuses setup-node's automatic package cache in that run", release({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", with: { "node-version": "22" } }] }), ["rel.yml: rel.yml build: actions/setup-node without package-manager-cache: false, or with a cache input"]],
     ["refuses a download by artifact id or from another run, a form no whole-run run uses", release(HOSTED_JOB, { ...PUBLISH, steps: [{ uses: DOWNLOAD, with: { "artifact-ids": "${{ needs.build.outputs.id }}", "run-id": "1" } }] }), ["rel.yml: rel.yml publish: actions/download-artifact with artifact-ids, a form these runs do not use", "rel.yml: rel.yml publish: actions/download-artifact with run-id, a form these runs do not use"]],
     ["finds a download written in another spelling, and refuses it and the self-hosted sibling", release({ "runs-on": "self-hosted" }, { ...PUBLISH, steps: [{ uses: "actions//download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333" }] }), [`rel.yml: rel.yml build: runs-on "self-hosted" ${RUNS_ON}`, "rel.yml: rel.yml publish: uses actions//download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333, which is not a reviewed action reference"]],
     ["holds a push to gh-pages that takes an artifact as a whole run, though it shows none of the Pages signs", release({ "runs-on": "self-hosted" }, GH_PAGES), [`rel.yml: rel.yml build: runs-on "self-hosted" ${RUNS_ON}`]],
@@ -814,7 +816,7 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
     ["reads a download's inputs without regard to case: Run-Id and Github-Token are refused", release(HOSTED_JOB, { ...PUBLISH, steps: [{ uses: DOWNLOAD, with: { "Run-Id": "1", "Github-Token": "${{ secrets.T }}" } }] }), ["rel.yml: rel.yml publish: actions/download-artifact with run-id, a form these runs do not use", "rel.yml: rel.yml publish: actions/download-artifact with github-token, a form these runs do not use"]],
     ["refuses a download with a token or from another repository", release(HOSTED_JOB, { ...PUBLISH, steps: [{ uses: DOWNLOAD, with: { name: "x", "github-token": "${{ secrets.T }}", repository: "o/r" } }] }), ["rel.yml: rel.yml publish: actions/download-artifact with github-token, a form these runs do not use", "rel.yml: rel.yml publish: actions/download-artifact with repository, a form these runs do not use"]],
     ["reads setup-bun's No-Cache: true as the cache off, as the runner does (an exact lookup would refuse it)", release({ ...HOSTED_JOB, steps: [{ uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "bun-version": "1.4.2", "No-Cache": true } }] }), []],
-    ["reads setup-node's Cache: npm as a cache input, and refuses it", release({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1", with: { "node-version": "22", "package-manager-cache": false, Cache: "npm" } }] }), ["rel.yml: rel.yml build: actions/setup-node without package-manager-cache: false, or with a cache input"]],
+    ["reads setup-node's Cache: npm as a cache input, and refuses it", release({ ...HOSTED_JOB, steps: [{ uses: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", with: { "node-version": "22", "package-manager-cache": false, Cache: "npm" } }] }), ["rel.yml: rel.yml build: actions/setup-node without package-manager-cache: false, or with a cache input"]],
     ["refuses an action's inputs that differ only in case", release({ ...HOSTED_JOB, steps: [{ uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "no-cache": true, "No-Cache": false } }] }), ["rel.yml: rel.yml build: oven-sh/setup-bun has inputs that differ only in case"]],
   ];
   for (const [name, workflows, problems] of consumers) {
@@ -890,5 +892,66 @@ describe("a whole-run run (a Pages run, or one whose privileged job takes an art
 
   test("refuses a setup-ci cache condition that mixes an expression with text", () => {
     expect(setupCiCacheProblems([{ name: "Cache Bun dependencies", uses: CACHE, if: "${{ always() }} && inputs.cache == 'save'" }])).toEqual([`setup-ci Cache Bun dependencies: if "\${{ always() }} && inputs.cache == 'save'" ${MIXED}`]);
+  });
+});
+
+/**
+ * Why a job of `file` that can write runs the repository's code: it checks the repository out, uses an action from it, or
+ * runs a script from it or fetches its sources. Such a job holds only downloaded artifacts and its own inline shell.
+ */
+const REPOSITORY_CODE = /(?:^|[\s;&|(`"'=])(?:\.{1,2}\/)?scripts\/|\bgit\s+(?:clone|fetch|checkout|archive|worktree)\b|\bgh\s+repo\s+clone\b|\/contents\//;
+function writingJobCodeProblems(workflows: Workflows, file: string): string[] {
+  return Object.entries(workflows[file]!.jobs)
+    .filter(([, job]) => job.uses === undefined && writeScopes(workflows, file, job).length > 0)
+    .flatMap(([id, job]) =>
+      (job.steps ?? []).flatMap((step, index) => {
+        const where = `${file} ${id} step ${step.name ?? step.uses ?? index}`;
+        if (step.uses !== undefined && action(step.uses) === "actions/checkout") return [`${where}: checks the repository out in a job that can write`];
+        if (step.uses !== undefined && action(step.uses).startsWith("./")) return [`${where}: uses an action from the repository in a job that can write`];
+        if (step.run !== undefined && REPOSITORY_CODE.test(step.run)) return [`${where}: runs or fetches the repository's code in a job that can write`];
+        return [];
+      }),
+    );
+}
+
+describe("a job that can write the release runs none of the repository's code", () => {
+  const DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333";
+  const writer = (steps: AnyStep[], permissions: Permissions = { contents: "write" }): Workflows => ({ "x.yml": { on: { workflow_dispatch: {} }, permissions: {}, jobs: { build: { "runs-on": "ubuntu-24.04", permissions: { contents: "read" }, steps: [{ uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" }, { run: "bash scripts/build.sh" }] }, attach: { "runs-on": "ubuntu-24.04", permissions, steps } } } });
+  const cases: [string, AnyStep[], string[]][] = [
+    ["allows a download and inline gh", [{ uses: DOWNLOAD }, { run: "gh release upload v1.2.3 a --clobber" }], []],
+    ["refuses a checkout", [{ uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" }], ["x.yml attach step actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1: checks the repository out in a job that can write"]],
+    ["refuses a checkout in another spelling", [{ uses: "Actions//Checkout@v4" }], ["x.yml attach step Actions//Checkout@v4: checks the repository out in a job that can write"]],
+    ["refuses a local action", [{ uses: "./.github/actions/setup-ci" }], ["x.yml attach step ./.github/actions/setup-ci: uses an action from the repository in a job that can write"]],
+    ...["bash scripts/pty-sidecar-attach.sh v1 d", "bun ./scripts/x.ts", "git clone https://github.com/o/r", "gh api repos/o/r/contents/scripts/x.sh"].map((run): [string, AnyStep[], string[]] => [`refuses ${run}`, [{ name: "s", run }], ["x.yml attach step s: runs or fetches the repository's code in a job that can write"]]),
+  ];
+  for (const [name, steps, problems] of cases) {
+    test(name, () => {
+      expect(writingJobCodeProblems(writer(steps), "x.yml")).toEqual(problems);
+    });
+  }
+
+  test("holds a job whose write comes from the workflow's permissions alone", () => {
+    const workflows = writer([{ uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" }]);
+    delete workflows["x.yml"]!.jobs.attach!.permissions;
+    workflows["x.yml"]!.permissions = { contents: "write" };
+    expect(writingJobCodeProblems(workflows, "x.yml")).toHaveLength(1);
+  });
+
+  test("pty-sidecar-attach.yml: only attach can write, it holds contents: write alone, and it runs no repository code", () => {
+    const workflow = repository["pty-sidecar-attach.yml"]!;
+    expect(workflow.permissions).toEqual({});
+    expect(Object.fromEntries(Object.entries(workflow.jobs).map(([id, job]) => [id, job.permissions ?? null]))).toEqual({
+      gate: null,
+      build: { contents: "read", "id-token": "write", attestations: "write" },
+      prepare: { contents: "read" },
+      attach: { contents: "write" },
+    });
+    expect(writingJobCodeProblems(repository, "pty-sidecar-attach.yml")).toEqual([]);
+    expect(Object.keys(events(workflow.on))).toEqual(["workflow_dispatch"]);
+  });
+
+  test("pty-sidecar-attach.yml: the job that runs the repository's code checks out the release tag, not the dispatching ref", () => {
+    const checkout = repository["pty-sidecar-attach.yml"]!.jobs.prepare!.steps!.find((step) => action(step.uses ?? "") === "actions/checkout");
+    expect(checkout?.with).toEqual({ ref: "refs/tags/${{ inputs.tag }}", "persist-credentials": false });
   });
 });

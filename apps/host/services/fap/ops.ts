@@ -20,6 +20,12 @@ export const RETRY: Readonly<Record<string, "read" | "write">> = {
  */
 export const OFFERED: ReadonlySet<string> = new Set(Object.keys(RETRY).filter((op) => op !== "install" && op !== "session_delete"));
 
+/**
+ * The ops a read-only / watch-only `/ws/fap` socket may call: strictly passive reads that stay within workspace scope.
+ * Explicitly excludes `models` (spawns CLIs), `sessions` (crosses workspaces), `thread_config_get`, and all mutating ops.
+ */
+export const READ_OFFERED: ReadonlySet<string> = new Set(["thread_list", "thread_read", "harnesses"]);
+
 export const FAP_SOCKET_PATH = "/ws/fap" satisfies FapSocketPath;
 
 /** The ops that carry `env_given` (fap/docs/protocol/link.mdx "call request"); no other op does. */

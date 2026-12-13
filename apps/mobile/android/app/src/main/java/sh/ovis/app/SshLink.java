@@ -257,7 +257,7 @@ final class SshLink {
                 while (out.available() > 0) {
                     int read = out.read(buffer);
                     if (read <= 0) continue;
-                    if (text.size() < 512 * 1024) text.write(buffer, 0, read);
+                    if (text.size() < OUTPUT_BYTES) text.write(buffer, 0, read);
                     if (lines != null) {
                         for (String piece : new String(buffer, 0, read, StandardCharsets.UTF_8).split("(?<=\n)", -1)) {
                             line.append(piece);
@@ -302,22 +302,26 @@ final class SshLink {
     }
 
     /**
-     * The live descriptors (their PID answers kill -0, as apps/host/services/machines/remote-host.ts checks), whether herdr
-     * runs, and the launcher test of apps/host/services/machines/pc-install.ts.
+     * The live descriptors, read only from paths no other account can change (RegistryCheck), whether herdr runs, and the
+     * launcher test of apps/host/services/machines/pc-install.ts.
      */
+    /** The most of a command's output kept (run): a discovery answer longer than it is incomplete (discovered). */
+    static final int OUTPUT_BYTES = 512 * 1024;
+
+    /** DISCOVER's last line: an answer without it was cut short. */
+    static final String DISCOVERY_END = "ovis-discovery-end";
+
     static final String DISCOVER =
         REMOTE_PATH +
         "uname -s; uname -m; " +
-        "for f in \"$HOME/.config/herdr-web-ui/bridges/\"*.json; do test -f \"$f\" && test ! -L \"$f\" || continue; " +
-        "c=$(head -c 16384 \"$f\" | tr -d '\\n'); pid=$(printf '%s' \"$c\" | sed -n 's/.*\"pid\":\\([0-9][0-9]*\\).*/\\1/p'); " +
-        "test -n \"$pid\" && kill -0 \"$pid\" 2>/dev/null && printf 'D %s\\n' \"$c\"; done; " +
+        RegistryCheck.READ +
         "herdr status server --json 2>/dev/null </dev/null | grep -q '\"running\":true' && echo herdr_running=1; " +
         "plugins=$(herdr plugin list 2>/dev/null </dev/null); " +
         "if printf '%s\\n' \"$plugins\" | grep -q 'devswha.ovis '; then echo launcher=plugin; " +
         "elif printf '%s\\n' \"$plugins\" | grep -q 'devswha.herdr-web-ui '; then echo launcher=plugin-legacy; " +
         "elif systemctl --user cat ovis.service >/dev/null 2>&1; then echo launcher=systemd; " +
         "elif test -f \"$HOME/Library/LaunchAgents/sh.ovis.server.plist\"; then echo launcher=launchd; " +
-        "else echo launcher=none; fi";
+        "else echo launcher=none; fi; echo " + DISCOVERY_END;
 
     static Found parseDiscovery(String answer) {
         Found found = new Found();
@@ -349,7 +353,21 @@ final class SshLink {
     }
 
     static Found discover(Connection connection) throws SshFailure {
-        return parseDiscovery(run(connection, DISCOVER, 20_000));
+        return discovered(run(connection, DISCOVER, 20_000));
+    }
+
+    /**
+     * The PC's whole answer to DISCOVER, refused when it names a path another account could change (RegistryCheck). An
+     * answer that does not end with DISCOVERY_END was cut short (past OUTPUT_BYTES, or the connection ended): it fails
+     * with `discovery-incomplete`, as what it lacks could be the launcher line or the end of a registration.
+     */
+    static Found discovered(String answer) throws SshFailure {
+        String whole = answer.endsWith("\n") ? answer.substring(0, answer.length() - 1) : answer;
+        if (!whole.equals(DISCOVERY_END) && !whole.endsWith("\n" + DISCOVERY_END)) {
+            throw new SshFailure("discovery-incomplete", "The PC's reply ended early (it may have been longer than the " + OUTPUT_BYTES / 1024 + " KiB the phone reads)");
+        }
+        RegistryCheck.require(answer);
+        return parseDiscovery(answer);
     }
 
     /** The one command that starts an installed Ovis there through its launcher, as apps/host/services/machines/pc-install.ts viaLauncher; null for none. */

@@ -202,9 +202,9 @@ export interface InstallServerOptions {
   home: string;
   version: string;
   platform?: ServerPlatform;
-  releases?: string;
+  releases?: string | undefined;
   /** a test's own key; the launcher passes none, so only RELEASE_PUBLIC_KEY is trusted */
-  publicKey?: string;
+  publicKey?: string | undefined;
   repairKeeper?: boolean;
   ptyRuns?: (path: string) => boolean;
   inWindow?: () => Promise<void>;
@@ -212,7 +212,7 @@ export interface InstallServerOptions {
   sources?: { server: string; shared: string } | { error: string };
   lockWaitMs?: number;
   onLockWait?: () => void;
-  fetchFile?: typeof fetch;
+  fetchFile?: typeof fetch | undefined;
   /** an in-app update: the release is checked into releases/<name> and bin left as it is; the releases kept are bin's,
    * `keep` (the one that runs) and the new one */
   stage?: { keep: string[] };

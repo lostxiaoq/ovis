@@ -4,10 +4,11 @@
  * change, which pi applies with its own `setModel` and `setThinkingLevel`. An extension from before the model routes
  * answers 404 there, and its pane keeps no control. A model is named `<provider>/<id>`.
  */
+import { connect } from "node:net";
 import { PI_BRIDGE_MODEL_VERSION, type PiBridgeModelChange, type PiBridgeModelError, type PiBridgeModelState } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { PaneModelState } from "../../../packages/protocol/pane-model.ts";
 import type { PiForegroundBridge } from "../agents/pi/pi.ts";
-import { ModelChangeFailed, type ModelChange, type ModelControl } from "./model-control.ts";
+import { ModelChangeFailed, type MayWrite, type ModelChange, type ModelControl } from "../agents/common/model-control.ts";
 
 const READ_MS = 1_000;
 /** pi confirms a model switch after it saved its settings */
@@ -29,9 +30,9 @@ const REFUSALS: Record<PiBridgeModelError, string> = {
 };
 
 /** The JSON the socket answered; "late" when it gave none in time, null when it could not be asked or its answer was too long or not JSON. */
-async function ask(socket: string, ms: number, init: RequestInit = {}): Promise<{ status: number; body: unknown } | "late" | null> {
+async function ask(socket: string, ms: number): Promise<{ status: number; body: unknown } | "late" | null> {
   try {
-    const response = await fetch("http://localhost/v2/model", { ...init, unix: socket, signal: AbortSignal.timeout(ms) });
+    const response = await fetch("http://localhost/v2/model", { unix: socket, signal: AbortSignal.timeout(ms) });
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -44,6 +45,48 @@ async function ask(socket: string, ms: number, init: RequestInit = {}): Promise<
   } catch (error) {
     return error instanceof DOMException && error.name === "TimeoutError" ? "late" : null;
   }
+}
+
+/** The status and JSON body of a whole HTTP answer read off the line, or null when it is not one. */
+function answerOf(reply: Buffer): { status: number; body: unknown } | null {
+  const text = reply.toString("utf8");
+  const status = /^HTTP\/1\.[01] (\d{3})/u.exec(text)?.[1];
+  const head = text.indexOf("\r\n\r\n");
+  if (status === undefined || head < 0) return null;
+  try { return { status: Number(status), body: JSON.parse(text.slice(head + 4)) }; } catch { return null; }
+}
+
+/**
+ * A change POSTed to the extension on a connection of its own, as omo-control.ts sends a control request: `mayWrite`
+ * is asked once the connection opened, right before the request's bytes go. `unsent` when nothing went (no connection,
+ * or `mayWrite` said no); after it went, "late" when no whole answer came in time, null when the line broke first or
+ * the answer was too long or not JSON. HTTP/1.0 with `Connection: close`: the answer ends where the line does.
+ */
+function post(socket: string, ms: number, change: PiBridgeModelChange, mayWrite: MayWrite): Promise<{ status: number; body: unknown } | "unsent" | "late" | null> {
+  const body = JSON.stringify(change);
+  return new Promise((resolve) => {
+    let sent = false;
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const done = (answer: { status: number; body: unknown } | "unsent" | "late" | null): void => {
+      clearTimeout(timer);
+      client.destroy();
+      resolve(answer);
+    };
+    const timer = setTimeout(() => done(sent ? "late" : "unsent"), ms);
+    const client = connect(socket, () => {
+      if (!mayWrite()) return done("unsent");
+      sent = true;
+      client.write(`POST /v2/model HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+    });
+    client.on("data", (chunk: Buffer) => {
+      size += chunk.byteLength;
+      if (size > REPLY_MAX_BYTES + 64 * 1024) return done(null);
+      chunks.push(chunk);
+    });
+    client.on("end", () => done(sent ? answerOf(Buffer.concat(chunks)) : "unsent"));
+    client.on("error", () => done(sent ? null : "unsent"));
+  });
 }
 
 /** The extension's model state for process `pid`, or null when it is not one. */
@@ -84,9 +127,9 @@ const READ_FROM_MAX = 1_000;
  * The model controls of a plain pi terminal, whose bridge `target` finds again before every read and change: the pane's
  * foreground pi may have changed since. The first read that answers binds the control to that pi process: a change is
  * sent only to it, after its choices were read, and only when the pane's lists were last read from it too; a pi that
- * took its place reads as no control.
+ * took its place reads as no control. A change asks `mayWrite` right before its request goes.
  */
-export function piModelControl(paneId: string, target: () => Promise<PiForegroundBridge | null>, changeMs = CHANGE_MS): ModelControl {
+export function piModelControl(paneId: string, target: () => Promise<PiForegroundBridge | null>, changeMs = CHANGE_MS, mayWrite: MayWrite = () => true): ModelControl {
   const shown = readFrom.get(paneId);
   let bound: number | null = null;
   let confirming = false;
@@ -118,8 +161,8 @@ export function piModelControl(paneId: string, target: () => Promise<PiForegroun
         readFrom.set(paneId, shown);
         throw new ModelChangeFailed("Another pi runs in this pane now: pick again from its list");
       }
-      const request: PiBridgeModelChange = { pid: pi.pid, ...change };
-      const answer = await ask(pi.socket, changeMs, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request) });
+      const answer = await post(pi.socket, changeMs, { pid: pi.pid, ...change }, mayWrite);
+      if (answer === "unsent") throw new ModelChangeFailed("pi's extension could not be reached; nothing was sent");
       // pi sets the model before it awaits other extensions' model_select hooks, and answers after them: the read
       // that follows tells whether it took the change
       if (answer === "late") { confirming = true; return; }

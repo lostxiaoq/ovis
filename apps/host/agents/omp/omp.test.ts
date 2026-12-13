@@ -5,17 +5,18 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 
-import { forgetTranscriptState, paneConversation } from "../../panes/conversation.ts";
+import { paneConversation } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
 import * as herdr from "../../herdr/client.ts";
-import { darwinProcess } from "../claude/claude-store.ts";
+import { darwinProcess } from "../../platform/darwin-process.ts";
 import * as darwinKernel from "../../platform/darwin-process.ts";
 import * as served from "../../runtime/capabilities.ts";
 import { HERDR, HERDR_CORE } from "../../runtime/capabilities.ts";
-import { terminalBreadcrumb } from "../gjc/gjc-runtime.ts";
+import { terminalBreadcrumb } from "../common/held-transcript.ts";
 import { isOmpHelper, isOmpProcess, ompConfigDir, ompHeldOpen, ompLaunch, ompLaunchDir, ompLoadsIntegration, ompPaneRoute, ompRouteTranscript, ompStoreLayout, readOmpHeldFilesSetting } from "./omp.ts";
 import layouts from "../../fixtures/omp-18.8.7-store-layouts.json";
 import * as ompProbe from "../common/process-memory.ts";
-import * as omo from "../omo/omo.ts";
+import * as processEnv from "../../platform/process-env.ts";
 
 /** The transcript a pane's omp holds open: its route, the files the route's processes hold, then the transcript among them. */
 async function ompHeldTranscript(paneId: string, cwd: string, core = false): Promise<string | null> {
@@ -244,7 +245,7 @@ describe("an omp pane's chat", () => {
   let home = "";
   let savedHome: string | undefined;
   let agentSession: unknown;
-  let processes: { pid: number; name?: string; argv?: string[] }[] = [];
+  let processes: { pid: number; name?: string; argv?: string[] | undefined }[] = [];
   let pane: HerdrPane;
   let readProcess: typeof ompProbe.ompProcessMemory;
   const restores: Array<() => void> = [];
@@ -302,7 +303,7 @@ describe("an omp pane's chat", () => {
     const open = held.length === 0 ? "" : `exec ${held.map((file, at) => `${at + 3}>>${quote(file)}`).join(" ")}\n`;
     writeFileSync(script, `${move}${open}echo ready\nread _\n`);
     const argv = [node, script, ...options];
-    const child = Bun.spawn(argv, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "ignore", stdin: "pipe" });
+    const child = Bun.spawn(argv, { ...(cwd === undefined ? {} : { cwd }), env: { ...process.env, ...env }, stdout: "pipe", stderr: "ignore", stdin: "pipe" });
     reaped.push(async () => { child.kill(); await child.exited; });
     const first = await Promise.race([
       child.stdout.getReader().read(),
@@ -371,7 +372,7 @@ describe("an omp pane's chat", () => {
     ]) {
       const omp = await standIn(options, [path], { moveTo: target });
       processes = [{ pid: omp.pid, name: "omp", argv: omp.argv }];
-      for (const foreground of [pane.cwd, null]) {
+      for (const foreground of [pane.cwd!, null]) {
         pane.foreground_cwd = foreground;
         for (const session of [undefined, otherAgent]) {
           agentSession = session;
@@ -384,7 +385,7 @@ describe("an omp pane's chat", () => {
     mkdirSync(join(home, ".omp/agent/terminal-sessions"));
     writeFileSync(join(home, ".omp/agent/terminal-sessions/tmux-%4243"), `${target}\n${path}\n`);
     processes = [{ pid: omp.pid, name: "omp", argv: omp.argv }];
-    pane.foreground_cwd = pane.cwd;
+    pane.foreground_cwd = pane.cwd!;
     agentSession = undefined;
     expect(await chat()).toEqual(synthetic);
     expect(await ompHeldTranscript(pane.pane_id, pane.cwd!)).toBe(path);
@@ -944,7 +945,7 @@ describe("an omp pane's chat", () => {
     processes = [{ pid: process.pid, argv: ["omp"] }];
     agentSession = { agent: "omp", kind: "path", value: storeTranscript(pane.cwd!) };
     await unavailable();
-    const environ = spyOn(omo, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
+    const environ = spyOn(processEnv, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
     restores.push(() => environ.mockRestore());
     probe.mockClear();
     expect(await ompHeldTranscript(pane.pane_id, pane.cwd!)).toBeNull();
@@ -956,7 +957,7 @@ describe("an omp pane's chat", () => {
     const path = storeTranscript(pane.cwd!);
     const omp = await standIn([], [path]);
     const probe = spyOn(ompProbe, "ompProcessMemory");
-    const environ = spyOn(omo, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
+    const environ = spyOn(processEnv, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
     const read = fs.readFileSync;
     const files = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
       if (String(file).endsWith("/environ")) throw new Error(`unsafe synchronous read of ${String(file)}`);
@@ -979,7 +980,7 @@ describe("an omp pane's chat", () => {
     mkdirSync(join(agentDir, "terminal-sessions"));
     writeFileSync(join(agentDir, "terminal-sessions", "tmux-%4242"), `${pane.cwd}\n${path}\n`);
     const probe = spyOn(ompProbe, "ompProcessMemory").mockResolvedValue({ argv: ["omp"], environ: [`HOME=${home}`, "TMUX=/tmp/tmux-1/default,1,0", "TMUX_PANE=%4242"] });
-    const environ = spyOn(omo, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
+    const environ = spyOn(processEnv, "processEnviron").mockImplementation(() => { throw new Error("unsafe synchronous read"); });
     const read = fs.readFileSync;
     const files = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
       if (String(file).endsWith("/environ")) throw new Error(`unsafe synchronous read of ${String(file)}`);

@@ -4,17 +4,20 @@ import * as fs from "node:fs";
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asCodexTitle, codexOpenRollout, codexProcessesOf, codexTranscriptPath, limitCodexHistoryForTests, windowsShellCodex } from "./codex.ts";
+import { codexOpenRollout, codexTranscriptPath } from "./codex.ts";
 import type { ProcessRow } from "../../platform/windows-processes.ts";
 import * as codexModule from "./codex.ts";
-import * as conversationModule from "../../panes/conversation.ts";
+import * as transcriptPaths from "../../panes/transcript-paths.ts";
 import * as processStart from "../../platform/process-start.ts";
 import { processStartedAt } from "../../platform/process-start.ts";
 import * as kiro from "./kiro-terminal.ts";
 import * as tmux from "./tmux-terminal.ts";
 import * as restartManager from "../../platform/windows-restart-manager.ts";
 import * as herdr from "../../herdr/client.ts";
-import { paneTranscript } from "../../panes/conversation.ts";
+import { paneTranscript } from "../../panes/transcript-paths.ts";
+import { limitCodexHistoryForTests } from "./codex-held-threads.ts";
+import { codexProcessesOf, windowsShellCodex } from "./codex-processes.ts";
+import { asCodexTitle } from "./codex-titles.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 
 const thread = "01a0c7a1-56d9-7e20-9f08-f7a2d973bc01";
@@ -935,7 +938,7 @@ it.skipIf(process.platform === "win32")("does not read a rollout renamed over th
   const foreign = join(root, "foreign.jsonl");
   writeFileSync(foreign, JSON.stringify({ type: "session_meta", payload: { id: "foreign", cwd: root } }) + "\n");
   // the real resolver proves the held rollout; another file is renamed over it before the outcome read's stat
-  expect(await conversationModule.readCommandTranscript(root)).not.toBeNull();
+  expect(await transcriptPaths.readCommandTranscript(root)).not.toBeNull();
   const resolver = codexModule.codexTranscriptPath;
   let swapped = false;
   const swap = spyOn(codexModule, "codexTranscriptPath").mockImplementation(async (...args: Parameters<typeof resolver>) => {
@@ -944,7 +947,7 @@ it.skipIf(process.platform === "win32")("does not read a rollout renamed over th
     return chosen;
   });
   try {
-    expect(await conversationModule.readCommandTranscript(root)).toBeNull();
+    expect(await transcriptPaths.readCommandTranscript(root)).toBeNull();
     expect(swapped).toBe(true);
   } finally { swap.mockRestore(); }
 });
@@ -1250,6 +1253,23 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
       expect(await resolve()).toBeNull();
     }
   });
+
+  it("offers no thread for a shortened id two unarchived threads start with, and the one left once the other is archived", async () => {
+    const rollout = otherFolderThread();
+    const twin = `${other.slice(0, 29)}fffffff`;
+    const db = new Database(join(home, "state_5.sqlite"));
+    db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')")
+      .run(twin, join(home, "sessions", `rollout-${twin}.jsonl`), join(root, "elsewhere"));
+    db.close();
+    foreground = picker;
+    title = shortened;
+    screen = otherAnswer;
+    expect(await resolve()).toBeNull();
+    const archive = new Database(join(home, "state_5.sqlite"));
+    archive.query("UPDATE threads SET archived = 1 WHERE id = ?").run(twin);
+    archive.close();
+    expect(await resolve()).toBe(rollout);
+  });
 });
 
 /**
@@ -1433,11 +1453,18 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
     finally { read.mockRestore(); }
   });
 
+  /** The PATH the wrapped `ss` is found on: a test environment without one fails here, at setup. */
+  const inheritedPath = (): string => {
+    const path = process.env.PATH;
+    if (!path) throw new Error("the ss wrappers need an inherited PATH to find ss on");
+    return path;
+  };
+
   launchIt("reads the server's peer from an ss that prints socket inodes as signed 32-bit numbers (iproute2 6.1)", async () => {
     await besideOwnServer(socket, `unix://${socket}`, [rollout, lock(served)], [lock(served)]);
     // what iproute2 6.1's ss prints once the kernel's socket inodes pass 2^31: each inode less 2^32
     const bin = mkdtempSync(join(root, "ss-"));
-    const path = process.env.PATH;
+    const path = inheritedPath();
     writeFileSync(join(bin, "ss"), `#!/bin/sh\n'${Bun.which("ss", { PATH: path })}' "$@" | awk '$1 == "u_str" { $(NF-2) -= 4294967296; $NF -= 4294967296 } { print }'\n`, { mode: 0o755 });
     process.env.PATH = `${bin}:${path}`;
     try { expect(await resolve()).toBe(rollout); }
@@ -1447,12 +1474,12 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
   /** Until the test ends, the `ss` first on the PATH runs the one before it through `awk`. */
   const ssThrough = (awk: string) => {
     const bin = mkdtempSync(join(root, "ss-"));
-    writeFileSync(join(bin, "ss"), `#!/bin/sh\n'${Bun.which("ss", { PATH: process.env.PATH })}' "$@" | awk '${awk}'\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "ss"), `#!/bin/sh\n'${Bun.which("ss", { PATH: inheritedPath() })}' "$@" | awk '${awk}'\n`, { mode: 0o755 });
     process.env.PATH = `${bin}:${process.env.PATH}`;
   };
   /** an `ss` that names no unix peer, as on a kernel built without CONFIG_UNIX_DIAG */
   const kernelWithoutUnixDiag = () => ssThrough(`$1 == "u_str" { $NF = 0 } { print }`);
-  /** A folder as Ovis writes one for a Codex launch (approvals/codex.ts launch), which outlives an Ovis restart. */
+  /** A folder as Ovis writes one for a Codex launch (approvals/codex-servers.ts launch), which outlives an Ovis restart. */
   const launchFolder = () => {
     const dir = join(root, "ovis-codex-a1b2c3");
     mkdirSync(dir, { mode: 0o700 });

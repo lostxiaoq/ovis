@@ -21,11 +21,12 @@ import type { AccountPairing } from "../../../packages/protocol/protocol.ts";
 import { answerServerChallenge } from "../../../packages/crypto/relay-server-proof.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
 import type { RelayIdentity } from "./identity.ts";
+import { socketHandler } from "../platform/socket-handler.ts";
 
 export const PAIR_CODE_ATTEMPT_MS = 20_000;
 const NAMEPLATE_TRIES = 5;
 const REOPEN_MS = 1000;
-/** under the relay's 120 s idle close (apps/relay/core.ts IDLE_MS), so a code nobody tries keeps its nameplate */
+/** under the relay's 120 s idle close (apps/relay/room-wire.ts IDLE_MS), so a code nobody tries keeps its nameplate */
 const KEEPALIVE_MS = 30_000;
 const PAIR_CODE_HOLD_MS = 60_000;
 const KEEPALIVE_PING = '{"type":"ping"}';
@@ -40,9 +41,9 @@ export interface RelayPairCodesOptions {
   readonly identity: () => RelayIdentity;
   /** this PC's relay pass, sent in a header on Ovis's relays only */
   readonly pass?: () => string | null;
-  readonly connect?: (url: string, headers?: Record<string, string>) => WebSocket;
+  readonly connect?: ((url: string, headers?: Record<string, string>) => WebSocket) | undefined;
   readonly attemptMs?: number;
-  readonly keepaliveMs?: number;
+  readonly keepaliveMs?: number | undefined;
 }
 
 interface Attempt { id: string; exchange: PairCodeHost; timer: ReturnType<typeof setTimeout> }
@@ -154,7 +155,8 @@ export class RelayPairCodes {
       const socket = connect(this.url(current.nameplate, identity), pass === null ? undefined : { [RELAY_PASS_HEADER]: pass });
       socket.binaryType = "arraybuffer";
       current.socket = socket;
-      socket.addEventListener("message", (event) => {
+      const failed = () => socket.close();
+      socket.addEventListener("message", socketHandler((event: MessageEvent) => {
         if (current.done || current.socket !== socket) return;
         if (typeof event.data === "string") {
           let message: { type?: unknown; attempt?: unknown };
@@ -174,8 +176,8 @@ export class RelayPairCodes {
           return;
         }
         this.answer(current, new Uint8Array(event.data as ArrayBuffer));
-      });
-      socket.addEventListener("close", (event) => {
+      }, failed));
+      socket.addEventListener("close", socketHandler((event: CloseEvent) => {
         if (current.socket === socket) {
           current.socket = null;
           if (current.keepalive) { clearInterval(current.keepalive); current.keepalive = null; }
@@ -186,7 +188,7 @@ export class RelayPairCodes {
         if (current.attempt) this.endAttempt(current);
         if (Date.now() + REOPEN_MS < current.expires) current.reopen = setTimeout(() => { current.reopen = null; if (!current.done) void this.hold(current).then((held) => { if (held !== "held") this.finish(current); }); }, REOPEN_MS);
         else this.finish(current);
-      });
+      }, failed));
     });
   }
 

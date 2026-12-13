@@ -16,7 +16,8 @@ event="${EVENT_NAME:-}"
 # opt-in: unset or anything else is the hosted image, and deleting it is the way back): then they take a
 # same-repository pull request's route (route_pull_request), the pool while its queue is short, and Fast checks and
 # Integration tests its preferred labels (prefer), and its Rust PTY host the Rust runners by a pull request's rule
-# (route_rust). Its Native Windows install job stays hosted either way, and CI_LINUX_SELF_HOSTED_LABELS does not move it.
+# (route_rust). Its Native Windows install has an opt-in of its own (CI_QUEUE_WINVM, below), and
+# CI_LINUX_SELF_HOSTED_LABELS does not move it.
 queue_pool=false
 if [[ "$event" == merge_group && "${QUEUE_SELF_HOSTED:-}" == true ]]; then queue_pool=true; fi
 requested="${REQUESTED_LABELS:-}"
@@ -57,7 +58,7 @@ vm_busy=6
 vm_queue_limit=120
 # With the repository variable CI_VM_FIRST exactly "true" (an opt-in: unset or anything else keeps the rule above, and
 # deleting it is the way back) the VMs come first instead: a same-repository pull request's or an opted-in merge queue
-# run's browser jobs (vm_run_jobs of them: ui-regression and five parts) go there whenever that many VM runners can take
+# run's browser jobs (vm_run_jobs of them: ui-regression and six parts) go there whenever that many VM runners can take
 # them now and vm_reserve more stay free, busy pool or not, and herdr-core live contract (hc=) goes there instead of
 # GitHub-hosted when its vm_hc_jobs (one a supported hc version) fit so as well. The free runners come from the heartbeat CI_VM_RUNNERS (vm_free_runners below): a
 # VM a lane's remote check holds offers no runner, and a job sent to more VMs than are listening is never taken (seen
@@ -71,7 +72,7 @@ vm_queue_limit=120
 # maintainer's PC, which keeps Fast checks and Integration tests.
 vm_first=false
 if [[ "${VM_FIRST:-}" == true ]]; then vm_first=true; fi
-vm_run_jobs=6
+vm_run_jobs=7
 vm_hc_jobs=3
 vm_reserve=2
 
@@ -91,11 +92,19 @@ if jq -se 'length == 1 and (.[0] | type == "array" and length == 2 and all(.[]; 
 else
   vm_ci_labels='[]'
 fi
+# Hook kill tests' VM route (CI_HOOK_VM_LABELS): the CI-only VMs' labels exactly, as for their batches, else [] (hosted)
+if jq -se 'length == 1 and (.[0] | type == "array" and length == 2 and all(.[]; type == "string")
+      and ([.[] | ascii_downcase] | sort) == ["ovis-vm-ci","self-hosted"])' <<<"${HOOK_LABELS:-}" >/dev/null 2>&1; then
+  hook_labels='["self-hosted","ovis-vm-ci"]'
+else
+  hook_labels='[]'
+fi
 # The Linux runners' common label (CI_LINUX_COMMON_LABELS, ["self-hosted","ovis-linux"] exactly, in any case or order, else
 # []): the CI-only VMs and every non-VM pool runner carry it, the shared VMs not (their lanes' reserve stays). With it a
 # same-repository pull request's or an opted-in merge queue run's jobs never go GitHub-hosted: what the preferred
-# runners cannot take now waits for whichever of those frees first, the browser jobs and herdr-core live contract on it,
-# Fast checks and Integration tests on the pool (their Codex app server cases need UNIX_DIAG, which the VMs lack).
+# runners cannot take now waits for whichever of those frees first: the browser jobs, herdr-core live contract, Fast checks
+# and Integration tests all on it (a VM kernel without UNIX_DIAG gives the Codex app server cases the scrollback they test
+# for there, tmux-terminal.contract.test.ts).
 if jq -se 'length == 1 and (.[0] | type == "array" and length == 2 and all(.[]; type == "string")
       and ([.[] | ascii_downcase] | sort) == ["ovis-linux","self-hosted"])' <<<"${LINUX_COMMON_LABELS:-}" >/dev/null 2>&1; then
   linux_labels='["self-hosted","ovis-linux"]'
@@ -249,7 +258,7 @@ pool_jobs() {
       && { [[ -n "$winvm_why" ]] || (( winvm_taken > 0 )); } \
       && { [[ "$fast_prefer" == '[]' ]] || (( fast_wait > prefer_queue_limit )); } \
       && { [[ "$integration_prefer" == '[]' ]] || (( integration_wait > prefer_queue_limit )); } \
-      && { [[ "$vm_labels" == '[]' ]] || { (( vm_shared_wait > vm_queue_limit )) && { [[ "$vm_ci_labels" == '[]' ]] || (( vm_ci_wait > vm_queue_limit )); }; }; } \
+      && { [[ "$vm_labels" == '[]' ]] || { (( vm_shared_wait > vm_queue_limit )) && { [[ "$vm_ci_labels" == '[]' && "$hook_labels" == '[]' ]] || (( vm_ci_wait > vm_queue_limit )); }; }; } \
       && { [[ "$overflow_labels" == '[]' ]] || [[ "$event" != pull_request && "$queue_pool" != true ]] || (( overflow_wait > prefer_queue_limit )); }; then break; fi
   done
   echo "$longest $running $rust_longest $winvm_taken $fast_wait $fast_live $integration_wait $integration_live $vm_wait $vm_live $vm_queued $integration_queued $overflow_wait $overflow_live $vm_started $vm_ci_queued $vm_ci_started $vm_own_ci $vm_shared_wait $vm_shared_live $vm_ci_wait $vm_ci_live $common_queued $common_started"
@@ -343,9 +352,9 @@ route_pull_request() {
   if [[ "$queue_pool" == true ]]; then who="merge queue run"; fi
   if ! counts=$(pool_counts); then
     if [[ "$linux_labels" != '[]' ]]; then
-      echo "::warning::could not read the self-hosted runners' jobs; using CI_LINUX_COMMON_LABELS $linux_labels and the pool" >&2
+      echo "::warning::could not read the self-hosted runners' jobs; using CI_LINUX_COMMON_LABELS $linux_labels" >&2
       echo "linux=$linux_labels"
-      echo "pool=$default_labels"
+      echo "pool=$linux_labels"
       echo "hc=$linux_labels"
       return
     fi
@@ -359,8 +368,8 @@ route_pull_request() {
   if [[ "$overflow_labels" != '[]' ]]; then last_why="; last tier: $closed"; fi
   local pool
   if [[ "$linux_labels" != '[]' ]]; then
-    echo "Runner: self-hosted $default_labels (CI_LINUX_COMMON_LABELS: no hosted fallback; longest self-hosted wait ${waited}s, $running running, $who)" >&2
-    pool=$default_labels
+    echo "Runner: self-hosted $linux_labels (CI_LINUX_COMMON_LABELS: no hosted fallback; longest self-hosted wait ${waited}s, $running running, $who)" >&2
+    pool=$linux_labels
   elif (( waited > queue_limit )); then
     echo "Runner: ubuntu-24.04 (a self-hosted job has waited ${waited}s for a runner, $who)" >&2
     pool=$hosted
@@ -371,15 +380,18 @@ route_pull_request() {
     echo "Runner: self-hosted $default_labels (longest self-hosted wait ${waited}s, $running running, $who)" >&2
     pool=$default_labels
   fi
-  # The VMs' kernel has no UNIX_DIAG, so `ss` there names no Unix socket's peer, which Fast checks' and Integration
-  # tests' Codex app server cases read: only the browser jobs go there (pool= keeps the others' route).
-  local vm_ready=false browser_vm="" free="" ci_free=0 shared_free=0 vm_free hc_vm=""
+  # Without the common label only the browser jobs go to the VMs (pool= keeps Fast checks' and Integration tests' route);
+  # with it, pool= is the common label too.
+  local vm_ready=false browser_vm="" free="" ci_free=0 shared_free=0 vm_free hc_vm="" hook_vm=false
   if [[ -z "$(vm_unready)" ]] && (( vm_wait <= vm_queue_limit )) && ! (( vm_live == 0 && vm_wait > offline_wait )); then vm_ready=true; fi
   if [[ "$vm_first" == true && -z "$(vm_unready)" ]] && vm_free=$(vm_free_runners "$vm_live" "$vm_queued" "$vm_started" "$vm_ci_queued" "$vm_ci_started" "$vm_own_ci" "$common_queued" "$common_started"); then
     read -r free ci_free shared_free <<<"$vm_free"
     # each kind on its own queue: a long wait, or a wait with none of its jobs running, closes that kind alone
     if (( vm_shared_wait > vm_queue_limit )) || (( vm_shared_live == 0 && vm_shared_wait > offline_wait )); then shared_free=0; fi
     if (( vm_ci_wait > vm_queue_limit )) || (( vm_ci_live == 0 && vm_ci_wait > offline_wait )); then ci_free=0; fi
+    # Hook kill tests first: it has only a CI-only VM or GitHub-hosted, while the browser and live contract jobs can take
+    # any Linux runner, so it takes its CI-only runner before they are counted
+    if [[ "$hook_labels" != '[]' ]] && (( ci_free >= 1 )); then hook_vm=true; ci_free=$((ci_free - 1)); fi
     browser_vm=$(vm_batch "$vm_run_jobs")
   fi
   if [[ "$vm_first" == true ]]; then
@@ -416,6 +428,19 @@ route_pull_request() {
     echo "linux=$pool"
   fi
   if [[ "$vm_first" == true && -n "$free" ]]; then hc_vm=$(vm_batch "$vm_hc_jobs"); fi
+  # the live contract's jobs on the CI-only label, or on the common one, which they may take as well
+  if [[ -n "$hc_vm" && "$hc_vm" == "$vm_ci_labels" ]] || [[ -z "$hc_vm" && "$linux_labels" != '[]' ]]; then
+    ci_free=$(( ci_free > vm_hc_jobs ? ci_free - vm_hc_jobs : 0 ))
+  fi
+  # Hook kill tests: a CI-only VM's Docker API of its own (scripts/self-hosted-runner/hook-docker-proxy.ts) when
+  # CI_HOOK_VM_LABELS opts in and one of those runners was free (taken above, before this run's other jobs);
+  # GitHub-hosted else, as before
+  if [[ "$hook_vm" == true ]]; then
+    echo "Hook kill tests: self-hosted $hook_labels (CI_HOOK_VM_LABELS: a CI-only runner free, taken before this run's other VM jobs)" >&2
+    echo "hook=$hook_labels"
+  elif [[ "$hook_labels" != '[]' ]]; then
+    echo "Hook kill tests: ubuntu-24.04 (CI_HOOK_VM_LABELS: no CI-only runner free)" >&2
+  fi
   if [[ -n "$hc_vm" ]]; then
     echo "herdr-core live contract: self-hosted $hc_vm (CI_VM_FIRST, $free VM runners free after this run's browser jobs, $ci_free CI-only and $shared_free shared, for its $vm_hc_jobs jobs)" >&2
     echo "hc=$hc_vm"
@@ -511,10 +536,12 @@ route_rust() {
 
 # Native Windows install: winvm, the Windows 11 VM on the maintainer's PC, while its launcher says its one runner
 # waits for a job (scripts/self-hosted-runner/winvm-runner.sh writes the Unix time into the repository variable
-# CI_WINVM_READY every minute while it listens, and 0 once a job starts or it stops). Anything else gets
-# windows-latest: hosted_only, a fork pull request, an event other than a pull request or a push (WINVM_READY is
-# empty for a workflow that calls ci.yml), a draft pull request (its job fails at its first step without running a
-# test, and on winvm that would spend the VM's whole round), a mark that is missing or older than three minutes, and a job of winvm's
+# CI_WINVM_READY every minute while it listens, and 0 once a job starts or it stops), for a merge queue run whose
+# repository opted winvm in (CI_QUEUE_WINVM "true", apart from the Linux jobs' CI_QUEUE_SELF_HOSTED: a queued change
+# runs on the maintainer's PC there, ovis-sh/ovis#5998) and a push: winvm runs one job a round,
+# and the merge queue waits on this required job, so a pull request's run keeps windows-latest and leaves winvm to the
+# queue. Anything else gets windows-latest: hosted_only, any pull request, another event (WINVM_READY is empty for a
+# workflow that calls ci.yml), a mark that is missing or older than three minutes, and a job of winvm's
 # label already queued or running (winvm runs one job a round; a second would wait for the next round, or forever
 # when the launcher stops after the first) or a jobs list the API does not give. winvm_why is decided before the
 # routes read the jobs, so their one read knows whether winvm's jobs matter: empty while they do.
@@ -525,12 +552,12 @@ now=$(date +%s)
 winvm_why=""
 if [[ "${HOSTED_ONLY:-}" == true ]]; then
   winvm_why="called with hosted_only"
-elif [[ ("$event" == pull_request || "$event" == pull_request_target) && "${HEAD_REPO:-}" != "${REPOSITORY:-}" ]]; then
-  winvm_why="pull request from fork ${HEAD_REPO:-unknown}"
-elif [[ "$event" != pull_request && "$event" != push ]]; then
+elif [[ "$event" == pull_request || "$event" == pull_request_target ]]; then
+  winvm_why="a pull request: winvm is kept for the merge queue"
+elif [[ "$event" == merge_group && "${QUEUE_WINVM:-}" != true ]]; then
+  winvm_why="a merge queue run, and CI_QUEUE_WINVM does not opt winvm in"
+elif [[ "$event" != merge_group && "$event" != push ]]; then
   winvm_why="${event:-no event}"
-elif [[ "${PR_DRAFT:-}" == true ]]; then
-  winvm_why="a draft pull request, whose job runs no test"
 elif ! [[ "$ready" =~ ^[1-9][0-9]{0,11}$ ]]; then
   winvm_why="winvm's runner is not waiting for a job (CI_WINVM_READY ${ready:-unset})"
 elif (( now - ready > 180 || ready - now > 60 )); then
@@ -543,6 +570,7 @@ pool_line=$(sed -n 's/^pool=//p' <<<"$line")
 # herdr-core live contract: the VM runners when CI_VM_FIRST sent it there, else GitHub-hosted (ci.yml reads
 # CI_HC_LIVE_LABELS first, and keeps a fork's run hosted before reading either)
 hc_line=$(sed -n 's/^hc=//p' <<<"$line")
+hook_line=$(sed -n 's/^hook=//p' <<<"$line")
 common_route=$(sed -n 's/^common=//p' <<<"$line")
 line=$(grep -m 1 '^linux=' <<<"$line")
 rust_line=$(route_rust)
@@ -626,6 +654,8 @@ if [[ "$hc" == "$linux" ]]; then
   echo "herdr-core live contract: $hc (not the fastest machines' labels, and never the shared pool)" >&2
 fi
 echo "hc=$hc"
+# Hook kill tests: a CI-only VM when the route found one free for it (route_pull_request), else GitHub-hosted
+echo "hook=${hook_line:-$hosted}"
 
 if [[ -n "$winvm_why" ]]; then
   why=$winvm_why

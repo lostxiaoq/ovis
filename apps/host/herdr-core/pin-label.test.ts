@@ -14,7 +14,7 @@ const AGENT = { app: "claude-code", state: "idle" };
  * hc's label and event calls over terminals held here: a label write comes back as hc tells it, a
  * `labels` event. `early` events reach the stream before its snapshot does, as hc may send them.
  */
-function fakeCore(terminals: Held[]) {
+function fakeCore(terminals: Held[], id = "c1") {
   const written: { terminal: string; labels: Record<string, string> }[] = [];
   const state = { failing: false, early: [] as Record<string, unknown>[], held: null as Record<string, unknown>[] | null, answer: null as Promise<void> | null };
   let writing = Promise.withResolvers<void>();
@@ -23,7 +23,7 @@ function fakeCore(terminals: Held[]) {
   let opened = Promise.withResolvers<void>();
   const tell = (event: Record<string, unknown>) => onData?.(new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", method: "event", params: event })}\n`));
   const hc = {
-    hello: async () => ({ version: "0.1.17", core: { id: "c1", name: "lab" } }),
+    hello: async () => ({ version: "0.1.17", core: { id, name: "lab" } }),
     call: async (method: string, params: { terminal: string; labels: Record<string, string> }) => {
       if (method !== "terminal.label") throw new Error(`unexpected ${method}`);
       if (state.failing) throw new Error("hc is not answering");
@@ -81,6 +81,29 @@ function bridge(core: ReturnType<typeof fakeCore>, preferences: PreferenceStore,
 }
 
 describe("bridgePins", () => {
+  it("never takes a pin of one core's terminal for another core's terminal of the same address, and keeps it for its own", async () => {
+    const dir = stateDir();
+    const preferences = store(dir, ["local:t1"]);
+    // the app's own session's core, where t1 is a pinned agent
+    const own = fakeCore([{ address: "t1", state: "live", labels: { "herdr.pinned": "1" } }], "core-ovis");
+    const first = bridge(own, preferences, dir);
+    await own.opened();
+    await first.idle();
+    first.stop();
+    // the shared session's core, where another agent happens to have the address t1
+    const shared = fakeCore([{ address: "t1", state: "live", labels: {} }], "core-default");
+    const second = bridge(shared, preferences, dir);
+    await shared.opened();
+    await second.idle();
+    expect({ written: shared.written, pins: preferences.get().pins }).toEqual({ written: [], pins: ["local:t1"] });
+    second.stop();
+    const back = fakeCore([{ address: "t1", state: "live", labels: { "herdr.pinned": "1" } }], "core-ovis");
+    const third = bridge(back, preferences, dir);
+    await back.opened();
+    await third.idle();
+    expect({ written: back.written, pins: preferences.get().pins }).toEqual({ written: [], pins: ["local:t1"] });
+  });
+
   it("keeps both sides' pins when they first meet, and only this PC's agent pins", async () => {
     const dir = stateDir();
     const preferences = store(dir, ["local:t2", "local:workspace:s1", "remote:t9"]);

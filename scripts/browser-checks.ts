@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import { demoOnlyScripts, serialBrowserScripts } from "./ci-browser-parallel.ts";
+import { refuseHeavyHere } from "./no-heavy-here.ts";
 
 const REPO = resolve(import.meta.dir, "..");
 const DEFAULT_LIMIT = 12;
@@ -122,7 +123,7 @@ export const BROWSER_SURFACES: readonly BrowserSurface[] = [
   {
     id: "account",
     summary: "Account sign-in, signed PC/device list, join approvals and device security",
-    sources: /^(?:apps\/web\/src\/components\/(?:Account|AccessGate|Device)|apps\/web\/src\/lib\/(?:account|i18n\/devices)|server\/(?:account\/|(?:(?:platform|herdr-host|terminal|agents|panes|services|routes)\/(?:[\w-]+\/)*)?(?:auth|devices|access)\.ts)|packages\/(?:protocol|mux|crypto)\/account)/,
+    sources: /^(?:apps\/web\/src\/components\/(?:Account|AccessGate|Device)|apps\/web\/src\/lib\/(?:account|i18n\/devices)|server\/(?:account\/|(?:(?:platform|herdr-host|terminal|agents|panes|services|routes)\/(?:[\w-]+\/)*)?(?:auth|devices|access)\.ts)|packages\/(?:protocol|mux|crypto)\/account|packages\/account\/)/,
     scripts: /^scripts\/(?:account-|relay-account-|my-pcs-|device-security-|security-summary-|lan-exposure-notice-|ui-access-)/,
   },
   {
@@ -293,7 +294,7 @@ function buildIndex(root: string): RepoIndex {
     return list;
   };
 
-  const sources = ["apps/web/src", ...HOST_ROOTS, "packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm", "apps/web/site/demo"]
+  const sources = ["apps/web/src", ...HOST_ROOTS, "packages/protocol", "packages/crypto", "packages/mux", "packages/ghostty-wasm", "packages/account", "apps/web/site/demo"]
     .flatMap((dir) => walkFiles(root, dir))
     .filter((file) => INDEXED_SOURCE.test(file) && !TEST_SOURCE.test(file));
 
@@ -358,6 +359,8 @@ function buildIndex(root: string): RepoIndex {
 
   return { scripts, demoSet, timings, scriptFiles, scriptDirectTargets, scriptTokens, sourceTokens, tokenDocFreq, importersOf };
 }
+
+const GUARD = "bun scripts/no-heavy-here.ts 'bun scripts/browser-checks.ts' && ";
 
 function commandFor(script: string, kind: BrowserScriptKind): string {
   return kind === "demo" ? `bun ${script}` : `bun run check run --build bun ${script}`;
@@ -694,7 +697,8 @@ export function runCli(argv: readonly string[], root = REPO): number {
         ? `BROWSER_SCRIPTS=${list} bun scripts/ci-browser-parallel.ts`
         : `BROWSER_SCRIPTS=${list} bun run check run --build -- bun scripts/ci-browser-parallel.ts`;
     const shell = needsShellBuild(plan.matches.map((match) => match.script), root) ? "bun run build:shell && " : "";
-    console.log(`\nRun ${plan.matches.length === 1 ? "it" : "these"} (or pass --run):\n  ${shell}${quick}`);
+    // the guard first, so the copied command refuses on a marked PC before any build, as --run does
+    console.log(`\nRun ${plan.matches.length === 1 ? "it" : "these"} (or pass --run):\n  ${GUARD}${shell}${quick}`);
     return 0;
   }
   console.log("");
@@ -702,6 +706,7 @@ export function runCli(argv: readonly string[], root = REPO): number {
 }
 
 if (import.meta.main) {
+  if (process.argv.includes("--run")) refuseHeavyHere("bun scripts/browser-checks.ts --run");
   try {
     process.exit(runCli(process.argv.slice(2)));
   } catch (error) {

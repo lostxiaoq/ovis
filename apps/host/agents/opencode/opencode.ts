@@ -330,7 +330,7 @@ export function opencodeTurns(records: readonly (OpencodeRecord | null)[]): Conv
   return turns.filter((turn) => turn.parts.length > 0);
 }
 
-export interface RowMeta { id: string; seq: number; type: string; updated: number; size: number; partsUpdated?: string | null; partsMaxUpdated?: number | null }
+export interface RowMeta { id: string; seq: number; type: string; updated: number; size: number; partsUpdated?: string | null | undefined; partsMaxUpdated?: number | null }
 
 export function pageStart(rows: Iterable<RowMeta>, floor: number, widen: boolean, window = OPENCODE_WINDOW_BYTES, pagePrompts = MAX_PAGE_PROMPTS): number {
   let bytes = 0;
@@ -349,7 +349,7 @@ export function pageStart(rows: Iterable<RowMeta>, floor: number, widen: boolean
   return floor;
 }
 
-export type OpencodePage = { before?: string; since?: string; from?: string; prompts?: number };
+export type OpencodePage = { before?: string | undefined; since?: string | undefined; from?: string | undefined; prompts?: number | undefined };
 
 function pagePrompts(page: OpencodePage): number {
   const asked = page.prompts;

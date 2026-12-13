@@ -1,9 +1,11 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
     "lib": [
       "ES2022",
       "ES2024.Promise",
+      "ESNext.Disposable",
       "DOM",
       "DOM.Iterable"
     ],
@@ -25,7 +27,25 @@
       "path": "../../packages/crypto/vendor/paseo-e2ee"
     },
     {
-      "path": "../../packages/tsconfig.web.json"
+      "path": "../../packages/account/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/ghostty-wasm/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/fap-link/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/sdk/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/crypto/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/protocol/tsconfig.web.json"
+    },
+    {
+      "path": "../../packages/mux/tsconfig.web.json"
     }
   ],
   "include": [

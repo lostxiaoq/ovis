@@ -20,6 +20,7 @@ import { PALETTE_JA } from "./i18n/palette.ja.ts";
 import { RELAY_JA } from "./i18n/relay.ja.ts";
 import { DASHBOARD_JA } from "./i18n/dashboard.ja.ts";
 import { RUNTIME_MOVE_JA } from "./i18n/runtime-move.ja.ts";
+import { MOVE_SUGGESTION_JA } from "./i18n/move-suggestion.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
 
 /**
@@ -145,6 +146,7 @@ const BASE: Record<string, string> = {
   "{current} of {total}": "{total}件中{current}件目",
   "Recent folders": "最近のフォルダー",
   "Dismiss": "閉じる",
+  "OK": "OK",
   "Input line": "入力欄",
   "Settings": "設定",
   "PCs": "PC",
@@ -215,6 +217,12 @@ const BASE: Record<string, string> = {
   "Ovis on this PC is running but not answering right now. Try it again in a moment, or start a new herdr here.": "この PC の Ovis は動作していますが、今は応答していません。少し待ってからもう一度試すか、ここで新しい herdr を起動してください。",
   "The Ovis chosen on this PC serves herdr-core from a socket that is not this SSH account's own, so it was not used. Choose again, or start a new herdr here.": "この PC で選んだ Ovis は、この SSH アカウントのものではないソケットで herdr-core を提供しているため、使いませんでした。選び直すか、ここで新しい herdr を起動してください。",
   "Choosing this PC's Ovis server over SSH requires Linux or macOS": "SSH でこの PC の Ovis サーバーを選ぶには Linux または macOS が必要です",
+  "Another program on this computer answered on the port Ovis opened for its SSH connection to this PC, so Ovis did not send it this PC's access key. Reconnect to try another port; if this keeps happening, close that program.": "このコンピューターの別のプログラムが、Ovis がこの PC への SSH 接続用に開いたポートで応答したため、Ovis はそのプログラムにこの PC のアクセスキーを送りませんでした。再接続して別のポートで試してください。繰り返し起きる場合は、そのプログラムを終了してください。",
+  "This PC's bridge registration in the folder older releases used offers a protected connection, which only Ovis's own folder may do, so Ovis did not send it its key. Update Ovis on that PC, and check what runs there if you did not change it.": "以前のリリースが使っていたフォルダーにあるこの PC のブリッジ登録が保護された接続を提示していますが、それができるのは Ovis 自身のフォルダーだけなので、Ovis はキーを送りませんでした。その PC の Ovis を更新し、心当たりがなければそこで何が動いているか確認してください。",
+  "This PC's bridge used a protected connection before and now offers none, so Ovis did not send it its key. Update Ovis on that PC, and check what runs there if you did not change it.": "この PC のブリッジは以前は保護された接続を使っていましたが、今は提供していないため、Ovis はキーを送りませんでした。その PC の Ovis を更新し、変更した覚えがなければそこで何が動いているか確認してください。",
+  "This PC's bridge registration at {path} is a link, or other users could change it, so Ovis did not trust it. Fix the permissions on {path}: owned by you, not writable by group or others, and not a link.": "この PC のブリッジ登録 {path} はリンクか、ほかのユーザーが変更できるため、Ovis は信頼しませんでした。{path} の権限を直してください: 自分の所有で、グループやほかのユーザーが書き込めず、リンクではないこと。",
+  "This PC's home folder {path} can be changed by other accounts, so Ovis did not trust it. Run chmod g-w,o-w ~ on that PC, then try again.": "この PC のホームフォルダー {path} はほかのアカウントが変更できるため、Ovis は信頼しませんでした。その PC で chmod g-w,o-w ~ を実行してから、もう一度お試しください。",
+  "Ovis cannot stop this PC's older bridge safely from here, because it cannot be sure the program it would stop is that bridge. Stop that bridge on the PC, then reconnect; herdr sessions keep running.": "Ovis はこの PC の古いブリッジをここから安全に停止できません。停止しようとするプログラムがそのブリッジだと確かめられないためです。その PC でブリッジを停止してから再接続してください。herdr のセッションは実行されたままです。",
   "Browse files": "ファイルを参照",
   "Copy link": "リンクをコピー",
   "Find…": "検索…",
@@ -381,6 +389,7 @@ const BASE: Record<string, string> = {
   "This browser is not signed in to this PC any more. Pair it again in Settings → PCs & devices.": "このブラウザーはもうこの PC にサインインしていません。設定 → PCとデバイスでもう一度ペアリングしてください。",
   "That item no longer exists on the PC. Refresh and try again.": "その項目は PC にもうありません。更新してからもう一度お試しください。",
   "It changed on the PC while you were acting. Check it and try again.": "操作中に PC 側で変更されました。確認してからもう一度お試しください。",
+  "The move's details did not come in time. Try again.": "移行の情報が時間内に届きませんでした。もう一度お試しください。",
   "The PC took too long to answer. Try again.": "PC の応答に時間がかかりすぎました。もう一度お試しください。",
   "OpenCode did not confirm the answer. Check the question before sending again.": "OpenCode から回答の受信確認が届きませんでした。再送する前に質問を確認してください。",
   "The PC could not do that. Try again; if it keeps failing, restart Ovis on the PC.": "PC でその操作を実行できませんでした。もう一度お試しください。失敗が続く場合は PC で Ovis を再起動してください。",
@@ -735,6 +744,12 @@ const BASE: Record<string, string> = {
   "This can only be done on that PC itself.": "これはそのPC本体でしかできません。",
   "This PC is locked: only devices approved on its own screen can open it.": "このPCはロックされています。このPCの画面で承認したデバイスだけが開けます。",
   "Last checked {when}": "最終確認: {when}",
+  "Security downgraded. Update Ovis on {name}.": "セキュリティが低下しています。{name} の Ovis を更新してください。",
+  "Update Ovis on {name} for a safer connection.": "より安全な接続のため、{name} の Ovis を更新してください。",
+  "An older Ovis helper is still running on {name}. It stops when that PC restarts, or run {command} there. An Ovis on another computer may be out of date; update it.": "{name} で古い Ovis ヘルパーがまだ動いています。その PC を再起動すると止まります。その PC で {command} を実行しても止められます。別のコンピューターの Ovis が古いままかもしれません。更新してください。",
+  "An older Ovis helper is still running on {name}. It stops when that PC restarts. An Ovis on another computer may be out of date; update it.": "{name} で古い Ovis ヘルパーがまだ動いています。その PC を再起動すると止まります。別のコンピューターの Ovis が古いままかもしれません。更新してください。",
+  "Security downgraded: {name} turned its stronger encryption off.": "セキュリティが低下しました: {name} でより強力な暗号化がオフにされました。",
+  "{name} turned off stronger encryption.": "{name} が強化暗号化をオフにしました。",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
@@ -756,6 +771,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   relay: RELAY_JA,
   dashboard: DASHBOARD_JA,
   "runtime-move": RUNTIME_MOVE_JA,
+  "move-suggestion": MOVE_SUGGESTION_JA,
 };
 
 export const JA: Record<string, string> = Object.assign({}, ...Object.values(JA_PARTS));

@@ -31,7 +31,7 @@ import { RelayService } from "./service.ts";
 import type { RelayServiceOptions } from "./service.ts";
 import { MIN_SUPPORTED_CLIENT_VERSION } from "./client-floor.ts";
 import { bounded, deferred, TestClock } from "./test-helpers.ts";
-import { relayClock } from "./session.ts";
+import { relayClock } from "./clock.ts";
 import { unitHerdrOnly } from "../../../scripts/test-herdr.ts";
 import { FakeAccountService } from "../../../packages/mux/account-service-fake.ts";
 import { newRecordId, signAccountRecord } from "../../../packages/crypto/account-records.ts";
@@ -42,7 +42,13 @@ import { ask, ended, linkRecord, pairingPc, sendLink, setUpFor, signedInWith, vo
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
-async function fixture(serveOnly?: boolean, options: Partial<RelayServiceOptions> = {}, appOptions: NonNullable<Parameters<typeof createServer>[0]> = {}) {
+/**
+ * A test's own service options, each one exact: an explicit undefined would erase the fixture's default before it
+ * (the loopback relay, the loopback connect, a machine's account service) and reach Ovis's real relays instead.
+ */
+type ServiceOverrides = { readonly [K in keyof RelayServiceOptions]?: Exclude<RelayServiceOptions[K], undefined> };
+
+async function fixture(serveOnly?: boolean, options: ServiceOverrides = {}, appOptions: NonNullable<Parameters<typeof createServer>[0]> = {}) {
   let attempts = 0;
   const hostOptions = { port: 0, pairGuestGapMs: 0, limiters: {
     perAddress: { async limit() { attempts++; return { success: true }; } },
@@ -92,7 +98,7 @@ async function fixture(serveOnly?: boolean, options: Partial<RelayServiceOptions
   const account = new FakeAccountService();
   const accountService = { url: "https://account.fixture.test", fetch: (request: Request) => account.fetch(request) };
   let app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, accountOpensAll: false,
-    sidecar: false, tailscaleServeOnly: serveOnly, accountService, ...appOptions, relay: service });
+    sidecar: false, ...(serveOnly === undefined ? {} : { tailscaleServeOnly: serveOnly }), accountService, ...appOptions, relay: service });
   cleanup.push(async () => { await service.shutdown(); await app.stop(); });
   return {
     stateDir,
@@ -112,8 +118,8 @@ async function fixture(serveOnly?: boolean, options: Partial<RelayServiceOptions
     },
     /** A call from this PC itself. The machine profile's local owner is the caller on its socket in the state folder. */
     local(path: string, init: { method?: string; headers?: Record<string, string> } = {}) {
-      if (appOptions.profile === "machine") return fetch("http://localhost" + path, { method: init.method, unix: join(stateDir, "serve.sock"), headers: { origin: "http://localhost", ...init.headers } });
-      return fetch(this.base + path, { method: init.method, headers: { origin: this.base, ...init.headers } });
+      if (appOptions.profile === "machine") return fetch("http://localhost" + path, { ...(init.method === undefined ? {} : { method: init.method }), unix: join(stateDir, "serve.sock"), headers: { origin: "http://localhost", ...init.headers } });
+      return fetch(this.base + path, { ...(init.method === undefined ? {} : { method: init.method }), headers: { origin: this.base, ...init.headers } });
     },
     async start() {
       const response = await this.request("/start", "POST");
@@ -651,7 +657,7 @@ it("signs a suite record with this PC's identity for a device that offers the st
   const f = await fixture();
   await f.start();
   // the last seq there is: the identity that issued it can issue no other, a new identity starts again from the clock
-  writeFileSync(join(f.stateDir, "relay", "suites.json"), JSON.stringify({ v: 1, seq: Number.MAX_SAFE_INTEGER, suites: [1] }));
+  writeFileSync(join(f.stateDir, "relay", "suites.json"), JSON.stringify({ v: 1, seq: Number.MAX_SAFE_INTEGER, suites: [2, 1] }));
   const open = async (offer: RelayOffer) => {
     const store = new MemoryStore();
     const channel = await bounded(openRelayChannel(offer, { store,
@@ -659,16 +665,45 @@ it("signs a suite record with this PC's identity for a device that offers the st
     cleanup.push(() => channel.close());
     expect(channel.server.features).toContain(E2EE_SUITE);
     await bounded(channel.historySaved!, 10_000, "the suite history's write");
-    expect(channel.security).toEqual({ suite: 1 });
+    expect(channel.security).toEqual({ suite: 2 });
     const record = store.saved?.suite?.record;
     expect(record !== undefined && verifySuiteRecord(record, offer.server_id)).toBe(true);
-    expect(record?.suites).toEqual([1]);
+    expect(record?.suites).toEqual([2, 1]);
     return record!;
   };
   expect((await open(await f.offer())).seq).toBe(Number.MAX_SAFE_INTEGER);
   await f.service.resetIdentity();
   expect(existsSync(join(f.stateDir, "relay", "suites.json"))).toBe(false);
   expect((await open(await f.offer())).seq).toBeLessThan(Number.MAX_SAFE_INTEGER);
+});
+
+it("runs suite 2 with a [2, 1] record, then suite 1 with pc_suite_off and a [1] record once OVIS_RELAY_SUITE2=0 is set on the running PC", async () => {
+  const f = await fixture();
+  await f.start();
+  const offer = await f.offer();
+  const store = new MemoryStore();
+  const open = async (through: RelayOffer) => {
+    const channel = await bounded(openRelayChannel(through, { store,
+      socket: (url) => { const target = new URL(url); return new WebSocket(`ws://127.0.0.1:${f.localRelay.port}${target.pathname}${target.search}`); } }));
+    cleanup.push(() => channel.close());
+    await bounded(channel.historySaved!, 10_000, "the suite history's write");
+    return channel;
+  };
+  const channel = await open(offer);
+  expect(channel.server.features).toContain(E2EE_SUITE);
+  expect(channel.security).toEqual({ suite: 2 });
+  const record = store.saved?.suite?.record;
+  expect(record !== undefined && verifySuiteRecord(record, offer.server_id)).toBe(true);
+  expect(record?.suites).toEqual([2, 1]);
+  // the kill switch, read by the running PC for the next connection: suite 1, said once, and a record over [1]
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  process.env["OVIS_RELAY_SUITE2"] = "0";
+  cleanup.push(() => { delete process.env["OVIS_RELAY_SUITE2"]; warn.mockRestore(); });
+  channel.close();
+  // signed in this time: the offer's code was spent by the first pairing
+  const { code: _, ...signIn } = offer;
+  expect((await open(signIn)).security).toEqual({ suite: 1, notice: "pc_suite_off" });
+  expect(store.saved?.suite?.record?.suites).toEqual([1]);
 });
 
 it("creates a new active code when the relay offer has none to reuse", async () => {
@@ -1122,7 +1157,11 @@ async function regionalFixture({ rtt = { global: 130, regional: 13 } as Record<s
     synced: synced as { global: ReturnType<typeof deferred<void>>; regional: ReturnType<typeof deferred<void>>; [key: string]: ReturnType<typeof deferred<void>> },
     lost: lost as { global: ReturnType<typeof deferred<void>>; regional: ReturnType<typeof deferred<void>>; [key: string]: ReturnType<typeof deferred<void>> },
     probed, signals, service, post,
-    async offer() { return decodeOffer(((await (await post("/offer")).json()) as { url: string }).url)!; },
+    async offer(): Promise<RelayOffer & { code: string }> {
+      const offer = decodeOffer(((await (await post("/offer")).json()) as { url: string }).url);
+      if (offer?.code === undefined) throw new Error("The fresh offer carries no pairing code");
+      return { ...offer, code: offer.code };
+    },
     async link() { return decodeOffer(((await (await post("/link")).json()) as { url: string }).url)!; } };
 }
 
@@ -1434,7 +1473,7 @@ it("end to end: the hosted app's code screen finds the PC through the relay and 
   expect(f.app.context.services.devices.list(null).some((device) => device.via_relay)).toBe(true);
 });
 
-async function machineFixture(appOptions: NonNullable<Parameters<typeof createServer>[0]> = {}, relayOptions: Partial<RelayServiceOptions> = {}) {
+async function machineFixture(appOptions: NonNullable<Parameters<typeof createServer>[0]> = {}, relayOptions: ServiceOverrides = {}) {
   const account = new FakeAccountService();
   const options = { profile: "machine" as const, accountService: { url: "https://account.test", fetch: account.fetch }, ...appOptions };
   const f = await fixture(false, { accountService: "https://account.test", accountFetch: account.fetch, ...relayOptions }, options);

@@ -1,441 +1,92 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { act, createElement, type RefObject } from "react";
-import { EMPTY_DRAFT } from "./draft.ts";
-import type { GhosttyFit, GhosttyTerminal } from "./ghostty/terminal.ts";
-import { FrameGate } from "./inputRow.ts";
-import { NO_STICKY_MODIFIERS } from "./keys.ts";
-import { MachineSessionRegistry } from "./machineSession.ts";
-import { openPage, type Page } from "./page.fixture.ts";
-import { hyperlinkFilter } from "./terminalFileLinks.ts";
+import { describe, expect, it } from "bun:test";
+import { act } from "react";
+import { SUPPORTED_AGENT_KINDS } from "../../../../packages/protocol/supported-agents.ts";
 import { viewRows } from "./terminalScreen.ts";
-import { useTerminalMount, type TerminalMountDeps } from "./useTerminalMount.ts";
+import { dispatchTouch, PANE, terminalMountHarness, type LayoutBox } from "./useTerminalMount.fixture.ts";
+import { predictionStatus } from "./predictionStatus.ts";
 
-class FakeSocket {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSING = 2;
-  static readonly CLOSED = 3;
-  static all: FakeSocket[] = [];
-  readyState = FakeSocket.CONNECTING;
-  readonly sent: { type: string; [key: string]: unknown }[] = [];
-  private readonly listeners = new Map<string, ((event: unknown) => void)[]>();
-  constructor(readonly url: string) { FakeSocket.all.push(this); }
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
-  }
-  send(data: string): void { this.sent.push(JSON.parse(data)); }
-  close(): void { this.readyState = FakeSocket.CLOSED; }
-  open(): void {
-    this.readyState = FakeSocket.OPEN;
-    for (const listener of this.listeners.get("open") ?? []) listener({});
-  }
-  receive(message: unknown): void {
-    const data = JSON.stringify(message);
-    for (const listener of this.listeners.get("message") ?? []) listener({ data });
-  }
-}
+describe("useTerminalMount pane geometry", () => {
+  const { mountTerminal } = terminalMountHarness();
 
-const PANE = "w1:p1";
-const COLORS = { background: "#000000", foreground: "#ffffff", cursor: "#ffffff", selectionBackground: "#333333" };
-
-interface LayoutBox {
-  clientWidth: number;
-  clientHeight: number;
-  scrollWidth: number;
-  scrollHeight: number;
-  scrollTop: number;
-  scrollLeft: number;
-}
-
-function attachBox(el: HTMLElement, box: LayoutBox): void {
-  Object.defineProperties(el, {
-    clientWidth: { configurable: true, get: () => box.clientWidth },
-    clientHeight: { configurable: true, get: () => box.clientHeight },
-    scrollWidth: { configurable: true, get: () => box.scrollWidth },
-    scrollHeight: { configurable: true, get: () => box.scrollHeight },
-    scrollTop: {
-      configurable: true,
-      get: () => box.scrollTop,
-      set: (value: number) => {
-        const max = Math.max(0, box.scrollHeight - box.clientHeight);
-        box.scrollTop = Math.max(0, Math.min(max, Number(value) || 0));
-      },
-    },
-    scrollLeft: {
-      configurable: true,
-      get: () => box.scrollLeft,
-      set: (value: number) => {
-        const max = Math.max(0, box.scrollWidth - box.clientWidth);
-        box.scrollLeft = Math.max(0, Math.min(max, Number(value) || 0));
-      },
-    },
+  it("parses queued observer output on the old grid and the repaint on the new grid", async () => {
+    const { term, ws, deps } = await mountTerminal({ cols: 80, rows: 24, deps: { observeRef: { current: true } } });
+    const parsed: number[][] = [];
+    const settled: number[] = [];
+    deps.onInputRowFrameRef.current = () => settled.push(term.cols);
+    await new Promise<void>((resolve) => {
+      term.onWriteParsed(() => {
+        parsed.push([term.cols, viewRows(term).cursorX]);
+        if (parsed.length === 3) resolve();
+      });
+      ws.receive({ type: "pty-data", pane_id: PANE, data: "\x1b[1;70H" });
+      ws.receive({ type: "pty-data", pane_id: PANE, data: "\x1b[1;75H" });
+      ws.receive({ type: "pane-geometry", pane_id: PANE, cols: 40, rows: 24 });
+      ws.receive({ type: "pty-data", pane_id: PANE, data: "\x1b[1;70H", replay: true });
+    });
+    expect(parsed).toEqual([[80, 69], [80, 74], [40, 39]]);
+    expect(settled).toEqual([40]);
   });
-  Object.defineProperty(el, "scrollBy", {
-    configurable: true,
-    value: (x: number | ScrollToOptions, y = 0) => {
-      const dx = typeof x === "number" ? x : (x.left ?? 0);
-      const dy = typeof x === "number" ? y : (x.top ?? 0);
-      el.scrollLeft = box.scrollLeft + dx;
-      el.scrollTop = box.scrollTop + dy;
-    },
-  });
-  Object.defineProperty(el, "scrollTo", {
-    configurable: true,
-    value: (x: number | ScrollToOptions, y?: number) => {
-      if (typeof x === "number") {
-        el.scrollLeft = x;
-        if (y !== undefined) el.scrollTop = y;
+
+  it.each([80, 100])("settles only fresh output after a queued observer resize and a return or promotion to %d columns", async (cols) => {
+    const { term, ws, deps } = await mountTerminal({ cols: 80, rows: 24, deps: { observeRef: { current: true } } });
+    const settled: [number, boolean][] = [];
+    deps.onInputRowFrameRef.current = () => settled.push([viewRows(term).cursorX, deps.frameGateRef.current.reflowing]);
+    const geometry = (cols: number) => ws.receive({ type: "pane-geometry", pane_id: PANE, cols, rows: 24 });
+    const paint = (column: number) => ws.receive({
+      type: "pty-data", pane_id: PANE, data: `\x1b[?2026h\x1b[1;${column}H\x1b[?2026l`, flow: { stream_id: "s", offset: column },
+    });
+    await new Promise<void>((resolve) => {
+      let writes = 0;
+      term.onWriteParsed(() => { if (++writes === 5) resolve(); });
+      paint(1);
+      if (cols === 80) {
+        paint(2);
+        geometry(40);
+        paint(3);
       } else {
-        if (x.left !== undefined) el.scrollLeft = x.left;
-        if (x.top !== undefined) el.scrollTop = x.top;
+        geometry(40);
+        paint(2);
+        paint(3);
+        deps.fitRef.current!.fit = () => term.resize(100, 24);
+        ws.receive({ type: "role-ack", mode: "interact" });
+        expect(term.cols).toBe(100);
       }
-    },
+      geometry(cols);
+      paint(4);
+      geometry(cols);
+      paint(5);
+    });
+    expect(ws.sent.filter(frame => frame.type === "pty-ack").map(frame => frame.offset)).toEqual([1, 2, 3, 4, 5]);
+    expect(settled).toEqual([[3, true], [4, false]]);
   });
-  Object.defineProperty(el, "getBoundingClientRect", {
-    configurable: true,
-    value: () => ({ left: 0, top: 0, right: box.clientWidth, bottom: box.clientHeight, width: box.clientWidth, height: box.clientHeight, x: 0, y: 0, toJSON: () => ({}) }),
-  });
-}
 
-function attachScreenMetrics(screen: HTMLElement, dims: { offsetLeft: number; offsetTop: number; offsetWidth: number; offsetHeight: number }): void {
-  Object.defineProperties(screen, {
-    offsetLeft: { configurable: true, get: () => dims.offsetLeft },
-    offsetTop: { configurable: true, get: () => dims.offsetTop },
-    offsetWidth: { configurable: true, get: () => dims.offsetWidth },
-    offsetHeight: { configurable: true, get: () => dims.offsetHeight },
+  it("does not settle old output as a redraw after a local fit and its echo", async () => {
+    const { term, ws, deps } = await mountTerminal({ cols: 80, rows: 24 });
+    const settled: number[] = [];
+    deps.onInputRowFrameRef.current = () => settled.push(term.cols);
+    await new Promise<void>((resolve) => {
+      let writes = 0;
+      term.onWriteParsed(() => { if (++writes === 2) resolve(); });
+      ws.receive({ type: "pty-data", pane_id: PANE, data: "old" });
+      ws.receive({ type: "pty-data", pane_id: PANE, data: " frame" });
+      term.resize(40, 24);
+      ws.receive({ type: "pane-geometry", pane_id: PANE, cols: 40, rows: 24 });
+    });
+    expect(settled).toEqual([]);
   });
-  Object.defineProperty(screen, "getBoundingClientRect", {
-    configurable: true,
-    value: () => ({ left: dims.offsetLeft, top: dims.offsetTop, right: dims.offsetLeft + dims.offsetWidth, bottom: dims.offsetTop + dims.offsetHeight, width: dims.offsetWidth, height: dims.offsetHeight, x: dims.offsetLeft, y: dims.offsetTop, toJSON: () => ({}) }),
-  });
-}
 
-function dispatchTouch(target: EventTarget, type: "touchstart" | "touchmove" | "touchend", clientX: number, clientY: number, timeStamp = 100): void {
-  const touch = { identifier: 1, clientX, clientY, target };
-  const event = new Event(type, { bubbles: true, cancelable: true }) as Event & {
-    touches: typeof touch[];
-    changedTouches: typeof touch[];
-    timeStamp: number;
-  };
-  Object.defineProperties(event, {
-    touches: { value: type === "touchend" ? [] : [touch] },
-    changedTouches: { value: [touch] },
-    timeStamp: { value: timeStamp },
+  it("drops the queued grid with its retired output", async () => {
+    const { term, ws, deps } = await mountTerminal({ cols: 80, rows: 24, deps: { observeRef: { current: true } } });
+    ws.receive({ type: "pty-data", pane_id: PANE, data: "old" });
+    ws.receive({ type: "pane-geometry", pane_id: PANE, cols: 40, rows: 24 });
+    deps.retireOutputRef.current();
+    await new Promise<void>((resolve) => term.write("", resolve));
+    expect(term.cols).toBe(80);
   });
-  target.dispatchEvent(event);
-}
+});
 
 describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
-  const saved = new Map<string, PropertyDescriptor | undefined>();
-  let page: Page;
-  let sessions: MachineSessionRegistry;
-  let fetchSpy: ReturnType<typeof spyOn> | null = null;
-  let rafQueue: FrameRequestCallback[] = [];
-  let narrowViewport = false;
-
-  const flushRaf = (): void => {
-    const callbacks = rafQueue.splice(0);
-    for (const cb of callbacks) cb(performance.now());
-  };
-
-  beforeEach(() => {
-    FakeSocket.all = [];
-    rafQueue = [];
-    narrowViewport = false;
-    page = openPage();
-    sessions = new MachineSessionRegistry();
-    const raf = (cb: FrameRequestCallback) => { rafQueue.push(cb); return rafQueue.length; };
-    const caf = () => {};
-    Object.defineProperty(page.window, "matchMedia", {
-      configurable: true,
-      value: (query: string) => ({
-        matches: narrowViewport && query.includes("max-width: 768px"),
-        media: query,
-        addEventListener() {},
-        removeEventListener() {},
-      }),
-    });
-    Object.defineProperty(page.window, "requestAnimationFrame", { configurable: true, value: raf });
-    Object.defineProperty(page.window, "cancelAnimationFrame", { configurable: true, value: caf });
-    Object.defineProperty(page.window.navigator, "platform", { configurable: true, value: "Linux" });
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
-    for (const [key, value] of Object.entries({
-      WebSocket: FakeSocket,
-      requestAnimationFrame: raf,
-      cancelAnimationFrame: caf,
-      localStorage: page.window.localStorage,
-      sessionStorage: page.window.sessionStorage,
-      HTMLElement: page.window.HTMLElement,
-      HTMLDivElement: page.window.HTMLDivElement,
-      HTMLInputElement: page.window.HTMLInputElement,
-      HTMLTextAreaElement: page.window.HTMLTextAreaElement,
-      Element: page.window.Element,
-      Node: page.window.Node,
-      Event: page.window.Event,
-      CustomEvent: page.window.CustomEvent,
-      KeyboardEvent: page.window.KeyboardEvent,
-      MouseEvent: page.window.MouseEvent,
-      PointerEvent: page.window.PointerEvent,
-      WheelEvent: page.window.WheelEvent,
-      InputEvent: page.window.InputEvent,
-      CompositionEvent: page.window.CompositionEvent,
-      ResizeObserver: page.window.ResizeObserver,
-    })) {
-      saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-      Object.defineProperty(globalThis, key, { configurable: true, value });
-    }
-    const realFetch = globalThis.fetch;
-    fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url.startsWith("file:")) return realFetch(input, init);
-      return Promise.resolve(new Response(JSON.stringify({ commands: [] }), { status: 200, headers: { "content-type": "application/json" } }));
-    }) as typeof fetch);
-  });
-
-  afterEach(async () => {
-    await page.render(null);
-    sessions.closeAll();
-    await page.close();
-    fetchSpy?.mockRestore();
-    fetchSpy = null;
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    saved.clear();
-  });
-
-  const ref = <T,>(current: T): RefObject<T> => ({ current });
-  const noop = (): void => {};
-
-  async function mountTerminal(options: {
-    fixed?: boolean;
-    follow?: boolean;
-    mirrorWrap?: boolean;
-    coarse?: boolean;
-    narrow?: boolean;
-    terminalHistory?: boolean;
-    cols?: number;
-    rows?: number;
-    hostBox?: Partial<LayoutBox>;
-    screenOffsetLeft?: number;
-    screenOffsetTop?: number;
-  } = {}) {
-    narrowViewport = options.narrow ?? false;
-    const cols = options.cols ?? 120;
-    const rows = options.rows ?? 30;
-    const cellW = 8;
-    const cellH = 16;
-    const screenOffsetLeft = options.screenOffsetLeft ?? 8;
-    const screenOffsetTop = options.screenOffsetTop ?? 8;
-    const screenWidth = cols * cellW;
-    const screenHeight = rows * cellH;
-    const host = document.createElement("div");
-    host.className = "pane-terminal";
-    const box: LayoutBox = {
-      clientWidth: options.hostBox?.clientWidth ?? 390,
-      clientHeight: options.hostBox?.clientHeight ?? 320,
-      scrollWidth: options.hostBox?.scrollWidth ?? (screenOffsetLeft + screenWidth + screenOffsetLeft),
-      scrollHeight: options.hostBox?.scrollHeight ?? (screenOffsetTop + screenHeight),
-      scrollTop: options.hostBox?.scrollTop ?? 0,
-      scrollLeft: options.hostBox?.scrollLeft ?? 0,
-    };
-    attachBox(host, box);
-    page.container.appendChild(host);
-
-    const termRef = ref<GhosttyTerminal | null>(null);
-    const followCursorRef = ref<() => void>(noop);
-    const fixedGridRef = ref(options.fixed ?? false);
-    const followRef = ref(options.follow ?? false);
-    const mirrorWrapRef = ref(options.mirrorWrap ?? false);
-    const coarseRef = ref(options.coarse ?? false);
-    const socketRef = ref<TerminalMountDeps["socketRef"]["current"]>(null);
-
-    function Harness() {
-      const deps: TerminalMountDeps = {
-        activeRef: ref(true),
-        agentRef: ref(null),
-        barKeyRef: ref(null),
-        baseFontRef: ref(13),
-        pinchingRef: ref(false),
-        cachedRef: ref(false),
-        watchedRef: ref(false),
-        cachedReleaseRef: ref(false),
-        cancelLeaveRef: ref(noop),
-        cancelTouchRef: ref(noop),
-        chatMountedRef: ref(false),
-        chatOutputRef: ref(null),
-        chatDeltaRef: ref(null),
-        chatViewRef: ref(false),
-        clearModifiers: noop,
-        consumeModifiers: noop,
-        clipboardTimerRef: ref(null),
-        coarseRef,
-        commitPendingText: noop,
-        composingRef: ref(false),
-        compositionCommitPendingRef: ref(false),
-        deferAttachRef: ref(() => false),
-        draftHeldForRef: ref(null),
-        draftPaneRef: ref(null),
-        endedRef: ref(false),
-        findOpenRef: ref(false),
-        fitRef: ref<GhosttyFit | null>(null),
-        fittedRef: ref(noop),
-        fixedGridRef,
-        followCursorRef,
-        followRef,
-        frameGateRef: ref(new FrameGate()),
-        heldRef: ref(false),
-        hostRef: ref(host),
-        hyperlinksRef: ref(hyperlinkFilter()),
-        keyboardHoldsRef: ref(() => false),
-        keyboardToggleFocusRef: ref(false),
-        leaveRef: ref(noop),
-        typeAheadRef: ref(noop),
-        lineScroll: ref(null),
-        machineId: "local",
-        machineSessions: sessions,
-        mirroredRef: ref(options.fixed ?? false),
-        mirrorWrapRef,
-        modifiersRef: ref(NO_STICKY_MODIFIERS),
-        modifyOtherKeysRef: ref(0),
-        noteClipboard: noop,
-        observeRef: ref(false),
-        onChatSuggestion: noop,
-        onInputRowFrameRef: ref(noop),
-        onRoleAckRef: ref(undefined),
-        onServerMessageRef: ref(undefined),
-        openFileRef: ref(null),
-        openWebRef: ref(() => false),
-        reuseExternalLinkTabRef: ref(false),
-        osc52AllowedRef: ref(false),
-        codexDragRef: ref(false),
-        setTerminalHistory: noop,
-        outputTargetRef: ref(JSON.stringify([PANE, null])),
-        colors: COLORS,
-        paneRef: ref(PANE),
-        pendingEpochRef: ref(0),
-        pendingScopeRef: ref(null),
-        pendingSubmissionsRef: ref(new Set()),
-        pinchBadgeRef: ref(null),
-        pinchStatusRef: ref(null),
-        presentationRef: ref(noop),
-        presentedRef: ref(true),
-        reassertIfStaleRef: ref(noop),
-        reattachRef: ref(noop),
-        redrawGreeting: noop,
-        releaseAwayRef: ref(false),
-        idleReleaseRef: ref(false),
-        setIdleView: noop,
-        releaseRef: ref(noop),
-        releasedRef: ref(false),
-        retireOutputRef: ref(noop),
-        secretRef: ref(null),
-        secretNowRef: ref(() => null),
-        sessionRef: ref(null),
-        setChatInvalidation: noop,
-        setChatRefresh: noop,
-        setChatSent: noop,
-        setComposing: noop,
-        setConnected: noop,
-        setConnectedBefore: noop,
-        setConversationPushes: noop,
-        setDraft: () => EMPTY_DRAFT,
-        setEnded: noop,
-        setHeld: noop,
-        setInputError: noop,
-        setInputReady: noop,
-        setObserving: noop,
-        setOutputError: noop,
-        setOutputReady: noop,
-        setParsedTarget: noop,
-        setReleased: noop,
-        setSecret: noop,
-        setSelectionQuote: noop,
-        setTouchHandles: noop,
-        touchHandleDragRef: ref(null),
-        captureNativeSelectTextRef: ref(null),
-        setTerminal: noop,
-        setUnsupported: noop,
-        setWatching: noop,
-        setViewHeld: noop,
-        sharedGridRef: ref({ cols, rows }),
-        shortcutSettings: ref({}),
-        scrollbackBytesRef: ref(10_000_000),
-        shownRef: ref(true),
-        sizesPty: () => !options.fixed && !options.follow,
-        socketRef,
-        stackRef: ref(null),
-        stalledRef: ref(false),
-        stopKeyRef: ref(null),
-        submitRetention: null,
-        syncNativeScrollRef: ref(noop),
-        t: (text) => text,
-        tRef: ref((text: string) => text),
-        termRef,
-        terminalFontSize: 13,
-        updateSettings: noop,
-        uploadFileRef: ref(async () => ""),
-        attachFilesRef: ref(noop),
-        gridPasteRef: ref(() => false),
-        watchingRef: ref(false),
-        wheelStateRef: ref({ speed: 1, omoQuestion: false }),
-      };
-      useTerminalMount(deps);
-      return null;
-    }
-
-    await page.render(createElement(Harness));
-    const term = termRef.current!;
-    const ws = FakeSocket.all.at(-1)!;
-    term.element!.style.paddingLeft = `${screenOffsetLeft}px`;
-    term.element!.style.paddingRight = `${screenOffsetLeft}px`;
-    const screen = term.element!.querySelector<HTMLElement>(".xterm-screen")!;
-    attachScreenMetrics(screen, { offsetLeft: screenOffsetLeft, offsetTop: screenOffsetTop, offsetWidth: screenWidth, offsetHeight: screenHeight });
-
-    await act(async () => {
-      ws.open();
-      if (options.terminalHistory) {
-        ws.receive({ type: "features", features: ["terminal-history", "input-receipt"] });
-      } else {
-        ws.receive({ type: "features", features: ["input-receipt"] });
-      }
-      socketRef.current!.attach(PANE, cols, rows);
-      ws.receive({ type: "input-ready", pane_id: PANE, ready: true });
-      if (options.fixed) {
-        ws.receive({ type: "pane-geometry", pane_id: PANE, cols, rows, fixed: true });
-      } else {
-        term.resize(cols, rows);
-      }
-    });
-
-    // Wait for GhosttyVt WASM startup and ensure cell dimensions are populated in happy-dom (no canvas).
-    await new Promise<void>((resolve) => term.write("", resolve));
-    const priv = term as unknown as {
-      dims: { cell: { width: number; height: number }; device: { width: number; height: number }; grid: { width: number; height: number } } | null;
-      fitEngine(): void;
-    };
-    if (!priv.dims) {
-      priv.dims = {
-        cell: { width: cellW, height: cellH },
-        device: { width: cellW, height: cellH },
-        grid: { width: screenWidth, height: screenHeight },
-      };
-      priv.fitEngine();
-    }
-    flushRaf();
-
-    const receivePty = async (data: string): Promise<void> => {
-      await act(async () => {
-        ws.receive({ type: "pty-data", pane_id: PANE, data });
-      });
-      await new Promise<void>((resolve) => term.write("", resolve));
-      flushRaf();
-    };
-
-    return { host, box, screen, term, ws, followCursorRef, receivePty, cellW, cellH, screenOffsetLeft };
-  }
+  const { mountTerminal, flushRaf } = terminalMountHarness();
 
   it("preserves manual horizontal scrollLeft during typing and IME composition while re-engaging vertical scrollTop (#1534)", async () => {
     const { host, term, receivePty } = await mountTerminal({ fixed: true, mirrorWrap: false, cols: 120, rows: 30 });
@@ -664,5 +315,263 @@ describe("useTerminalMount follow-cursor typing re-engagement (#3329)", () => {
     flushRaf();
     expect(viewRows(term).viewportY).toBe(viewRows(term).baseY);
     expect(scroller.scrollTop).toBe(scroller.scrollHeight - scroller.clientHeight);
+  });
+
+  /** a pane whose shell's line editor (bracketed paste on) echoed "l": the next key is drawn ahead of its echo */
+  async function confirmedLine() {
+    const mounted = await mountTerminal({ deps: { predictiveEchoRef: { current: { mode: "always", underline: true } } } });
+    const { term, ws, host, receivePty } = mounted;
+    const typed = () => ws.sent.filter((frame) => frame.type === "input").map((frame) => frame.text);
+    const shown = () => [(host.querySelector(".ghostty-row")?.textContent ?? "").trimEnd(), [...host.querySelectorAll(".ghostty-predicted")].map((span) => span.textContent)];
+    await receivePty("\x1b[?2004h$ ");
+    term.input("l");
+    flushRaf();
+    expect(shown()).toEqual(["$", []]);
+    await receivePty("l");
+    term.input("s");
+    flushRaf();
+    expect([typed(), shown()]).toEqual([["l", "s"], ["$ ls", ["s"]]]);
+    return { ...mounted, typed, shown };
+  }
+
+  it("draws a key ahead of its echo only once it was sent, never one held in the draft, and lets go of it at the next draw once a draft is held", async () => {
+    const { term, deps, typed, shown } = await confirmedLine();
+    deps.draftHeldForRef.current = PANE;
+    term.input("t");
+    term.refresh();
+    flushRaf();
+    expect([typed(), shown()]).toEqual([["l", "s"], ["$ l", []]]);
+  });
+
+  it("lets go of a guess at the next draw once the pane is only watched", async () => {
+    const { term, deps, shown } = await confirmedLine();
+    deps.observeRef.current = true;
+    term.refresh();
+    flushRaf();
+    expect(shown()).toEqual(["$ l", []]);
+  });
+
+  it("never draws a paste ahead of its echo", async () => {
+    const { term, typed, shown, receivePty } = await confirmedLine();
+    await receivePty("s");
+    term.paste("q");
+    flushRaf();
+    expect([typed().at(-1), shown()]).toEqual(["\x1b[200~q\x1b[201~", ["$ ls", []]]);
+  });
+
+  it("a pty frame is numbered before the input readiness its arrival brings can send a held key", async () => {
+    const numbered: number[] = [];
+    const seen: { term: { outputReceived: number } | null } = { term: null };
+    const mounted = await mountTerminal({ deps: { setInputReady: () => { numbered.push(seen.term?.outputReceived ?? -1); } } });
+    seen.term = mounted.term as unknown as { outputReceived: number };
+    const before = seen.term.outputReceived;
+    numbered.length = 0;
+    await mounted.receivePty("x");
+    expect(numbered[0]).toBe(before + 1);
+  });
+
+  it("a watched frame and a capture-phase keydown taking the pane back draw no guess, in any frame", async () => {
+    const { term, ws, host, deps } = await confirmedLine();
+    const frames: string[][] = [];
+    const record = () => frames.push([...host.querySelectorAll(".ghostty-predicted")].map((span) => span.textContent ?? ""));
+    deps.releasedRef.current = true;
+    deps.watchingRef.current = true;
+    ws.receive({ type: "watch-data", pane_id: PANE, data: "\x1b[?2004l\r\nPassword: " });
+    term.textarea!.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", keyCode: 90, bubbles: true, cancelable: true }));
+    flushRaf();
+    record();
+    await new Promise<void>((resolve) => term.write("", resolve));
+    flushRaf();
+    record();
+    expect(frames).toEqual([[], []]);
+  });
+
+  it("the pane made active tells its own status, though it did not change while it was inactive", async () => {
+    const { term, deps } = await confirmedLine();
+    deps.activeRef.current = false;
+    term.refresh();
+    flushRaf();
+    predictionStatus.set("viewer");
+    deps.activeRef.current = true;
+    term.refresh();
+    flushRaf();
+    expect(predictionStatus.get()).toBe("active");
+  });
+
+  it("a terminal reset is a new screen: the epoch ends though the prompt and bracketed paste come back the same", async () => {
+    const { term, shown, receivePty } = await confirmedLine();
+    await receivePty("\x1bc\x1b[?2004h$ l");
+    expect(shown()).toEqual(["$ l", []]);
+    term.input("t");
+    flushRaf();
+    expect(shown()).toEqual(["$ l", []]);
+  });
+
+  it("input this page sent outside typing (a line, the composer) ends the epoch at the next draw", async () => {
+    const { term, deps, shown } = await confirmedLine();
+    deps.socketRef.current!.sendInput(PANE, "q");
+    term.refresh();
+    flushRaf();
+    expect(shown()).toEqual(["$ l", []]);
+    term.input("t");
+    flushRaf();
+    expect(shown()).toEqual(["$ l", []]);
+  });
+
+  it("input this page sent outside typing asks for the frame that erases a shown guess, with no output to draw", async () => {
+    const { deps, shown } = await confirmedLine();
+    deps.socketRef.current!.sendInput(PANE, "q");
+    flushRaf();
+    expect(shown()).toEqual(["$ l", []]);
+  });
+
+  it.each([
+    ["predictive echo off", "off", "\x1b[?2004h$ "],
+    ["predictive echo on outside a line editor", "always", "$ "],
+  ] as const)("typing or sending input schedules no redraw when nothing is predicted (%s)", async (_label, mode, prompt) => {
+    const { term, ws, deps, receivePty } = await mountTerminal({ deps: { predictiveEchoRef: { current: { mode, underline: true } } } });
+    await receivePty(prompt);
+    flushRaf();
+    let renders = 0;
+    const sub = term.onRender(() => { renders++; });
+    try {
+      term.input("a");
+      deps.socketRef.current!.sendInput(PANE, "b");
+      expect(ws.sent.filter((frame) => frame.type === "input").map((frame) => frame.text)).toEqual(["a", "b"]);
+      flushRaf();
+      expect(renders).toBe(0);
+    } finally {
+      sub.dispose();
+    }
+  });
+
+  it("another client sizing the pane ends the epoch, and the status names the other viewer", async () => {
+    const { term, ws, shown } = await confirmedLine();
+    const cols = term.cols;
+    await act(async () => { ws.receive({ type: "pane-geometry", pane_id: PANE, cols: cols - 10, rows: term.rows }); });
+    expect(term.cols).toBe(cols);
+    term.refresh();
+    flushRaf();
+    expect(shown()[1]).toEqual([]);
+    expect(predictionStatus.get()).toBe("viewer");
+  });
+
+  it("a key sent between a masked prompt's arrival and its parse is never drawn, in any frame", async () => {
+    const { term, ws, host } = await confirmedLine();
+    const frames: string[][] = [];
+    const record = () => frames.push([...host.querySelectorAll(".ghostty-predicted")].map((span) => span.textContent ?? ""));
+    ws.receive({ type: "pty-data", pane_id: PANE, data: "s\x1b[?2004l\r\nPassword: " });
+    term.input("Z");
+    flushRaf();
+    record();
+    await new Promise<void>((resolve) => term.write("", resolve));
+    flushRaf();
+    record();
+    term.input("q");
+    flushRaf();
+    record();
+    expect(frames).toEqual([[], [], []]);
+  });
+
+  it("while a prompt waits in the write queue, a confirmed line draws nothing new until the queue is parsed", async () => {
+    const { term, ws, host } = await confirmedLine();
+    const frames: string[][] = [];
+    const record = () => frames.push([...host.querySelectorAll(".ghostty-predicted")].map((span) => span.textContent ?? ""));
+    ws.receive({ type: "pty-data", pane_id: PANE, data: "\x1b[?2004l\r\nPassword: " });
+    for (const key of "Zq9") { term.input(key); flushRaf(); record(); }
+    await new Promise<void>((resolve) => term.write("", resolve));
+    flushRaf();
+    record();
+    expect(frames).toEqual([[], [], [], []]);
+  });
+
+  it("a replay of the pane's output ends the epoch and confirms nothing", async () => {
+    const { term, ws, shown } = await confirmedLine();
+    await act(async () => { ws.receive({ type: "pty-data", pane_id: PANE, data: "s", replay: true }); });
+    await new Promise<void>((resolve) => term.write("", resolve));
+    flushRaf();
+    expect(shown()).toEqual(["$ ls", []]);
+    term.input("t");
+    flushRaf();
+    expect(shown()).toEqual(["$ ls", []]);
+  });
+
+  it("makes the terminal read-only while the server says observe and once the pane ended, and types nothing then", async () => {
+    const { term, ws } = await mountTerminal();
+    const typed = () => ws.sent.filter((frame) => frame.type === "input").map((frame) => frame.text);
+    term.input("a");
+    expect(typed()).toEqual(["a"]);
+
+    await act(async () => { ws.receive({ type: "role-ack", mode: "observe" }); });
+    expect(term.options.disableStdin).toBe(true);
+    expect(term.textarea!.readOnly).toBe(true);
+    term.input("b");
+    await act(async () => { ws.receive({ type: "role-ack", mode: "interact" }); });
+    expect(term.textarea!.readOnly).toBe(false);
+    term.input("c");
+    expect(typed()).toEqual(["a", "c"]);
+
+    await act(async () => { ws.receive({ type: "pty-exit", pane_id: PANE, code: 0 }); });
+    expect(term.options.disableStdin).toBe(true);
+    expect(term.textarea!.readOnly).toBe(true);
+    term.input("d");
+    expect(typed()).toEqual(["a", "c"]);
+  });
+});
+
+describe("desktop wheel travel in a mouse-reporting terminal", () => {
+  const { mountTerminal } = terminalMountHarness();
+
+  async function fullscreen(agent: string, terminalHistory: boolean) {
+    const { term, ws, cellH, deps, receivePty } = await mountTerminal({ terminalHistory, deps: { agentRef: { current: agent } } });
+    await receivePty("\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    const wheel = (deltaY: number, options: WheelEventInit = {}, trusted = true): string => {
+      const start = ws.sent.length;
+      const event = new MouseEvent("wheel", { bubbles: true, cancelable: true, clientX: 40, clientY: 40, ...options });
+      Object.defineProperties(event, { isTrusted: { value: trusted }, deltaY: { value: deltaY }, deltaMode: { value: options.deltaMode ?? 0 } });
+      term.element!.dispatchEvent(event);
+      return ws.sent.slice(start).filter(frame => frame.type === "input").map(frame => frame.text).join("");
+    };
+    return { wheel, cellH, deps, receivePty, ws };
+  }
+
+  const up = "\x1b[<64;5;3M";
+  const down = "\x1b[<65;5;3M";
+  for (const agent of [...SUPPORTED_AGENT_KINDS, "gentle-shell"]) for (const terminalHistory of [false, true]) {
+    const reports = terminalHistory && ["codex", "claude", "pi", "gentle-shell"].includes(agent) ? 3 : 1;
+    it(`scrolls ${agent} on ${terminalHistory ? "herdr-core" : "herdr"} at the selected speed without scaling touch steps`, async () => {
+      const { wheel, deps } = await fullscreen(agent, terminalHistory);
+      expect(wheel(-120)).toBe(up.repeat(reports));
+      deps.wheelStateRef.current.speed = 2;
+      expect(wheel(120)).toBe(down.repeat(reports * 2));
+      expect(wheel(-1, { deltaMode: 1 }, false)).toBe(up);
+    });
+  }
+
+  it("keeps wheel modifiers separate from plain line and page events", async () => {
+    const { wheel } = await fullscreen("codex", true);
+    expect(wheel(1, { deltaMode: 1 })).toBe(down.repeat(3));
+    expect(wheel(-1, { deltaMode: 2 })).toBe(up.repeat(3));
+    expect(wheel(120, { shiftKey: true })).toBe("");
+    expect(wheel(120, { ctrlKey: true })).toBe("\x1b[<81;5;3M");
+    expect(wheel(120, { altKey: true })).toBe("\x1b[<73;5;3M");
+  });
+
+  it("keeps the selected speed for X10 arrow steps without the fullscreen report multiplier", async () => {
+    const { wheel, deps, receivePty, ws } = await fullscreen("codex", true);
+    await receivePty("\x1b[?1000l\x1b[?9h");
+    deps.wheelStateRef.current.speed = 2;
+    wheel(-120);
+    wheel(1, { deltaMode: 1 }, false);
+    expect(ws.sent.filter(frame => frame.type === "keys").flatMap(frame => frame.keys)).toEqual(["up", "up", "down"]);
+  });
+
+  it("keeps fractional trackpad travel and follows an application leaving the alternate screen", async () => {
+    const { wheel, cellH, receivePty } = await fullscreen("codex", true);
+    expect(wheel(cellH / 2)).toBe("");
+    expect(wheel(cellH / 2)).toBe(down);
+    expect(wheel(cellH * 2)).toBe(down.repeat(2));
+    await receivePty("\x1b[?1049l\x1b[?1000h\x1b[?1006h");
+    expect(wheel(120)).toBe(down);
   });
 });

@@ -8,7 +8,7 @@ import { openPage, type Page } from "./page.fixture.ts";
 import { SettingsProvider } from "./settings.ts";
 
 const text = (value: string): ClipboardNode => ({ tag: "", text: value });
-const element = (tag: string, content: readonly ClipboardNode[], attrs?: Record<string, string>): ClipboardNode => ({ tag, children: content, attrs });
+const element = (tag: string, content: readonly ClipboardNode[], attrs?: Record<string, string>): ClipboardNode => ({ tag, children: content, ...(attrs === undefined ? {} : { attrs }) });
 const html = (nodes: readonly ClipboardNode[]): string => renderedClipboardPayload(nodes, "").html;
 
 describe("renderedClipboardPayload", () => {

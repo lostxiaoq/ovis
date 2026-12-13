@@ -180,7 +180,7 @@ export interface EngineOptions {
    * a terminal screen's: the module calls back with replies, holds and effects, and the engine follows 9001
    * and records traps; without it none of that happens
    */
-  events?: EngineEvents;
+  events?: EngineEvents | undefined;
 }
 
 export const STYLE_BOLD = 1 << 0;

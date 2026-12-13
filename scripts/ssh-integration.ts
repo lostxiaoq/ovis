@@ -261,8 +261,7 @@ try {
     const socket = join(remoteHome, ".config/herdr/sessions", name, "herdr.sock");
     try { await herdrRpc("server.stop", {}, socket, 1000); } catch {}
   }
-  const descriptors = join(remoteHome, ".config/herdr-web-ui/bridges");
-  if (!passwordMode && existsSync(descriptors)) for (const file of readdirSync(descriptors).filter((f) => f.endsWith(".json"))) { try { const d = JSON.parse(readFileSync(join(descriptors, file), "utf8")); if (passwordMode) command(["sudo", "-n", "kill", String(d.pid)]); else process.kill(d.pid, "SIGTERM"); } catch {} }
+  for (const descriptors of [join(remoteHome, ".ovis/bridges"), join(remoteHome, ".config/herdr-web-ui/bridges")]) if (!passwordMode && existsSync(descriptors)) for (const file of readdirSync(descriptors).filter((f) => f.endsWith(".json"))) { try { const d = JSON.parse(readFileSync(join(descriptors, file), "utf8")); if (passwordMode) command(["sudo", "-n", "kill", String(d.pid)]); else process.kill(d.pid, "SIGTERM"); } catch {} }
   await stopSshd();
   if (passwordMode) { Bun.spawnSync(["sudo", "-n", "pkill", "-u", username]); Bun.spawnSync(["sudo", "-n", "userdel", username]); }
   if (initialSocket === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = initialSocket;

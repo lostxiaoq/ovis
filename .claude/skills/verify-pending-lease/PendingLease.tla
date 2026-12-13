@@ -289,7 +289,7 @@ FirstListed ==
 
 ----------------------------------------------------------------------------
 (* Frames that take a lease when they arrive and then wait for the lane: *)
-(* pending.ts pendingFrames.submit (queue, hold) and pending-action (steer) *)
+(* pending-frames.ts pendingFrames.submit (queue, hold) and pending-action (steer) *)
 
 TakeRequest(kind, m, c) ==
   /\ req = NoReq /\ CanLease(c)
@@ -370,7 +370,7 @@ SteerClaim ==
   /\ Still /\ UNCHANGED <<laneLease, order, armed, laneIntact>>
 
 ----------------------------------------------------------------------------
-(* The queue: pending.ts drainPending, dispatchPending, dispatchPendingText *)
+(* The queue: pending.ts drainPending, dispatchPending, pending-dispatch.ts dispatchPendingText *)
 
 \* typists(pane): who could type a first message now
 Typist(c) == Present(c) /\ SocketOk(c) /\ FactsNow(c)

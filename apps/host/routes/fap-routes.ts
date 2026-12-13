@@ -3,7 +3,7 @@ import { type Access, ownerAccess } from "../services/access/access.ts";
 import { sameOrigin } from "../services/access/machine-security.ts";
 import { type Bridge, hostBridge } from "../services/fap/bridge.ts";
 import { FAP_SOCKET_PATH } from "../services/fap/ops.ts";
-import { createSession } from "../services/fap/session.ts";
+import { createSession, type SessionMode } from "../services/fap/session.ts";
 import { jsonResponse } from "../platform/http.ts";
 
 export { FAP_SOCKET_PATH };
@@ -12,31 +12,66 @@ export { FAP_SOCKET_PATH };
 export const MAX_SESSIONS = 32;
 let open = 0;
 
-/**
- * Who may reach this PC's agent link: the owner as ownerAccess says it (this PC, the token, the owner's Tailscale login,
- * a paired device that drives, through the relay too). A device that only watches is refused read_only; a visitor of
- * an open install or of Portal is refused owner_only, drive or not, since a thread started through the link outlives
- * that visit. Nobody known is refused before this, by the dispatcher's own gate (requiresAuth).
- */
-export function fapRefusal(access: Access): { status: 401 | 403; code: "unauthorized" | "read_only" | "owner_only"; message: string } | null {
-  if (access.level === "none") return { status: 401, code: "unauthorized", message: "pair this device, or use the token" };
-  if (ownerAccess(access)) return null;
-  if (access.role === "watch") return { status: 403, code: "read_only", message: "This device can only watch" };
-  return { status: 403, code: "owner_only", message: "Only this PC's owner can use its agent link" };
+export interface FapSocketOptions {
+  readonly bridge?: Bridge;
+  readonly fapDisabled?: boolean;
+  readonly localFiles?: boolean;
+}
+
+function isBridge(value: Bridge | FapSocketOptions | undefined): value is Bridge {
+  return value !== undefined && "call" in value && typeof value.call === "function";
 }
 
 /**
- * Upgrades `/ws/fap` to an agent-link session for the owner, or answers why not. `upgrade` hands the socket to its
- * owner in the core's place (the dispatcher builds the socket's data), so this route imports nothing of the core.
+ * Who may reach this PC's agent link:
+ * - Unauthenticated (`level === "none"`): refused `401 unauthorized`.
+ * - Visitors of an open install or Portal (`via === "open" | "portal"`): refused `403 owner_only`, drive or not,
+ *   since a thread started or observed through the link outlives that visit.
+ * - The owner (`ownerAccess`): allowed (`operate` by default, or `read` when `?mode=read` is requested).
+ * - A paired watch device (`role === "watch"`, neither open nor Portal): allowed in server-enforced `read` mode.
  */
-export function handleFapSocket(request: Request, access: Access, upgrade: (owner: SocketOwner) => boolean, bridge: Bridge = hostBridge()): Response | undefined {
+export function fapRefusal(access: Access): { status: 401 | 403; code: "unauthorized" | "owner_only"; message: string } | null {
+  if (access.level === "none") return { status: 401, code: "unauthorized", message: "pair this device, or use the token" };
+  if (access.via === "open" || access.via === "portal") {
+    return { status: 403, code: "owner_only", message: "Only this PC's owner can use its agent link" };
+  }
+  if (ownerAccess(access)) return null;
+  if (access.role === "watch") return null;
+  return { status: 403, code: "owner_only", message: "Only this PC's owner can use its agent link" };
+}
+
+/** Resolves the `/ws/fap` session mode for an authorized caller, or null if refused. */
+export function fapSessionMode(access: Access, url?: URL): SessionMode | null {
+  if (fapRefusal(access) !== null) return null;
+  if (ownerAccess(access)) return url?.searchParams.get("mode") === "read" ? "read" : "operate";
+  return "read";
+}
+
+/**
+ * Upgrades `/ws/fap` to an agent-link session for the owner or a paired watch device, or answers why not. `upgrade`
+ * hands the socket to its owner in the core's place (the dispatcher builds the socket's data), so this route imports
+ * nothing of the core.
+ */
+export function handleFapSocket(
+  request: Request,
+  access: Access,
+  upgrade: (owner: SocketOwner, socketReadOnly?: boolean) => boolean,
+  bridgeOrOptions?: Bridge | FapSocketOptions,
+): Response | undefined {
   if (!sameOrigin(request)) return new Response("invalid origin", { status: 403 });
-  const machine = new URL(request.url).searchParams.get("machine_id");
-  if (machine !== null && machine !== "local") return jsonResponse({ error: { code: "unsupported", message: "The agent link is this PC's own" } }, 400);
+  const options: FapSocketOptions = isBridge(bridgeOrOptions) ? { bridge: bridgeOrOptions } : (bridgeOrOptions ?? {});
   const refusal = fapRefusal(access);
   if (refusal !== null) return jsonResponse({ error: { code: refusal.code, message: refusal.message } }, refusal.status);
+  if (options.fapDisabled === true || options.localFiles === false) {
+    return jsonResponse({ error: { code: "unsupported", message: "This machine does not expose an agent link" } }, 400);
+  }
+  const url = new URL(request.url);
+  const machine = url.searchParams.get("machine_id");
+  if (machine !== null && machine !== "local") return jsonResponse({ error: { code: "unsupported", message: "The agent link is this PC's own" } }, 400);
   if (open >= MAX_SESSIONS) return jsonResponse({ error: { code: "busy", message: "Too many agent link sockets are open" } }, 503);
-  const session = createSession(bridge);
+  const mode = fapSessionMode(access, url) ?? "read";
+  const bridge = options.bridge ?? hostBridge();
+  const session = createSession(bridge, { mode });
   open += 1;
   let counted = true;
   const owner = {
@@ -47,7 +82,7 @@ export function handleFapSocket(request: Request, access: Access, upgrade: (owne
       session.close(code, reason);
     },
   };
-  if (upgrade(owner)) return undefined;
+  if (upgrade(owner, mode === "read")) return undefined;
   owner.close();
   return new Response("websocket upgrade required", { status: 426 });
 }

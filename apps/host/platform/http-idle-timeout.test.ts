@@ -5,8 +5,8 @@ import { createServer as createSocketServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "../index.ts";
-import { forgetTranscriptState } from "../panes/conversation.ts";
-import { socketAddress } from "../herdr/client.ts";
+import { forgetTranscriptState } from "../panes/transcript-state.ts";
+import { socketAddress } from "../herdr/legacy/socket.ts";
 
 /** One HTTP attempt. Some fetch implementations retry a socket Bun closed before its response. */
 function request(base: string, path: string, payload?: object): Promise<{ status: number; body: any }> {

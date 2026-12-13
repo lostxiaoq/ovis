@@ -8,7 +8,8 @@ import { PcAccountState } from "../../../../host/account/pc-binding.ts";
 import { createServer } from "../../../../host/index.ts";
 import { RelayService } from "../../../../host/relay/service.ts";
 import { bounded, deferred, TestClock } from "../../../../host/relay/test-helpers.ts";
-import { openRelayChannel, RelayOverCapError, RelayUnreachableError } from "./channel.ts";
+import { openRelayChannel, RelayOverCapError, RelayUnreachableError, SecurityOfferChangedError } from "./channel.ts";
+import { clearPcRefusal, routeRefused } from "./pcRefusals.ts";
 import { DirectCarrierUnusableError, probeDirect } from "../../../../../packages/mux/relay-channel.ts";
 import type { RelaySocket } from "../../../../../packages/mux/relay-channel.ts";
 import { exportPublicKey, generateKeyPair } from "../../../../../packages/mux/relay-e2ee.ts";
@@ -93,7 +94,11 @@ async function pcFixture(extraCarriers: readonly string[] = [], screen?: ReturnT
   const channels: RelayChannel[] = [];
   const next: ((channel: RelayChannel) => void)[] = [];
   const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
-    const channel = await openRelayChannel(channelOffer, { ...options, ...(options?.direct === undefined ? { socket: toRelay } : {}) });
+    // a session that does not resume, as with a PC from before resume: its switch is make before break (PR 11). A
+    // resumable session switches by resume (Q5), in transport.resume.test.ts. Its engine keeps the page's clock: these
+    // tests move the transport's clock by minutes at once, which an engine on it reads as a carrier whose PONG never came
+    const { clock: _transportClock, ...rest } = options ?? {};
+    const channel = await openRelayChannel(channelOffer, { ...rest, resumable: false, ...(options?.direct === undefined ? { socket: toRelay } : {}) });
     channels.push(channel);
     next.shift()?.(channel);
     return channel;
@@ -109,10 +114,33 @@ function routeBecomes(transport: RelayTransport, route: RelayTransport["route"])
   }));
 }
 
+/** Settles once `transport`'s switch to a carrier admitted beside its relay is `pending` (true) or called off (false). */
+const switchPending = (transport: RelayTransport, pending: boolean): Promise<void> => bounded(new Promise<void>((resolve) => {
+  const check = (): void => { if (((transport as unknown as { adopted?: unknown }).adopted !== undefined) === pending) { stop(); resolve(); } };
+  const stop = transport.onRouteChange(check);
+  check();
+}));
+
 /** Keeps `done` in `probing` until it settles. */
 function awaited(probing: Set<Promise<void>>, done: Promise<void>): void {
   probing.add(done);
   void done.then(() => probing.delete(done));
+}
+
+/**
+ * Settles once `transport` holds a direct carrier it admitted beside its relay (make before break: that socket stays,
+ * as the session's next carrier), or is off the relay.
+ */
+function takenOver(transport: RelayTransport): Promise<void> {
+  return new Promise((resolve) => {
+    const check = (): void => {
+      if ((transport as unknown as { adopted?: unknown }).adopted === undefined && transport.route === "relay") return;
+      stop();
+      resolve();
+    };
+    const stop = transport.onRouteChange(check);
+    check();
+  });
 }
 
 function closeOf(socket: WebSocket): Promise<void> {
@@ -121,9 +149,9 @@ function closeOf(socket: WebSocket): Promise<void> {
 
 /**
  * A direct socket for `transport`: the PC's carrier while `reachable()`, else one that is refused. Every refused socket,
- * and every one a probe opens on the relay, is in `probing` until it closes.
+ * and every one opened on the relay, is in `probing` until it closes, or the transport took a carrier over (takenOver).
  */
-function carrierThatComesBack(reachable: () => boolean, route: () => RelayTransport["route"] | undefined) {
+function carrierThatComesBack(reachable: () => boolean, transport: () => RelayTransport | undefined) {
   const probing = new Set<Promise<void>>();
   const socket = (url: string): WebSocket => {
     if (!reachable()) {
@@ -132,7 +160,9 @@ function carrierThatComesBack(reachable: () => boolean, route: () => RelayTransp
       return refused;
     }
     const opened = new WebSocket(url.replace(`ws://${LAN}:`, "ws://127.0.0.1:"));
-    if (route() === "relay") awaited(probing, closeOf(opened));
+    const now = transport();
+    // a probe's socket closes; one the transport admits beside its relay stays, as its next carrier
+    if (now?.route === "relay") awaited(probing, Promise.race([closeOf(opened), takenOver(now)]));
     return opened;
   };
   return { socket, probing };
@@ -170,7 +200,7 @@ function leftRelay(transport: RelayTransport): boolean {
  * `mode`: refuse at once without taking a place, refuse but take a place, or answer. A socket a probe opens on the
  * relay is in `probing` until the probe is done with it.
  */
-function iosPlugin(pc: Awaited<ReturnType<typeof pcFixture>>, clock: TestClock, route: () => RelayTransport["route"] | undefined) {
+function iosPlugin(pc: Awaited<ReturnType<typeof pcFixture>>, clock: TestClock, transport: () => RelayTransport | undefined) {
   const probing = new Set<Promise<void>>();
   const mode: { lan: "refuse" | "hold" | "answer"; tailscale: "refuse" | "hold" | "answer" } = { lan: "refuse", tailscale: "refuse" };
   let places = 0;
@@ -186,7 +216,8 @@ function iosPlugin(pc: Awaited<ReturnType<typeof pcFixture>>, clock: TestClock, 
     places++;
     const asked = deferred<void>();
     let asking = false;
-    if (route() === "relay") awaited(probing, kind === "answer" ? closeOf(inner) : asked.promise);
+    const now = transport();
+    if (now?.route === "relay") awaited(probing, kind === "answer" ? Promise.race([closeOf(inner), takenOver(now)]) : asked.promise);
     let listener: RelaySocket["onclose"] = null;
     let ended: CloseEvent | undefined;
     let released = false;
@@ -269,14 +300,19 @@ describe("direct carriers in the relay transport", () => {
     const openChannel = (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> =>
       options?.direct === undefined ? Promise.reject(new RelayUnreachableError(null, true)) : pc.openChannel(channelOffer, options);
     const shown = deferred<string>();
-    const opening = openRelayTransport(pc.offer, { store, openChannel, directSocket: pc.directSocket, keyProof: (fingerprint) => shown.resolve(fingerprint) });
+    const timers = new TestClock();
+    let direct: AbortSignal | undefined;
+    const watched = (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct !== undefined) direct = options.signal;
+      return openChannel(channelOffer, options);
+    };
+    const opening = openRelayTransport(pc.offer, { store, openChannel: watched, directSocket: pc.directSocket, clock: timers, keyProof: (fingerprint) => shown.resolve(fingerprint) });
     opening.then((transport) => cleanup.push(() => transport.close()), () => {});
     const prompt = await bounded(screen.asked);
     await bounded(shown.promise);
-    // the person takes longer than the direct race's whole budget to press Allow: the pairing is still waiting then
-    const outcome = await Promise.race([opening.then(() => "opened", () => "ended"),
-      new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), DIRECT_BUDGET_MS + 300))]);
-    expect(outcome).toBe("waiting");
+    // the person takes longer than the direct race's whole budget to press Allow: the pairing is not given up then
+    timers.advance(DIRECT_BUDGET_MS + 300);
+    expect(direct?.aborted).toBe(false);
     screen.approve(prompt);
     const transport = await bounded(opening);
     expect(transport.route).toBe("direct");
@@ -312,9 +348,17 @@ describe("direct carriers in the relay transport", () => {
     first.close();
     const { code: _code, ...saved } = pc.offer;
     const before = pc.channels.length;
-    const transport = await transportFor(pc, store, saved);
+    let relayAttempts = 0;
+    const openChannel = (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct === undefined) relayAttempts++;
+      return pc.openChannel(channelOffer, options);
+    };
+    // the relay joins the race once direct's head start is over: on a clock that does not move, the saved carrier
+    // opens on its own, however long it takes to answer
+    const transport = await transportFor(pc, store, saved, { openChannel, clock: new TestClock() });
     expect(pc.channels[before]!.direct).toBe(store.saved!.direct![0]);
     expect(transport.route).toBe("direct");
+    expect(relayAttempts).toBe(0);
   });
 
   it("is told the PC's Tailscale carrier only once the app's socket says it opens one", async () => {
@@ -412,11 +456,14 @@ describe("racing the relay at the start", () => {
 
   it("keeps a direct carrier that is up first after the relay started, and never reports the relay channel it drops", async () => {
     const { pc, store, saved } = await paired();
+    const clock = new TestClock();
+    const directAsked = deferred<void>();
     const relayStarted = deferred<void>();
     const directUp = deferred<void>();
     const late = deferred<RelayChannel>();
     const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
       if (options?.direct !== undefined) {
+        directAsked.resolve();
         await relayStarted.promise;
         const channel = await pc.openChannel(channelOffer, options);
         directUp.resolve();
@@ -430,7 +477,12 @@ describe("racing the relay at the start", () => {
       return channel;
     };
     const losses: Error[] = [];
-    const transport = await transportFor(pc, store, saved, { openChannel, onClose: (error) => losses.push(error) });
+    const opening = openRelayTransport(saved, { store, openChannel, directSocket: pc.directSocket, clock, onClose: (error) => losses.push(error) });
+    opening.then((transport) => cleanup.push(() => transport.close()), () => {});
+    // the relay starts once direct's head start is over; the direct budget does not end, however slow this machine is
+    await bounded(directAsked.promise);
+    clock.advance(DIRECT_HEAD_START_MS);
+    const transport = await bounded(opening);
     expect(transport.route).toBe("direct");
     const dropped = await bounded(late.promise);
     await bounded(new Promise<void>((resolve) => { const check = (): void => { if (!dropped.mux.active) resolve(); else queueMicrotask(check); }; check(); }));
@@ -446,8 +498,24 @@ describe("racing the relay at the start", () => {
     const port = pc.service.status().direct!.carriers.at(-1)!.split(":").at(-1);
     const tailscale = `ws://100.64.0.7:${port}`;
     store.saved = { ...store.saved!, direct: [`ws://${LAN}:9`, tailscale] };
-    const socketFor = (url: string): WebSocket => new WebSocket(url.startsWith(tailscale) ? url.replace("ws://100.64.0.7:", "ws://127.0.0.1:") : `ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
-    const transport = await transportFor(pc, store, saved, { directTailnet: () => true, directSocket: socketFor });
+    // the LAN sockets open (asked for and not yet closed) when the Tailscale one's connection is up
+    const lanOpen = new Set<string>();
+    const tailscaleUp = deferred<string[]>();
+    const socketFor = (url: string): WebSocket => {
+      if (url.startsWith(tailscale)) {
+        const socket = new WebSocket(url.replace("ws://100.64.0.7:", "ws://127.0.0.1:"));
+        socket.addEventListener("open", () => tailscaleUp.resolve([...lanOpen]), { once: true });
+        return socket;
+      }
+      const socket = new WebSocket(`ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
+      lanOpen.add(url);
+      socket.addEventListener("close", () => lanOpen.delete(url), { once: true });
+      return socket;
+    };
+    // on a clock that does not move the relay never joins, and neither carrier's budget ends
+    const transport = await transportFor(pc, store, saved, { directTailnet: () => true, directSocket: socketFor, clock: new TestClock() });
+    // the silent LAN address was in the race with it, not tried before or after
+    expect((await bounded(tailscaleUp.promise)).map((url) => new URL(url).host)).toEqual([`${LAN}:9`]);
     expect(transport.route).toBe("direct");
     expect(pc.channels.at(-1)!.direct).toBe(tailscale);
   });
@@ -464,14 +532,29 @@ describe("racing the relay at the start", () => {
     store.saved = { ...store.saved!, direct: [`ws://${LAN}:9`, "ws://10.0.0.8:9", tailscale] };
     let open = 0;
     const refused: string[] = [];
+    // every LAN address asked for, and the ones still open, when the Tailscale socket's connection is up
+    const lanAsked: string[] = [];
+    const lanOpen = new Set<string>();
+    const tailscaleUp = deferred<{ asked: string[]; open: string[] }>();
     const socketFor = (url: string): WebSocket => {
       if (open >= 2) { refused.push(url); return new WebSocket("ws://127.0.0.1:1/v1/ws?v=1"); }
       open++;
       const socket = new WebSocket(url.startsWith(tailscale) ? url.replace("ws://100.64.0.7:", "ws://127.0.0.1:") : `ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
       socket.addEventListener("close", () => { open--; }, { once: true });
+      if (url.startsWith(tailscale)) socket.addEventListener("open", () => tailscaleUp.resolve({ asked: [...lanAsked], open: [...lanOpen] }), { once: true });
+      else {
+        const host = new URL(url).host;
+        lanAsked.push(host);
+        lanOpen.add(host);
+        socket.addEventListener("close", () => lanOpen.delete(host), { once: true });
+      }
       return socket;
     };
-    const transport = await transportFor(pc, store, saved, { directTailnet: () => true, directSocket: socketFor });
+    // on a clock that does not move the relay never joins, and the silent LAN addresses keep their sockets throughout
+    const transport = await transportFor(pc, store, saved, { directTailnet: () => true, directSocket: socketFor, clock: new TestClock() });
+    // the plugin's two sockets are shared out: one for the first LAN address, open beside the Tailscale one, while the
+    // second LAN address waits for it
+    expect(await bounded(tailscaleUp.promise)).toEqual({ asked: [`${LAN}:9`], open: [`${LAN}:9`] });
     expect(refused).toEqual([]);
     expect(transport.route).toBe("direct");
     expect(pc.channels.at(-1)!.direct).toBe(tailscale);
@@ -485,15 +568,34 @@ describe("racing the relay at the start", () => {
     const port = pc.service.status().direct!.carriers.at(-1)!.split(":").at(-1);
     const tailscale = `ws://100.64.0.7:${port}`;
     store.saved = { ...store.saved!, direct: ["ws://10.0.0.8:9", "ws://10.0.0.9:9", tailscale] };
+    const clock = new TestClock();
+    const firstLan = deferred<void>();
+    const tailscaleAsked = deferred<void>();
     const secondLan = deferred<void>();
+    let closesDelivered = 0;
+    let closesBeforeSecond: number | undefined;
     const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
       if (options?.direct === undefined) throw new RelayUnreachableError(null, true);
-      if (options.direct === "ws://10.0.0.9:9") secondLan.resolve();
-      if (options.direct === tailscale) await secondLan.promise;
+      if (options.direct === "ws://10.0.0.8:9") firstLan.resolve();
+      if (options.direct === "ws://10.0.0.9:9") { closesBeforeSecond = closesDelivered; secondLan.resolve(); }
+      if (options.direct === tailscale) { tailscaleAsked.resolve(); await secondLan.promise; }
       return pc.openChannel(channelOffer, options);
     };
-    const socketFor = (url: string): WebSocket => new WebSocket(url.startsWith(tailscale) ? url.replace("ws://100.64.0.7:", "ws://127.0.0.1:") : `ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
-    const transport = await transportFor(pc, store, saved, { openChannel, directTailnet: () => true, directSocket: socketFor });
+    const socketFor = (url: string): WebSocket => {
+      if (url.startsWith(tailscale)) return new WebSocket(url.replace("ws://100.64.0.7:", "ws://127.0.0.1:"));
+      const socket = new WebSocket(`ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
+      socket.addEventListener("close", () => { closesDelivered++; }, { once: true });
+      return socket;
+    };
+    const opening = openRelayTransport(saved, { store, openChannel, directTailnet: () => true, directSocket: socketFor, clock });
+    opening.then((transport) => cleanup.push(() => transport.close()), () => {});
+    await bounded(Promise.all([firstLan.promise, tailscaleAsked.promise]));
+    // the first LAN address has half the budget, then the second one its socket; the Tailscale carrier is still in the
+    // race just before the budget ends
+    clock.advance(DIRECT_BUDGET_MS - 1);
+    const transport = await bounded(opening);
+    // the second LAN address started only once the plugin delivered the first one's close, which frees its socket
+    expect(closesBeforeSecond).toBe(1);
     expect(transport.route).toBe("direct");
     expect(pc.channels.at(-1)!.direct).toBe(tailscale);
   });
@@ -523,24 +625,105 @@ describe("racing the relay at the start", () => {
       websocket: { open: (socket) => { socket.send(JSON.stringify({ type: "assigned", connection_id: "ab".repeat(16) })); }, message() {} } });
     cleanup.push(() => silent.stop(true));
     const { pc, store, saved } = await paired();
-    const reachable = store.saved!.direct!.at(-1)!;
-    store.saved = { ...store.saved!, direct: ["ws://10.0.0.8:9", "ws://10.0.0.9:9", reachable] };
-    const openChannel = (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> =>
-      options?.direct === undefined ? Promise.reject(new RelayUnreachableError(null, true)) : pc.openChannel(channelOffer, options);
+    // the third is the carrier the offer names too, so the race has three, not four
+    const third = store.saved!.direct!.at(-1)!;
+    store.saved = { ...store.saved!, direct: ["ws://10.0.0.8:9", "ws://10.0.0.9:9", third] };
+    const clock = new TestClock();
+    const silentAsked = [deferred<void>(), deferred<void>()];
+    const thirdAsked = deferred<{ at: number; closesDelivered: number }>();
+    const gaveUp: number[] = [];
+    let closesDelivered = 0;
+    const openChannel = (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct === undefined) return Promise.reject(new RelayUnreachableError(null, true));
+      const signal = options.signal!;
+      signal.addEventListener("abort", () => gaveUp.push(clock.now()), { once: true });
+      const silent = ["ws://10.0.0.8:9", "ws://10.0.0.9:9"].indexOf(options.direct);
+      if (silent >= 0) {
+        silentAsked[silent]!.resolve();
+        return pc.openChannel(channelOffer, options);
+      }
+      // the third one opens its socket through the plugin as any attempt does, then is held until the race gives it up:
+      // what is checked is when it starts and how long it is given
+      thirdAsked.resolve({ at: clock.now(), closesDelivered });
+      const socket = options.socket!(`${options.direct}/v1/ws?v=1`);
+      return new Promise((_, reject) => signal.addEventListener("abort", () => { socket.close(); reject(signal.reason); }, { once: true }));
+    };
     // the plugin's count, as iOS keeps it: a socket holds its place until its close event, and a third at once is refused
     let open = 0;
     const refused: string[] = [];
     const socketFor = (url: string): WebSocket => {
       if (open >= 2) { refused.push(url); return new WebSocket("ws://127.0.0.1:1/v1/ws?v=1"); }
       open++;
-      const socket = url.startsWith(reachable) ? pc.directSocket(url) : new WebSocket(`ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
-      socket.addEventListener("close", () => { open--; }, { once: true });
+      const socket = new WebSocket(`ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
+      socket.addEventListener("close", () => { open--; closesDelivered++; }, { once: true });
       return socket;
     };
-    const transport = await transportFor(pc, store, saved, { openChannel, directSocket: socketFor });
+    const opening = openRelayTransport(saved, { store, openChannel, directSocket: socketFor, clock });
+    opening.then((transport) => cleanup.push(() => transport.close()), () => {});
+    await bounded(Promise.all(silentAsked.map((asked) => asked.promise)));
+    // the budget runs on the transport's clock, so however slow this machine is, it ends only when the clock does.
+    // Three carriers on two sockets take two rounds: each silent one has the first half, and the third starts as one of
+    // their sockets is let go
+    clock.advance(DIRECT_BUDGET_MS / 2);
+    expect(gaveUp).toEqual([DIRECT_BUDGET_MS / 2, DIRECT_BUDGET_MS / 2]);
+    // only once the plugin delivered a silent socket's close, which frees its place
+    expect(await bounded(thirdAsked.promise)).toEqual({ at: DIRECT_BUDGET_MS / 2, closesDelivered: 1 });
+    // and has the other half, to the end of the budget
+    clock.advance(DIRECT_BUDGET_MS / 2 - 1);
+    expect(gaveUp).toEqual([DIRECT_BUDGET_MS / 2, DIRECT_BUDGET_MS / 2]);
+    clock.advance(1);
+    expect(gaveUp).toEqual([DIRECT_BUDGET_MS / 2, DIRECT_BUDGET_MS / 2, DIRECT_BUDGET_MS]);
+    expect(await bounded(opening.then(() => null, (error: unknown) => error))).toBeInstanceOf(RelayUnreachableError);
     expect(refused).toEqual([]);
-    expect(transport.route).toBe("direct");
-    expect(pc.channels.at(-1)!.direct).toBe(reachable);
+  });
+
+  it("leaves no timer on its clock when the race ends while a lane waits for the plugin to let a socket go", async () => {
+    const silent = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request, server) => server.upgrade(request) ? undefined : new Response(null, { status: 426 }),
+      websocket: { open: (socket) => { socket.send(JSON.stringify({ type: "assigned", connection_id: "ab".repeat(16) })); }, message() {} } });
+    cleanup.push(() => silent.stop(true));
+    const { pc, store, saved } = await paired();
+    store.saved = { ...store.saved!, direct: ["ws://10.0.0.8:9", "ws://10.0.0.9:9", "ws://10.0.0.10:9"] };
+    const clock = new TestClock();
+    const relay = deferred<void>();
+    const bothAsked = deferred<void>();
+    const silentEnded: Promise<unknown>[] = [];
+    const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct === undefined) { await relay.promise; return pc.openChannel(channelOffer, options); }
+      const attempt = pc.openChannel(channelOffer, options);
+      silentEnded.push(attempt.catch(() => {}));
+      if (silentEnded.length === 2) bothAsked.resolve();
+      return attempt;
+    };
+    // a plugin that keeps each socket's place past its close (iOS: up to 5 s): none is let go during this race
+    const held = (): RelaySocket => {
+      const inner = new WebSocket(`ws://127.0.0.1:${silent.port}/v1/ws?v=1`);
+      return {
+        get binaryType() { return inner.binaryType; }, set binaryType(value) { inner.binaryType = value; },
+        get readyState() { return inner.readyState; },
+        send: (data) => inner.send(data), close: (code, reason) => inner.close(code, reason),
+        get onmessage() { return inner.onmessage; }, set onmessage(value) { inner.onmessage = value; },
+        onclose: null,
+        get onerror() { return inner.onerror; }, set onerror(value) { inner.onerror = value; },
+      };
+    };
+    const opening = openRelayTransport(saved, { store, openChannel, directSocket: held, clock });
+    opening.then((transport) => cleanup.push(() => transport.close()), () => {});
+    await bounded(bothAsked.promise);
+    // the two silent carriers are given up at half the budget, and their lanes wait for the plugin to let them go
+    clock.advance(DIRECT_BUDGET_MS / 2);
+    await bounded(Promise.all(silentEnded));
+    await flush();
+    // both lanes wait, to the end of the budget at most
+    const waits = [...clock.tasks].filter(([, task]) => task.at === DIRECT_BUDGET_MS).map(([id]) => id);
+    expect(waits).toHaveLength(2);
+    // the relay wins meanwhile: the race is over, and neither lane waits on, before the transport is even closed
+    relay.resolve();
+    const transport = await bounded(opening);
+    expect(transport.route).toBe("relay");
+    expect(waits.filter((id) => clock.tasks.has(id))).toEqual([]);
+    transport.close();
+    await flush();
+    expect([...clock.tasks.values()].map((task) => task.at)).toEqual([]);
   });
 
   it("gives a switch a probe just earned the direct carriers' whole budget, without racing the relay again", async () => {
@@ -562,6 +745,30 @@ describe("racing the relay at the start", () => {
     gate.resolve();
     await routeBecomes(transport, "direct");
     expect(relayAfterPairing).toBe(0);
+  });
+
+  // Sol, PR 11 final check 4: make before break. A probe only proves the PC's key; the relay goes only for a carrier that
+  // passed its whole admission, and one refused for a changed offer leaves the relay as it is
+  it("keeps a healthy relay when a probe proves a direct address whose full admission refuses for a changed offer, and tries it no more", async () => {
+    const pc = await pcFixture();
+    const clock = new TestClock();
+    const store = new MemoryStore();
+    let directOpens = 0;
+    const refused = deferred<void>();
+    const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct !== undefined) { directOpens++; refused.resolve(); throw new SecurityOfferChangedError("network"); }
+      return pc.openChannel(channelOffer, options);
+    };
+    cleanup.push(() => clearPcRefusal(pc.offer.server_id));
+    const transport = await transportFor(pc, store, withoutDirect(pc.offer), { openChannel, clock });
+    const relay = pc.channels[0]!;
+    await bounded(refused.promise, 15_000);
+    const address = store.saved!.direct![0]!;
+    const probed = pc.direct.length;
+    // ten minutes of the upgrade's probe schedule
+    for (let second = 0; second < 600; second++) { clock.advance(1_000); await flush(); }
+    expect({ route: transport.route, relayUp: relay.carrierOpen, directOpens, refused: routeRefused(pc.offer.server_id, address), probedAgain: pc.direct.length - probed })
+      .toEqual({ route: "relay", relayUp: true, directOpens: 1, refused: true, probedAgain: 0 });
   });
 
   it("gives direct a 100 ms head start, drops it to 0 ms after the relay wins, and restores it after direct wins or the network returns", async () => {
@@ -657,7 +864,8 @@ describe("direct carriers that do not all answer", () => {
     const transport = await transportFor(pc, store, withoutDirect(pc.offer), { directSocket: socketFor });
     const direct = await bounded(moved, 15_000);
     expect(direct.direct).toBe(`ws://${LAN}:${pc.service.status().direct!.carriers.at(-1)!.split(":").at(-1)}`);
-    expect(transport.route).toBe("direct");
+    // admitted beside the relay first (make before break), the carrier takes the session once the relay is let go
+    await routeBecomes(transport, "direct");
   });
 });
 
@@ -672,7 +880,11 @@ describe("probing again", () => {
     const transport = await transportFor(pc, store, pc.offer, { directSocket: socketFor, clock });
     pc.channels[0]!.close();
     clock.advance(1_000);
-    expect((await reconnected).direct).toBeUndefined();
+    const relayed = await reconnected;
+    expect(relayed.direct).toBeUndefined();
+    // the channel's engine runs on this clock too: the PONG of the round trip measured at connect is in before it moves
+    // on, or its deadline would end the relay carrier under the probe
+    await bounded(relayed.mux.measure());
     reachable = true;
     const moved = pc.opened();
     clock.advance(5 * 60_000);
@@ -795,7 +1007,7 @@ describe("a handover that ends the direct carrier", () => {
     const clock = new TestClock();
     let reachable = true;
     let transport: RelayTransport | undefined;
-    const carrier = carrierThatComesBack(() => reachable, () => transport?.route);
+    const carrier = carrierThatComesBack(() => reachable, () => transport);
     transport = await transportFor(pc, new MemoryStore(), pc.offer, { directSocket: carrier.socket, clock });
     expect(transport.route).toBe("direct");
     // the handover ends the direct carrier at 0 s, and the PC's carriers stay silent while the new network settles
@@ -826,7 +1038,7 @@ describe("a handover that ends the direct carrier", () => {
     const clock = new TestClock();
     let reachable = false;
     let transport: RelayTransport | undefined;
-    const carrier = carrierThatComesBack(() => reachable, () => transport?.route);
+    const carrier = carrierThatComesBack(() => reachable, () => transport);
     transport = await transportFor(pc, store, saved, { directSocket: carrier.socket, clock });
     expect(transport.route).toBe("relay");
     // the probe it starts with, and every one until 30 s, finds nothing
@@ -846,7 +1058,7 @@ describe("a handover that ends the direct carrier", () => {
     const pc = await pcFixture(["ws://10.0.0.8:7319", "ws://10.0.0.9:7319"], undefined, [TAILNET]);
     const clock = new TestClock();
     let transport: RelayTransport | undefined;
-    const plugin = iosPlugin(pc, clock, () => transport?.route);
+    const plugin = iosPlugin(pc, clock, () => transport);
     transport = await transportFor(pc, new MemoryStore(), pc.offer, { directSocket: plugin.socket, directTailnet: () => true, clock });
     expect(transport.route).toBe("relay");
     await drained(plugin.probing);
@@ -866,7 +1078,7 @@ describe("a handover that ends the direct carrier", () => {
     const pc = await pcFixture([], undefined, [TAILNET]);
     const clock = new TestClock();
     let transport: RelayTransport | undefined;
-    const plugin = iosPlugin(pc, clock, () => transport?.route);
+    const plugin = iosPlugin(pc, clock, () => transport);
     transport = await transportFor(pc, new MemoryStore(), pc.offer, { directSocket: plugin.socket, directTailnet: () => true, clock });
     expect(transport.route).toBe("relay");
     await drained(plugin.probing);
@@ -934,9 +1146,10 @@ describe("a planned switch", () => {
     const pc = await pcFixture();
     const losses: Error[] = [];
     const moved = pc.opened().then(() => pc.opened());
-    await transportFor(pc, new MemoryStore(), withoutDirect(pc.offer), { onClose: (error) => losses.push(error) });
+    const transport = await transportFor(pc, new MemoryStore(), withoutDirect(pc.offer), { onClose: (error) => losses.push(error) });
     const direct = await moved;
     expect(direct.direct).toBeDefined();
+    await routeBecomes(transport, "direct");
     expect(losses).toEqual([]);
     const back = pc.opened();
     direct.close();
@@ -966,10 +1179,98 @@ describe("a planned switch", () => {
     const moved = pc.opened();
     globalThis.dispatchEvent(new Event("online"));
     await bounded(probed.promise);
-    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
-    expect(pc.channels.length).toBe(before);
-    clock.advance(5_000);
+    // the carrier admitted beside the relay; the terminal sent within three seconds, so the relay still carries it
     expect((await moved).direct).toBeDefined();
+    expect(pc.channels.length).toBe(before + 1);
+    // adopted, and the quiet check made at once on adoption kept the relay: no switch has started
+    await switchPending(transport, true);
+    expect((transport as unknown as { switching?: unknown }).switching).toBeUndefined();
+    expect(transport.route).toBe("relay");
+    clock.advance(5_000);
+    await routeBecomes(transport, "direct");
+  });
+});
+
+describe("a carrier admitted beside the relay", () => {
+  // Sol, PR 11 final check 5: a carrier that passed admission dies while the switch waits for the relay to be quiet
+  it("keeps the relay and its session when the carrier admitted beside it closes while the switch waits, and starts no race", async () => {
+    const pc = await pcFixture();
+    const clock = new TestClock();
+    let reachable = false;
+    let probed = deferred<void>();
+    const socketFor = (url: string): WebSocket => {
+      const socket = new WebSocket(reachable ? url.replace(`ws://${LAN}:`, "ws://127.0.0.1:") : "ws://127.0.0.1:1/v1/ws?v=1");
+      socket.addEventListener("close", () => probed.resolve());
+      return socket;
+    };
+    const admitted = deferred<RelayChannel>();
+    const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      const channel = await pc.openChannel(channelOffer, options);
+      if (options?.direct !== undefined) admitted.resolve(channel);
+      return channel;
+    };
+    const transport = await transportFor(pc, new MemoryStore(), pc.offer, { openChannel, directSocket: socketFor, clock });
+    const relay = pc.channels[0]!;
+    await probed.promise;
+    // the relay carries traffic: the switch waits for three quiet seconds on the test's clock
+    const terminal = transport.openSocket("/ws");
+    cleanup.push(() => terminal.close());
+    await bounded(new Promise<void>((resolve, reject) => { terminal.onopen = () => resolve(); terminal.onclose = () => reject(new Error("closed")); }));
+    reachable = true;
+    terminal.send(JSON.stringify({ type: "ping" }));
+    globalThis.dispatchEvent(new Event("online"));
+    const candidate = await bounded(admitted.promise, 15_000);
+    await switchPending(transport, true);
+    const opened = pc.channels.length;
+    candidate.close();
+    await switchPending(transport, false);
+    // the relay is quiet now: nothing closes it, and nothing races
+    clock.advance(10_000);
+    await flush();
+    expect({ relayUp: relay.carrierOpen, route: transport.route, opened: pc.channels.length - opened, terminal: terminal.readyState })
+      .toEqual({ relayUp: true, route: "relay", opened: 0, terminal: WebSocket.OPEN });
+  });
+
+  // one lane's carrier waits for the switch beside a busy relay when the other lane admits one too: one waits, the other goes
+  it("keeps the first carrier waiting for the switch when the other lane admits one beside a busy relay, and closes the later one", async () => {
+    const pc = await pcFixture([], undefined, [TAILNET]);
+    const clock = new TestClock();
+    let transport: RelayTransport | undefined;
+    const plugin = iosPlugin(pc, clock, () => transport);
+    const admitted: { channel: RelayChannel; closed: boolean }[] = [];
+    const first = deferred<void>(), second = deferred<void>(), oneClosed = deferred<void>();
+    const openChannel = async (channelOffer: RelayOffer, options?: RelayChannelOptions): Promise<RelayChannel> => {
+      if (options?.direct === undefined) return pc.openChannel(channelOffer, options);
+      const channel = await pc.openChannel(channelOffer, options);
+      const entry = { channel, closed: false };
+      // the transport lets a candidate go by closing it
+      const close = channel.close.bind(channel);
+      channel.close = () => { entry.closed = true; oneClosed.resolve(); close(); };
+      admitted.push(entry);
+      (admitted.length === 1 ? first : second).resolve();
+      return channel;
+    };
+    transport = await transportFor(pc, new MemoryStore(), pc.offer, { openChannel, directSocket: plugin.socket, directTailnet: () => true, clock });
+    expect(transport.route).toBe("relay");
+    const relay = pc.channels[0]!;
+    await drained(plugin.probing);
+    // the relay carries traffic: the switch waits for quiet seconds on the test's clock, which stands still
+    const terminal = transport.openSocket("/ws");
+    cleanup.push(() => terminal.close());
+    await bounded(new Promise<void>((resolve, reject) => { terminal.onopen = () => resolve(); terminal.onclose = () => reject(new Error("closed")); }));
+    terminal.send(JSON.stringify({ type: "ping" }));
+    // Tailscale answers first: its lane admits a carrier, which waits for the switch
+    plugin.mode.tailscale = "answer";
+    globalThis.dispatchEvent(new Event("online"));
+    await bounded(first.promise, 15_000);
+    const waiting = admitted[0]!.channel;
+    // then the LAN answers too, and its lane admits another
+    plugin.mode.lan = "answer";
+    globalThis.dispatchEvent(new Event("online"));
+    await bounded(second.promise, 15_000);
+    await bounded(oneClosed.promise, 15_000);
+    expect({ closed: admitted.map((entry) => entry.closed), waiting: (transport as unknown as { adopted?: { channel: RelayChannel } }).adopted?.channel === waiting, relayUp: relay.carrierOpen })
+      .toEqual({ closed: [false, true], waiting: true, relayUp: true });
   });
 });
 

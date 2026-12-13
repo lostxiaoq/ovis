@@ -10,9 +10,12 @@ import { homedir } from "node:os";
 import { AGENT_CATALOG, catalogPlatform, commandProblems, type AgentCatalogEntry, type AgentTabStarted, type CatalogPlatform } from "../../../packages/protocol/agent-catalog.ts";
 import type { AgentDetector } from "./agent-catalog-detect.ts";
 import { hcMachine } from "../herdr-core/runtime.ts";
-import { paneProcessInfo, paneSendKeys, paneSendText, sessionSnapshot, tabClose, tabCreate, workspaceCreate } from "../herdr/client.ts";
-import { badRequest, conflictResponse, errorResponse, jsonResponse, readJsonObject, setRequestRoute } from "../platform/http.ts";
-import { paneShell, shellCommandLine, type PaneShell } from "../agents/common/shell-agent.ts";
+import { paneProcessInfo, sessionSnapshot, tabClose, tabCreate, workspaceCreate } from "../herdr/client.ts";
+import { ovisWriter, admitted, inputController } from "../terminal/input-ledger.ts";
+import { badRequest, conflictResponse, jsonResponse, readJsonObject, setRequestRoute } from "../platform/http.ts";
+import { errorResponse } from "../herdr/worded-errors.ts";
+import { paneShell } from "../agents/common/shell-agent.ts";
+import { shellCommandLine, type PaneShell } from "../platform/shell-quote.ts";
 import { descendantProcesses, windowsProcessTable, type ProcessRow } from "../platform/windows-processes.ts";
 
 export const INSTALL_PATH = "/api/agent-catalog/install";
@@ -82,14 +85,14 @@ const FIELDS: Record<string, readonly string[]> = { [INSTALL_PATH]: ["agent", "a
 
 type Running = { paneId: string | null; typedAt: number | null; seenRunning: boolean };
 
-/** Types `text` into the pane's shell and runs it: the Enter a person presses (CR) on POSIX, the Enter key on Windows (see shell-agent.ts). */
+/** Types `text` into the pane's shell and runs it: the Enter a person presses (CR) on POSIX, the Enter key on Windows (see shell-agents.ts). */
 async function typeAndRun(paneId: string, text: string, shell: PaneShell): Promise<void> {
   if (shell === "posix") {
-    await paneSendText(paneId, `${text}\r`);
+    await inputController.sendText(ovisWriter("agent"), paneId, `${text}\r`);
     return;
   }
-  await paneSendText(paneId, text);
-  await paneSendKeys(paneId, ["Enter"]);
+  await inputController.sendText(ovisWriter("agent"), paneId, text);
+  await inputController.sendKeys(ovisWriter("agent"), paneId, ["Enter"]);
 }
 
 export class AgentInstaller {
@@ -201,14 +204,17 @@ export class AgentInstaller {
       const { paneId, tabId, workspaceId } = await openTab(`Install ${entry.name}`, this.home);
       running.paneId = paneId;
       let shell: PaneShell | null = null;
-      return await this.#inNewTab(tabId, async () => {
+      // the look at the tab's shell runs once the pane's write gate admitted the line, held until it is typed
+      // (apps/host/terminal/input-ledger.ts)
+      return await this.#inNewTab(tabId, () => admitted(paneId, ovisWriter("agent"), async () => {
         shell = await shellOf(paneId, platform, this.options.shellWaitMs ?? SHELL_WAIT_MS, this.#clock);
-        if (shell === null || shell !== method.shell) return null;
-        await typeAndRun(paneId, method.command, shell);
+        return shell === null || shell !== method.shell ? null : undefined;
+      }, async () => {
+        await typeAndRun(paneId, method.command, shell!);
         running.typedAt = this.#clock.now();
         started = true;
-        return jsonResponse({ pane_id: paneId, workspace_id: workspaceId, command: method.command, shell } satisfies AgentTabStarted);
-      }, () => shell === null ? shellUnknown() : conflictResponse("shell_mismatch", `This command is for ${method.shell}; the new tab runs ${shell}. Choose the other command.`));
+        return jsonResponse({ pane_id: paneId, workspace_id: workspaceId, command: method.command, shell: shell! } satisfies AgentTabStarted);
+      }), () => shell === null ? shellUnknown() : conflictResponse("shell_mismatch", `This command is for ${method.shell}; the new tab runs ${shell}. Choose the other command.`));
     } finally {
       if (!started && this.#running.get(entry.id) === running) this.#running.delete(entry.id);
     }
@@ -223,12 +229,14 @@ export class AgentInstaller {
     // without a program it needs (DeepSeek Harness's dsh) its sign-in cannot start either
     for (const needed of entry.detect.needs ?? []) if ((await this.detector.executable(needed, dirs, platform)) === null) return conflictResponse("not_installed", `${entry.name} is not installed on this PC`);
     const { paneId, tabId, workspaceId } = await openTab(`Sign in to ${entry.name}`, this.home);
-    return this.#inNewTab(tabId, async () => {
-      const shell = await shellOf(paneId, platform, this.options.shellWaitMs ?? SHELL_WAIT_MS, this.#clock);
-      if (shell === null) return null;
-      const command = shellCommandLine(shell, executable, args);
-      await typeAndRun(paneId, command, shell);
-      return jsonResponse({ pane_id: paneId, workspace_id: workspaceId, command, shell } satisfies AgentTabStarted);
-    }, shellUnknown);
+    let shell: PaneShell | null = null;
+    return this.#inNewTab(tabId, () => admitted(paneId, ovisWriter("agent"), async () => {
+      shell = await shellOf(paneId, platform, this.options.shellWaitMs ?? SHELL_WAIT_MS, this.#clock);
+      return shell === null ? null : undefined;
+    }, async () => {
+      const command = shellCommandLine(shell!, executable, args);
+      await typeAndRun(paneId, command, shell!);
+      return jsonResponse({ pane_id: paneId, workspace_id: workspaceId, command, shell: shell! } satisfies AgentTabStarted);
+    }), shellUnknown);
   }
 }

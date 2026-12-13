@@ -1,9 +1,6 @@
-import { existsSync, readFileSync, renameSync } from "node:fs";
-import { join } from "node:path";
-import type { RuntimeName } from "../../../../packages/protocol/machines.ts";
 import type { MoveNode, MovePane, MovePlan, MoveStatus } from "../../../../packages/protocol/runtime-move.ts";
-import { writePrivateState } from "../../platform/private-state.ts";
 import { EXIT_COMMANDS } from "./runtime-move.ts";
+import { takeJournalLock, writeHeldJournal, type JournalKey, type MoveJournal } from "./runtime-move-journal.ts";
 
 export interface MoveSource {
   pane: (paneId: string) => Promise<{ agent: string | null; status: string; session: string | null; shellInFront: boolean | null } | null>;
@@ -30,81 +27,46 @@ export interface MoveDestination {
 }
 
 export interface MoveRunOptions {
-  switchRuntime: () => string | null;
+  /** asks the launcher to restart on herdr-core: null once asked, else why not. None for the desktop app's import, whose server serves the core it builds on */
+  switchRuntime?: () => string | null;
   exitMs?: number;
   settleMs?: number;
   pause?: (ms: number) => Promise<void>;
+  now?: () => number;
   onStep?: (status: MoveStatus) => void;
-}
-
-type Phase = "ending" | "building" | "starting" | "switching" | "rolling_back";
-export interface MoveJournal {
-  id: string;
-  state: Phase | "committed" | "done" | "rolled_back" | "interrupted";
-  reason?: string;
-  ended: { pane_id: string; agent: string; argv: string[]; session: string | null }[];
-  left: { pane_id: string; agent: string; why: string }[];
-}
-
-export const journalPath = (stateDir: string, port: number): string => join(stateDir, `runtime-move-${port}.json`);
-
-export function readJournal(stateDir: string, port: number): MoveJournal | null {
-  const path = journalPath(stateDir, port);
-  if (!existsSync(path)) return null;
-  try {
-    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return value !== null && typeof value === "object" && typeof (value as MoveJournal).id === "string" && Array.isArray((value as MoveJournal).ended) ? value as MoveJournal : null;
-  } catch {
-    return null;
-  }
-}
-
-export function switchedMove(stateDir: string, port: number): boolean {
-  const state = readJournal(stateDir, port)?.state;
-  return state === "switching" || state === "committed";
-}
-
-export function setAsideJournal(stateDir: string, port: number): void {
-  const journal = readJournal(stateDir, port);
-  if (journal) renameSync(journalPath(stateDir, port), join(stateDir, `runtime-move-${port}.${journal.id}.json`));
+  /** the herdr-core socket the move builds on, which this server holds through the switch: recorded in the journal */
+  core?: string;
+  /** the herdr socket the move ends agents in, resolved to its real path: recorded, so only a server of it reopens them */
+  source?: string;
 }
 
 class MoveAbort extends Error {}
 
 const firstPane = (node: MoveNode): string => "pane" in node ? node.pane : firstPane(node.first);
 
-export function journalStatus(journal: MoveJournal | null): MoveStatus | null {
-  if (!journal) return null;
-  if (journal.state === "done" || journal.state === "committed") return { state: "done" };
-  if (journal.state === "rolled_back" || journal.state === "interrupted") return { state: journal.state, reason: journal.reason ?? "", left: journal.left };
-  return null;
+/**
+ * Runs the move with its journal's lock (runtime-move-journal.ts) held from before its first save to its outcome: while
+ * it runs no other server settles, sets aside or writes that journal, and the kernel frees the lock if this process dies.
+ * Throws `journal_busy` (another live writer) or `journal_taken` (another move's journal is there) before anything is ended.
+ * `source`: the runtime the move leaves, or null for the desktop app's import, which acts on nothing there: an agent to
+ * end stops the run (`read_only`) and a rollback reopens nothing there.
+ */
+export async function runMove(stateDir: string, port: JournalKey, id: string, plan: MovePlan, source: MoveSource | null, destination: MoveDestination, options: MoveRunOptions): Promise<MoveJournal> {
+  const lock = takeJournalLock(stateDir, port);
+  if (lock === null) throw new MoveAbort("journal_busy");
+  try { return await runHeldMove(stateDir, port, id, plan, source, destination, options); } finally { lock.release(); }
 }
 
-export function settleJournal(stateDir: string, port: number, serving: RuntimeName): MoveJournal | null {
-  const journal = readJournal(stateDir, port);
-  if (!journal) return null;
-  if (journal.state === "done" && serving === "herdr") { setAsideJournal(stateDir, port); return null; }
-  if (journal.state === "committed" || journal.state === "switching") {
-    journal.state = serving === "herdr-core" ? "done" : "interrupted";
-    if (serving === "herdr") {
-      journal.reason = "switch_not_started";
-      journal.left = journal.ended.map((entry) => ({ pane_id: entry.pane_id, agent: entry.agent, why: "running_on_herdr_core" }));
-    }
-  } else if (journal.state !== "done" && journal.state !== "rolled_back" && journal.state !== "interrupted") {
-    journal.left = journal.ended.map((entry) => ({ pane_id: entry.pane_id, agent: entry.agent, why: "server_stopped" }));
-    journal.reason = "server_stopped";
-    journal.state = "interrupted";
-  } else {
-    return journal;
-  }
-  writePrivateState(journalPath(stateDir, port), journal);
-  return journal;
-}
-
-export async function runMove(stateDir: string, port: number, id: string, plan: MovePlan, source: MoveSource, destination: MoveDestination, options: MoveRunOptions): Promise<MoveJournal> {
-  const journal: MoveJournal = { id, state: "ending", ended: [], left: [] };
-  const save = () => writePrivateState(journalPath(stateDir, port), journal);
+async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan: MovePlan, source: MoveSource | null, destination: MoveDestination, options: MoveRunOptions): Promise<MoveJournal> {
+  const journal: MoveJournal = { id, state: "ending", ended: [], left: [], ...(options.core === undefined ? {} : { core: options.core }), ...(options.source === undefined ? {} : { source: options.source }) };
+  // the first write makes the journal, only where none is; each later one only over this move's own
+  let made = false;
+  const save = (): void => {
+    if (!writeHeldJournal(stateDir, port, journal, !made)) throw new MoveAbort("journal_taken");
+    made = true;
+  };
   const pause = options.pause ?? Bun.sleep;
+  const clock = options.now ?? Date.now;
   const exitMs = options.exitMs ?? 10_000;
   const starts = plan.panes.filter((pane): pane is MovePane & { verdict: { kind: "resume" | "fresh" } } => pane.verdict.kind === "resume" || pane.verdict.kind === "fresh");
   const agents = starts.filter((pane) => !(pane.verdict.kind === "resume" && pane.verdict.ended));
@@ -115,6 +77,8 @@ export async function runMove(stateDir: string, port: number, id: string, plan: 
     if (!plan.ready) throw new MoveAbort("not_ready");
     if (await destination.appArranged()) throw new MoveAbort("herdr_app");
     for (const [index, pane] of agents.entries()) {
+      // no source to act on (the desktop app's import): no agent is ended there, the person closes it first
+      if (source === null) throw new MoveAbort("read_only");
       step("ending_agents", index, agents.length);
       const verdict = pane.verdict;
       const now = await source.pane(pane.pane_id);
@@ -133,7 +97,7 @@ export async function runMove(stateDir: string, port: number, id: string, plan: 
       // refused, so nothing was typed: it was not ended and a rollback has nothing to put back there
       if (exit !== "sent") { journal.ended.pop(); throw new MoveAbort(exit); }
       let gone = false;
-      for (const deadline = Date.now() + exitMs; Date.now() < deadline;) {
+      for (const deadline = clock() + exitMs; clock() < deadline;) {
         const after = await source.pane(pane.pane_id);
         // ended only once herdr names no agent AND the shell is in front again: a report lost while the
         // process still runs would otherwise let one conversation run twice
@@ -184,21 +148,27 @@ export async function runMove(stateDir: string, port: number, id: string, plan: 
     for (const [index, pane] of starts.entries()) {
       step("starting_agents", index, starts.length);
       const target = placed.get(pane.pane_id)!;
+      // named with its terminal before it starts: a server stopped from here on lists it, whether or not it was ended in
+      // herdr, and looks for it in that very terminal
+      (journal.moved ??= []).push({ pane_id: pane.pane_id, agent: pane.verdict.agent, terminal: target });
+      save();
       await destination.start(target, pane.verdict.kind === "resume" ? pane.verdict.argv : [pane.verdict.agent]);
       // a process that came up is not yet the conversation: it may have refused the id and quit
       if (pane.verdict.kind === "resume" && !(await destination.confirmResumed(target, pane.verdict.session_id))) throw new MoveAbort("resume_unconfirmed");
     }
-    journal.state = "switching";
-    save();
-    step("switching", 0, 1);
-    const refused = options.switchRuntime();
-    if (refused !== null) throw new MoveAbort(`switch_refused: ${refused}`);
+    if (options.switchRuntime !== undefined) {
+      journal.state = "switching";
+      save();
+      step("switching", 0, 1);
+      const refused = options.switchRuntime();
+      if (refused !== null) throw new MoveAbort(`switch_refused: ${refused}`);
+    }
   } catch (error) {
     journal.reason = error instanceof MoveAbort ? error.message : `failed: ${error instanceof Error ? error.message : String(error)}`;
     journal.state = "rolling_back";
     // a journal that cannot be written (the reason we are here, maybe) never stops the rollback
     try { save(); } catch {}
-    await rollBack(journal, source, destination, id, pause, options.settleMs ?? 5_000);
+    await rollBack(journal, source, destination, id, pause, clock, options.settleMs ?? 5_000);
     journal.state = "rolled_back";
     try { save(); } catch {}
     return journal;
@@ -208,16 +178,20 @@ export async function runMove(stateDir: string, port: number, id: string, plan: 
   return journal;
 }
 
-async function rollBack(journal: MoveJournal, source: MoveSource, destination: MoveDestination, id: string, pause: (ms: number) => Promise<unknown>, settleMs: number): Promise<void> {
+async function rollBack(journal: MoveJournal, source: MoveSource | null, destination: MoveDestination, id: string, pause: (ms: number) => Promise<unknown>, clock: () => number, settleMs: number): Promise<void> {
   let destinationClear = true;
   try { await destination.endMove(id); } catch { destinationClear = false; }
+  // what the move started there may still run, whether or not it ended anything in the source
+  if (!destinationClear) journal.uncleared = true;
+  // an import ends nothing in herdr (no source, nothing in `ended`): there is nothing to reopen
+  if (source === null) return;
   for (const entry of journal.ended) {
     // a copy on herdr-core not proven gone, an agent back in the pane, or the conversation running in
     // another pane: starting it again could run one conversation twice, so it is left to the person
     if (!destinationClear) { journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "herdr_core_not_cleared" }); continue; }
     try {
       let now = await source.pane(entry.pane_id);
-      for (const deadline = Date.now() + settleMs; now && !(now.agent === null && now.shellInFront === true) && Date.now() < deadline;) {
+      for (const deadline = clock() + settleMs; now && !(now.agent === null && now.shellInFront === true) && clock() < deadline;) {
         await pause(200);
         now = await source.pane(entry.pane_id);
       }

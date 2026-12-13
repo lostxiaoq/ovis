@@ -11,7 +11,9 @@ import { encodeOffer } from "../../packages/mux/relay-offer.ts";
 import { DEFAULT_ACCOUNT_SERVICE } from "../../packages/protocol/web-policy.ts";
 import { loadRelayIdentity } from "../host/relay/identity.ts";
 import { updateStateDir } from "../host/platform/update-state.ts";
-import { approveJoins, approveWaiting, link, linkSettings, type JoinOutcome, type OwnJoin, type WaitingDevice } from "./plugin-link.ts";
+import { link } from "./plugin-link.ts";
+import { approveJoins, approveWaiting, type JoinOutcome, type OwnJoin, type WaitingDevice } from "./plugin-link-answers.ts";
+import { linkSettings } from "./plugin-link-local.ts";
 import { COMMAND_ALIASES } from "./plugin-runtime.ts";
 
 const ORIGIN = "http://127.0.0.1:7317";
@@ -32,7 +34,7 @@ function identity() {
   return loadRelayIdentity(dir);
 }
 
-function localPc(route: (request: Request, path: string) => Response | Promise<Response> | undefined) {
+function localPc(route: (request: Request, path: string) => Response | Promise<Response | undefined> | undefined) {
   const calls: { method: string; path: string; headers: Headers; body: string }[] = [];
   const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     // as real fetch does: a call made with an aborted signal never leaves
@@ -297,7 +299,7 @@ describe("ovis link, on the PC itself", () => {
     options.prepare?.(service);
     let account: string | null = null;
     let linkAsked = 0;
-    let named: string | null = null;
+    let named = null as string | null;
     const decisions: unknown[] = [];
     const local = localPc(async (request, path) => {
       if (path === "/api/account/status") return Response.json({ account, unlinked: [], removals: [], adds: [], blocked: [] });
@@ -693,6 +695,16 @@ describe("ovis link, on the PC itself", () => {
     expect(await link([], { ...base, accountService: null })).toBe(1);
     expect(out.join("")).toContain("--code");
     expect(local.calls.map((call) => call.path)).toEqual(["/api/account/status", "/api/account/status"]);
+  });
+
+  it("does not wait for the account's other devices when this PC says they are in (enrolling: false)", async () => {
+    const local = localPc((_request, path) => path === "/api/account/status" ? Response.json({ account: "acct_1", enrolling: false, unlinked: [], removals: [], adds: [], blocked: [] }) : undefined);
+    const out: string[] = [];
+    const time = clock();
+    const code = await link([], { origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: time.wait, out: (text: string) => out.push(text), signal: new AbortController().signal, lines: answers(), accountService: SERVICE });
+    expect(code).toBe(0);
+    expect(out.join("")).toBe("This PC is already in an Ovis account (acct_1).\n");
+    expect(time.waits).toEqual([]);
   });
 
   it("shows a pairing's label without the terminal controls it carries, so it cannot hide the digits", async () => {
@@ -1520,7 +1532,7 @@ describe("ovis link, on the PC itself", () => {
 
   it("reads the terminal only once this PC is listed and the person was told what to do, so a run in the background stops no sooner", async () => {
     let listed = false;
-    let readWhenListed: boolean | null = null;
+    let readWhenListed = null as boolean | null;
     const keys = keyboard();
     const { code } = await prompting({
       lines: { next: () => { readWhenListed ??= listed; return keys.lines.next(); } },
@@ -1591,7 +1603,7 @@ describe("ovis link, on the PC itself", () => {
     let account: string | null = null;
     let polls = 0;
     let failPuts = 0;
-    let listedDuringFailure: boolean | null = null;
+    let listedDuringFailure = null as boolean | null;
     const local = localPc(async (request, path) => {
       if (path === "/api/account/status") return Response.json({ account, unlinked: [], removals: [], adds: [], blocked: [] });
       if (path === "/api/relay" && request.method === "GET") return Response.json({ phase: "online", blocked: null });
@@ -1627,7 +1639,7 @@ describe("ovis link, on the PC itself", () => {
     let polls = 0;
     let loseDelete = false;
     let account: string | null = null;
-    let listedAfter: boolean | null = null;
+    let listedAfter = null as boolean | null;
     const local = localPc(async (request, path) => {
       if (path === "/api/account/status") return Response.json({ account, unlinked: [], removals: [], adds: [], blocked: [] });
       if (path === "/api/relay" && request.method === "GET") return Response.json({ phase: "online", blocked: null });
@@ -1831,6 +1843,19 @@ describe("ovis link, on the PC itself", () => {
     });
     expect(run.code).toBe(0);
     expect(seen).toEqual([accountOsOfPlatform(process.platform)]);
+  });
+
+  it("names six of the account's PCs in its question, and how many more it lists", async () => {
+    const run = await pressing({ confirm: "", prepare: async (service) => {
+      for (let index = 1; index <= 7; index++) {
+        const other = generateKeyPair().publicKey;
+        const put = await service.fetch(new Request(`${SERVICE}/v1/pcs/${deriveServerId(other)}`, { method: "PUT", headers: { authorization: `Bearer ${service.issueToken("acct_1")}`, "content-type": "application/json" },
+          body: JSON.stringify({ label: `Desk ${index}`, public_key: Buffer.from(other).toString("hex"), relay: RELAY }) }));
+        expect(put.ok).toBe(true);
+      }
+    } });
+    expect(run.text.match(/ {7}- Desk \d/g)).toHaveLength(6);
+    expect(run.text).toContain("       and 1 more\n");
   });
 
   it("lists nothing, and asks this PC nothing, unless yes is typed at the account it names", async () => {
@@ -2060,7 +2085,7 @@ describe("ovis link, on the PC itself", () => {
 
   /**
    * A PC added in one press has no member yet, so the first device that opens it sends a first join: six digits only
-   * this PC may let in (docs/account.md, "Who may admit a device"). With no screen, its terminal does.
+   * this PC may let in (docs/relay.md, "Who gets in"). With no screen, its terminal does.
    */
   describe("after Added, at a terminal: the first device that opens this PC", () => {
     const WATCH = ADDED_HERE;
@@ -2175,6 +2200,18 @@ describe("ovis link, on the PC itself", () => {
       expect(stopped.signedOut).toBe(true);
     });
 
+    it("watches for ten minutes from Added, not longer", async () => {
+      let time: ReturnType<typeof clock> | undefined;
+      let addedAt = 0;
+      let stoppedAt = 0;
+      await pressing({ pressAfter: 1, prepare: (_service, _pc, clockOf) => { time = clockOf; }, watch: (said) => {
+        if (said.startsWith("Added")) addedAt = time!.now();
+        if (said.startsWith("\nStopped watching after") || said.startsWith("Stopped watching after")) stoppedAt = time!.now();
+      } });
+      expect(stoppedAt - addedAt).toBeGreaterThanOrEqual(10 * 60_000);
+      expect(stoppedAt - addedAt).toBeLessThan(10 * 60_000 + 10_000);
+    });
+
     it("ends as before, with the way to let a device in later, at an Ovis that lists no joins to its terminal", async () => {
       const run = await pressing({ pressAfter: 1, joins: () => Response.json({ error: { code: "not_found" } }, { status: 404 }), watch: () => undefined });
       expect(run.code).toBe(0);
@@ -2206,7 +2243,7 @@ describe("ovis link, on the PC itself", () => {
   const PHONE = { id: "00000000000000a1", label: "Hako's iPhone", role: "drive", created_at: "2026-11-06T12:00:30.000Z", last_seen_at: null, current: false, via_relay: true };
   const OLD = { id: "00000000000000b2", label: "Old tablet", role: "drive", created_at: "2026-10-01T09:00:00.000Z", last_seen_at: null, current: false, via_relay: true };
   /** A row of GET /api/devices: `account` only on a member of the PC's account, `via_relay` only on one paired through the relay. */
-  type Row = Omit<typeof PHONE, "via_relay"> & { via_relay?: true; account?: string; added_by?: string };
+  type Row = Omit<typeof PHONE, "via_relay"> & { via_relay?: boolean; account?: string; added_by?: string };
   // the phone once it linked itself: a member of the account, which the account's key vouches for
   const MEMBER: Row = { ...PHONE, via_relay: true, account: "acct_1" };
   const DIRECT: Row = { id: "00000000000000c3", label: "Tailnet laptop", role: "drive", created_at: "2026-11-06T12:00:40.000Z", last_seen_at: null, current: false };
@@ -2230,8 +2267,8 @@ describe("ovis link, on the PC itself", () => {
     ends?: boolean;
     soon?: boolean;
     /**
-     * This PC makes its codes for the account `x-ovis-expect-account` names (docs/account.md, "A code made for an
-     * account"): its answers repeat that account, or `expect`'s, and name the code `p<n>` (the typed code's id
+     * This PC makes its codes for the account `x-ovis-expect-account` names (docs/relay.md, "Who gets
+     * in"): its answers repeat that account, or `expect`'s, and name the code `p<n>` (the typed code's id
      * `typedId`'s); `read` answers the read of a code by its id, live by default. Unset: an Ovis from before that.
      */
     tied?: { expect?: { code?: string; offer?: string }; typedId?: string; read?: (id: string, looks: number) => Record<string, unknown> | undefined };
@@ -2529,6 +2566,24 @@ describe("ovis link, on the PC itself", () => {
     expect(out.slice(-3)).toEqual([OFF, "The code and the QR code no longer work.\n", "Stopped after 30 minutes. Run ovis add again.\n"]);
     expect(cancels).toEqual([{ code: "100003" }]);
     expect(time.waits.filter((ms) => ms === 2_000).length).toBe(900);
+  });
+
+  it("says a new code comes on the screen of each code but the third, the last it shows", async () => {
+    const { out } = await scanning();
+    // each code's card ends with how to stop; the renewal is promised on the first two and not on the third
+    const cards = out.filter((line) => line.includes("Press Ctrl+C to stop."));
+    expect(cards.map((card) => card.includes("A new one comes when this one runs out. "))).toEqual([true, true, false]);
+  });
+
+  it("takes the code back by the relay's own route at an Ovis that has no pairing to cancel by (404)", async () => {
+    const { paths, out } = await scanning({
+      cancel: () => Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 }),
+      refuse: (path) => path === "/api/relay/code/cancel" ? Response.json({ ok: true }) : undefined,
+    });
+    const pairing = paths.lastIndexOf("POST /api/devices/pair/cancel");
+    expect(pairing).toBeGreaterThan(-1);
+    expect(paths.indexOf("POST /api/relay/code/cancel", pairing)).toBeGreaterThan(pairing);
+    expect(out.join("")).toContain("The code no longer works. The QR code works until it runs out, as this Ovis cannot take it back.\n");
   });
 
   it("Ctrl+C takes the QR code off the screen and back, and removes a device that got in just before", async () => {
@@ -3401,7 +3456,7 @@ describe("ovis link, on the PC itself", () => {
     expectQrCode(drawn[1]!);
   });
 
-  // a PC that makes its codes for the account the command names (docs/account.md, "A code made for an account")
+  // a PC that makes its codes for the account the command names (docs/relay.md, "Who gets in")
   const TIED = {};
   const OLDER = "The Ovis on this PC is older than this command. Update it in Settings → Updates on this PC before you pair a new device.";
   const UNKNOWN = "The Ovis on this PC no longer knows the code shown (it restarted), so that code does not work. A new one comes when it would have run out.\n";
@@ -4083,6 +4138,14 @@ describe("ovis approve, a members join typed with all six of its digits (#28)", 
       expect(asked).toEqual(["j1"]);
       expect(sent).toHaveLength(1);
       expect(text).toContain(refusal === "locked" ? "locked" : "safety log");
+    }
+  });
+
+  it("says at a locked or strict PC the refusal apps/cli/plugin.ts loads from ./plugin-link.ts by name", async () => {
+    const { lockRefusal } = await import("./plugin-link.ts");
+    for (const refusal of ["locked", "strict"] as const) {
+      const { text } = await joining({ joins: [joinOf("j1")], said: (said, answer) => { if (prompt(said, "j1")) answer("123456"); }, approve: () => refusal });
+      expect(text).toContain(lockRefusal(refusal));
     }
   });
 

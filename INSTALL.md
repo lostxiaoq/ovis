@@ -28,8 +28,11 @@ herdr status server  # whether the herdr server runs
 ```
 
 - Supported platforms: Linux x64 and arm64, macOS, Windows x64. Windows uses the [screen mirror](docs/remote-pcs.md#windows-pcs) and has no Rust PTY host. Other platforms (Alpine, 32-bit ARM) have no build.
-- herdr missing: the installer in step 2 installs it for the user. herdr not running: the installer
-  starts it, or the user starts `herdr` in a terminal first. Say which when you **Ask** in step 2.
+- herdr missing: on Linux or macOS with no herdr and no earlier Ovis plugin, the installer in step 2
+  sets up herdr-core instead and needs no herdr (with the Herdr app, its herdr-core where it answers; the
+  Herdr app with no answering herdr-core takes herdr and never makes it download herdr-core). Otherwise, and on Windows unless herdr-core is
+  installed and herdr is not, it installs herdr for the user. herdr not running: the installer starts
+  it, or the user starts `herdr` in a terminal first. Say which when you **Ask** in step 2.
   herdr: <https://herdr.dev>.
 - Bun, Node, a compiler and Python are not needed. Windows needs Git for Windows.
 
@@ -41,7 +44,8 @@ herdr status server  # whether the herdr server runs
 curl -fsSL https://ovis.sh/install.sh | sh
 ```
 
-It installs herdr for the user only (no sudo) where it is missing, and the release's signed,
+Where herdr or an earlier Ovis plugin is on the PC, or the Herdr app is with no herdr-core answering, it installs
+herdr where it is missing, for the user only (no sudo), and the release's signed,
 compiled server into `~/.local/share/ovis`, with no Bun or Node (a source install, below, installs
 Bun). It links that server into herdr (a small plugin folder, `~/.local/share/ovis/plugin`, under the
 id `devswha.ovis`), so Ovis starts with herdr, and starts it now when herdr runs. When Tailscale runs
@@ -61,11 +65,20 @@ On a first install it may ask at a terminal about a GitHub star: do not answer t
 not star the repository for the user. `sh -s -- --help` lists the options; `OVIS_REF`,
 `OVIS_FROM_SOURCE=1` and `OVIS_RELEASES_URL` change what it installs ([one rule](#binary-or-source)).
 
-On a Linux or macOS PC that has herdr-core (`hc`, the core the Herdr desktop app runs on) and no herdr,
-the installer installs no herdr and links nothing into it: Ovis runs on herdr-core, started at login by a
-user service (`ovis.service` with `systemctl --user` on Linux, the `sh.ovis.server` LaunchAgent on macOS).
-`OVIS_RUNTIME=herdr` or `OVIS_RUNTIME=herdr-core` before `sh` picks the runtime instead. Where herdr
-already runs Ovis, it adds no second one and says how to switch that one to herdr-core.
+On a Linux or macOS PC with no trace of herdr (no herdr file, config or socket) and no earlier Ovis
+plugin, the installer installs no herdr and links nothing into it. It takes the herdr-core (`hc`, the
+core the Herdr desktop app runs on) already there, or, with no Herdr app, installs herdr-core 0.1.23 into
+`~/.local/bin` (checked against a pinned SHA-256, no sudo): Ovis runs on herdr-core, started at login by
+a user service (`ovis.service` with `systemctl --user` on Linux, the `sh.ovis.server` LaunchAgent on
+macOS), or started once and no service with `--no-service`. The installer starts Ovis once itself before
+it sets up that service; on supported releases (0.5.17 and later) that start has the server save
+herdr-core as **Settings → Runtime**'s choice (`runtime-<port>.json` in its own state folder, for the port
+it serves on), which Settings changes. It writes no `OVIS_RUNTIME` there and leaves one an earlier install
+wrote as it is (that one decides, and Settings cannot change it while it is there). With an earlier
+release it writes `OVIS_RUNTIME=herdr-core`, as before. The traces are the fresh-install rule: a PC an
+earlier install set up on herdr-core stays on it when herdr shows up later. `OVIS_RUNTIME=herdr` or
+`OVIS_RUNTIME=herdr-core` before `sh` picks the runtime for this install instead.
+Where herdr already runs Ovis, it adds no second one and says how to switch that one to herdr-core.
 
 On Windows x64, use `irm https://ovis.sh/install.ps1 | iex` in PowerShell. It requires Git for
 Windows, installs a missing herdr for the user (no Node or WSL, and Bun only for a source install),

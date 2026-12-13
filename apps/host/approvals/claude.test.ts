@@ -9,7 +9,7 @@ import { ApprovalHub, heldBody, relayCommand, showable, type ApprovalDialog } fr
 import { preloaded } from "./relay.ts";
 import { parsedByPublicPrompt } from "../dialogs/shared.ts";
 import { ROOT } from "../platform/entries.ts";
-import { parseInteractivePrompt } from "../panes/prompt.ts";
+import { parseInteractivePrompt } from "../panes/prompt-read.ts";
 import { readStatusline, readStatuslineContext } from "../agents/claude/statusline.ts";
 import { installStatusline, removeStatusline } from "../agents/claude/statusline-install.ts";
 
@@ -59,7 +59,7 @@ const settingsOf = (args: string[]): { path: string; settings: HookSettings } =>
 const ourHook = (args: string[]): CommandHook => settingsOf(args).settings.hooks.PermissionRequest.at(-1)!.hooks[0]!;
 
 function ask(hook: CommandHook, body: unknown, cwd?: string) {
-  const relay = Bun.spawn([hook.command, ...hook.args], { cwd, stdin: new Blob([JSON.stringify(body)]), stdout: "pipe", stderr: "pipe", env: process.env });
+  const relay = Bun.spawn([hook.command, ...hook.args], { ...(cwd === undefined ? {} : { cwd }), stdin: new Blob([JSON.stringify(body)]), stdout: "pipe", stderr: "pipe", env: process.env });
   const answer = async () => {
     const out = await new Response(relay.stdout).text();
     expect(await relay.exited).toBe(0);

@@ -10,6 +10,7 @@ import type { RelayOffer } from "../../packages/mux/relay-offer.ts";
 import { openRelayChannel } from "../../packages/mux/relay-channel.ts";
 import { decodeFrame, FrameType } from "../../packages/mux/relay-mux.ts";
 import { clearRelayWinners, DIRECT_HEAD_START_MS, openRelayTransport } from "../web/src/lib/relay/transport.ts";
+import type { RelayChannelOptions } from "../web/src/lib/relay/channel.ts";
 import { NETSIM_PROFILES, SimLink, SimRelay, type NetProfile, type SimSocket } from "./netsim.ts";
 
 const cleanups: (() => unknown)[] = [];
@@ -306,7 +307,7 @@ describe("netsim mobile and WAN transport profiles", () => {
           directStarted.resolve();
           return socket;
         },
-        openChannel: (offer, options = {}) => {
+        openChannel: (offer, optionsGiven?: RelayChannelOptions) => { const options = optionsGiven ?? {};
           if (options.direct === undefined) relayStarts.push(clock.now());
           return openRelayChannel(offer, { ...options, store });
         },

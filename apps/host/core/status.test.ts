@@ -4,15 +4,16 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WINDOWS_CTRL_ENTER } from "../../../packages/protocol/herdr-input.ts";
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
-import * as claudeStore from "../agents/claude/claude-store.ts";
-import * as conversation from "../panes/conversation.ts";
+import * as claudeSessions from "../agents/claude/claude-sessions.ts";
+import * as transcriptClaude from "../panes/transcript-claude.ts";
+import * as transcriptPaths from "../panes/transcript-paths.ts";
 import { CopilotActivity } from "../panes/copilot-activity.ts";
 import * as copilot from "../agents/copilot/copilot-foreground.ts";
 import * as documents from "../platform/state-document.ts";
 import * as herdr from "../herdr/client.ts";
 import * as gjc from "../agents/gjc/gjc-status.ts";
 import * as omo from "../agents/omo/omo.ts";
-import * as records from "../agents/omo/omo-records.ts";
+import * as records from "../agents/common/omo-records.ts";
 import * as service from "../agents/opencode/opencode-service.ts";
 import * as agyStore from "../agents/agy/agy-store.ts";
 import { BackgroundWait, WAIT_LIMIT_MS } from "../panes/background-wait.ts";
@@ -20,7 +21,7 @@ import * as grokStore from "../agents/grok/grok-store.ts";
 import * as processStart from "../platform/process-start.ts";
 import { closeOpenCodeNative, openCodeNativeState, openCodePaneService, PANE_VERIFIED_MS, trackVerifiedOpenCodePanes } from "../panes/opencode-native.ts";
 import type { StatusCollectorDeps } from "../herdr-host/collector.ts";
-import { noteSubmitted } from "../panes/prompt.ts";
+import { noteSubmitted } from "../panes/command-sends.ts";
 import { connectionData, type Client } from "./connections.ts";
 import { createPendingDelivery } from "./pending.ts";
 import { useStatusFixtures, claude, collectorSnapshot, handlers, line, opencode, originalCollector } from "./status.fake.ts";
@@ -648,7 +649,7 @@ describe("native OpenCode ownership verified during a snapshot", () => {
   });
 });
 
-const realStoppedAgentJob = conversation.stoppedAgentJob;
+const realStoppedAgentJob = transcriptPaths.stoppedAgentJob;
 let procs = 0;
 
 describe("native OpenCode ownership without a status event", () => {
@@ -735,7 +736,7 @@ describe("native OpenCode ownership without a status event", () => {
     });
     const untrack = trackVerifiedOpenCodePanes(collector.trackPane, collector.refresh);
     let info: { mockRestore(): void } | undefined;
-    const stopped = spyOn(conversation, "stoppedAgentJob").mockImplementation(async (shellPid, agent) => shellPid === 41000 && agent === "opencode");
+    const stopped = spyOn(transcriptPaths, "stoppedAgentJob").mockImplementation(async (shellPid, agent) => shellPid === 41000 && agent === "opencode");
     try {
       await collector.ready;
       reconciled = Promise.withResolvers<void>();
@@ -777,7 +778,7 @@ describe("native OpenCode ownership without a status event", () => {
       version: "2.0.32", config: { baseUrl: "http://127.0.0.1:1", port: 1, pid: process.pid, password: "fixture" },
     });
     const session = spyOn(service, "openCodeHasSession").mockResolvedValue(true);
-    const roots = spyOn(conversation, "paneProcessRoots").mockResolvedValue({ omo: null, environ: null, pid: 41002, cwd: null });
+    const roots = spyOn(transcriptPaths, "paneProcessRoots").mockResolvedValue({ omo: null, environ: null, pid: 41002, cwd: null });
     let closed = false;
     const events = spyOn(service, "subscribeOpenCodeEvents").mockImplementation(() => ({ close() { closed = true; } }));
     h.herdrSays(pane);
@@ -801,7 +802,7 @@ describe("native OpenCode ownership without a status event", () => {
     writeFileSync(join(proc, "41001", "stat"), "41001 (opencode) T 41000 41001 41000 34816 41000 4194304");
     writeFileSync(join(proc, "41001", "cmdline"), "/usr/bin/opencode\0");
     let resumed = false;
-    const stopped = spyOn(conversation, "stoppedAgentJob").mockImplementation(async (shellPid, agent, options) => {
+    const stopped = spyOn(transcriptPaths, "stoppedAgentJob").mockImplementation(async (shellPid, agent, options) => {
       if (fg) { resumed = true; return false; }
       return realStoppedAgentJob(shellPid, agent, { ...options, proc });
     });
@@ -961,6 +962,7 @@ describe("pane end during native transcript replay", () => {
       const replay = tracker.refresh([pane]);
       try {
         await started.promise;
+        expect(reader).toHaveBeenCalled();
         expect(reduced).toBe(1);
         expect(h.last().status).toBeUndefined();
         handlers.onPaneEnded(pane.pane_id);
@@ -1795,7 +1797,7 @@ describe("a /loop wakeup that fires at a Claude pane herdr reads at rest (#3494)
     const from = Date.now();
     fires(old.path, from);
     const h = hub(old.path);
-    const lookup = spyOn(conversation, "claudePaneSession").mockResolvedValue(null);
+    const lookup = spyOn(transcriptClaude, "claudePaneSession").mockResolvedValue(null);
     try {
       h.herdrSays(old.pane);
       handlers.onBaseline([old.pane]);
@@ -2299,7 +2301,7 @@ describe("a /loop wakeup that fires at a Claude pane herdr reads at rest (#3494)
 
     const claudeInFront = (d: Awaited<ReturnType<typeof delivering>>) => {
       d.on.front = { pid: 41001, name: "claude", argv: ["claude"] };
-      spies.push(spyOn(processStart, "processStartedAtAsync").mockResolvedValue(1000), spyOn(claudeStore, "claudeForegroundSession").mockResolvedValue(null));
+      spies.push(spyOn(processStart, "processStartedAtAsync").mockResolvedValue(1000), spyOn(claudeSessions, "claudeForegroundSession").mockResolvedValue(null));
     };
 
     it.each((["queued behind a turn", "typed at once"] as const).flatMap((sent) => HERDR.flatMap((word) => ([
@@ -2981,6 +2983,20 @@ describe("the status hub's GJC turn at rest under its background job", () => {
     await g.status.gjc.poll();
     return g;
   }
+
+  it("shows a wait herdr reports now over GJC's tracked working status in a passive read, pane and agent row (A3-1)", async () => {
+    // Given GJC's own record says its turn is working.
+    const g = await gjcPane(prompt(0));
+    expect(g.last().status).toBe("working");
+    // When herdr now reports the pane waiting on an approval, before any event or refresh tells the tracker.
+    const blocked = { ...pane, agent_status: "blocked" as const, revision: 1 };
+    g.herdrSays(blocked);
+    g.herdrAgents({ pane_id: pane.pane_id, workspace_id: pane.workspace_id, tab_id: pane.tab_id, agent: "gjc", agent_status: "blocked" });
+    // Then a passive read shows the wait in both arrays.
+    const read = await g.status.passiveSnapshot();
+    expect(read.panes.find((row) => row.pane_id === pane.pane_id)?.agent_status).toBe("blocked");
+    expect(read.agents.find((row) => row.pane_id === pane.pane_id)?.agent_status).toBe("blocked");
+  });
 
   it("ends the wait when gjc leaves the pane, herdr telling it before discovery does", async () => {
     // Given a GJC pane at rest on a job.

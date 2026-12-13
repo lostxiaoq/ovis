@@ -1,4 +1,5 @@
 import type { CallParams, CallerFrame, Delivered, FapError, Hello, Json, JsonObject, Link, LinkRequest, Result, StopSignal, SubscribeParams } from "../../../../packages/fap-link/link.ts";
+import { AGENT_HELLO_MS } from "../../../../packages/protocol/agent-link.ts";
 import { ENV_GIVEN_OPS, RETRY } from "./ops.ts";
 
 /** One line pipe to `link serve`: what is written is one frame per line, `lines` is each line it sends back. */
@@ -117,7 +118,7 @@ export interface PipeLink extends Link {
  * (`prior_effect`) and is never sent again; `link_lost` and `timeout` are a read that got no answer. A line that is no
  * frame, or a call past its deadline on a pipe silent since it went out, ends the pipe.
  */
-export function pipeLink(pipe: LinePipe, { helloMs = 30_000, callMs = 120_000, closeMs = 5_000, onBroken }: PipeLinkOptions = {}): PipeLink {
+export function pipeLink(pipe: LinePipe, { helloMs = AGENT_HELLO_MS, callMs = 120_000, closeMs = 5_000, onBroken }: PipeLinkOptions = {}): PipeLink {
   let nextId = 1;
   let closed = false;
   let ended = false;
@@ -240,7 +241,8 @@ export function pipeLink(pipe: LinePipe, { helloMs = 30_000, callMs = 120_000, c
     const waitMs = typeof wait === "number" ? wait + 5_000 : 0;
     const reply = await request({ jsonrpc: "2.0", id: nextId++, method: "call", params: frame }, Math.max(callMs, waitMs), limits?.signal);
     const write = RETRY[op] !== "read";
-    const mayHaveRun = (why: string) => transport(linkFailure("delivery_unknown", "unanswered", `${why}: read the thread before calling again.`, { prior_effect: true }));
+    const mayHaveRun = (why: string, details: JsonObject = {}) =>
+      transport(linkFailure("delivery_unknown", "unanswered", `${why}: read the thread before calling again.`, { ...details, prior_effect: true }));
     if ("result" in reply) {
       if (wellFormedResult(reply.result)) return reply.result as unknown as Result;
       broken();
@@ -250,7 +252,10 @@ export function pipeLink(pipe: LinePipe, { helloMs = 30_000, callMs = 120_000, c
     if ("error" in reply) {
       return reply.error.code === 2
         ? transport(linkFailure("not_dispatched", "not_reached", "The agent host had said goodbye and ran none of this call."))
-        : transport(linkFailure("host_error", "unanswered", "The agent host failed this call.", { output: reply.error.message }));
+        // a failure the host reports after taking the call says nothing of what ran before it failed
+        : write
+          ? mayHaveRun("The agent host failed this call", { output: reply.error.message })
+          : transport(linkFailure("host_error", "unanswered", "The agent host failed this call.", { output: reply.error.message }));
     }
     if ("unsent" in reply) return transport(linkFailure("not_sent", "not_reached", "The link to the agent host had ended before this call was sent."));
     if ("aborted" in reply) return write ? mayHaveRun("The call was stopped after it was sent") : transport(linkFailure("aborted", "unanswered", "The call was stopped after it was sent."));

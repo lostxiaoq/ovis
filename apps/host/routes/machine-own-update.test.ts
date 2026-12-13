@@ -9,14 +9,24 @@ import { handleMachineRequest } from "./machine-api.ts";
 import { posixHost } from "../services/machines/remote-host.ts";
 import { SshConnection } from "../services/machines/ssh.ts";
 import { CompletionTracker } from "../panes/completion.ts";
-import type { PushService } from "../services/notify/push.ts";
+import type { PushService } from "../services/notify/push-payload.ts";
 import type { HerdrProfileState } from "../services/machines/herdr-profile-state.ts";
+import { registryLine, channelInFront, fixtureChannel } from "../services/machines/machine-tunnel.fixture.ts";
 
 // Nothing is installed, stopped or started on any PC, and no user's herdr or Ovis is touched.
 const MACHINE_ID = "00000000-0000-4000-8000-000000000001";
 const SOCKET = "/home/fixture/.config/herdr/herdr.sock";
 const OFFERED = "f".repeat(40);
 const OLD_TOKEN = "a".repeat(64), NEW_TOKEN = "b".repeat(64);
+/**
+ * Whether the endpoint reaches the bridge registered now, by its current token: the endpoint carries its adapter's own
+ * secret, and the adapter puts in the token of the bridge its tunnel was opened to, which the stand-in lets in alone.
+ */
+async function reachedWith(endpoint: { url: string; token: string } | undefined): Promise<boolean> {
+  if (!endpoint || endpoint.token === OLD_TOKEN || endpoint.token === NEW_TOKEN) return false;
+  // the stand-in's own answer, never one the adapter makes before any channel opens (a 503 at its budget, say)
+  return (await fetch(`${endpoint.url}/api/bridge`, { headers: { authorization: `Bearer ${endpoint.token}` } })).status === 200;
+}
 const REGISTERED_PORT = 29431, OWN_PORT = 7317;
 
 interface Remote {
@@ -43,7 +53,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 function pc(remote: Remote, options: { registered?: boolean; autoUpdate?: boolean; now?: () => number; ownUpdate?: { pollMs?: number; startMs?: number; checkMs?: number }; previewProfile?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ovis-own-update-"));
-  let descriptor = { pid: 4242, port: REGISTERED_PORT, token: OLD_TOKEN, socket_path: SOCKET, managed_remote: remote.managed ?? false, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: remote.bundle ?? "35" };
+  let descriptor = { pid: 4242, port: REGISTERED_PORT, token: OLD_TOKEN, socket_path: SOCKET, managed_remote: remote.managed ?? false, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: remote.bundle ?? "35", ...fixtureChannel(REGISTERED_PORT) };
   let heldBridge: { reached: ReturnType<typeof Promise.withResolvers<void>>; gate: ReturnType<typeof Promise.withResolvers<void>> } | null = null;
   const requests: string[] = [];
   const installs: unknown[] = [];
@@ -71,15 +81,17 @@ function pc(remote: Remote, options: { registered?: boolean; autoUpdate?: boolea
     destinations.push(this.target.destination);
     const runtime = remote.runtime === undefined ? "bundle-older" : remote.runtime;
     const elsewhere = remote.elsewhere && this.target.destination !== "fixture@pc.invalid";
-    const listed = elsewhere ? JSON.stringify({ ...descriptor, pid: 5151, managed_remote: true }) : away === "removed" ? "" : JSON.stringify(descriptor);
+    const listed = elsewhere ? registryLine({ ...descriptor, pid: 5151, managed_remote: true }) : away === "removed" ? "" : registryLine(descriptor);
+    if (script.startsWith("ovis_uid=")) {
+      if (restarted && ++listingsSinceRestart === 2) listedAfterRestart.resolve();
+      return listed;
+    }
     if (script.includes("uname")) return `Linux\nx86_64\n/home/fixture\n/home/fixture/.config\n/usr/bin/herdr\n${runtime ? `${runtime}\n` : ""}${listed}\n`;
     if (script.includes("socket=")) return SOCKET;
     if (script.includes("--version")) return "herdr 0.9.3";
     if (script.includes("kill -0")) { probes.push(script); return elsewhere || away === "stale" ? "" : "live"; }
-    if (script.includes('for f in "$HOME/.config/herdr-web-ui/bridges/"')) {
-      if (restarted && ++listingsSinceRestart === 2) listedAfterRestart.resolve();
-      return listed;
-    }
+    // the old folder, read only as the fallback: nothing there unless a test puts it there
+    if (script.includes(".config/herdr-web-ui/bridges/")) return "";
     // a stop, a start or anything else that changes the PC is not this app's to do there
     operations.push(script);
     throw new Error(`Unexpected remote command: ${script}`);
@@ -87,10 +99,10 @@ function pc(remote: Remote, options: { registered?: boolean; autoUpdate?: boolea
   const heldSessions = new Map<string, { reached: ReturnType<typeof Promise.withResolvers<void>>; gate: ReturnType<typeof Promise.withResolvers<number | object>> }>();
   const rosters = new Map<string, object>();
   const heldHealth = new Map<string, { reached: ReturnType<typeof Promise.withResolvers<void>>; gate: ReturnType<typeof Promise.withResolvers<string>> }>();
-  SshConnection.prototype.forward = async function (this: SshConnection, local: number, port: number) {
+  SshConnection.prototype.forward = async function (this: SshConnection, port: number) {
     expect(port).toBe(REGISTERED_PORT);
     const at = this.target.destination;
-    const relay = Bun.serve({ hostname: "127.0.0.1", port: local, async fetch(request, server) {
+    const relay = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request, server) {
       const path = new URL(request.url).pathname;
       requests.push(`${request.method} ${path}`);
       if (request.headers.get("authorization") !== `Bearer ${descriptor.token}`) return new Response("unauthorized", { status: 401 });
@@ -128,15 +140,16 @@ function pc(remote: Remote, options: { registered?: boolean; autoUpdate?: boolea
       if (path === "/api/session" && heldSessions.has(at)) {
         const held = heldSessions.get(at)!; heldSessions.delete(at); held.reached.resolve();
         const answer = await held.gate.promise;
-        if (typeof answer === "object") return Response.json({ snapshot: answer });
+        if (typeof answer === "object") return Response.json({ snapshot: { agents: [], ...answer } });
         if (answer !== 200) return new Response("unavailable", { status: answer });
       }
-      if (path === "/api/session") return Response.json({ snapshot: rosters.get(at) ?? { panes: [], workspaces: [], fixture_at: at, finish_epoch: `run@${at}` } });
+      if (path === "/api/session") return Response.json({ snapshot: { agents: [], ...rosters.get(at) ?? { panes: [], workspaces: [], fixture_at: at, finish_epoch: `run@${at}` } } });
       if (path === "/ws" && server.upgrade(request, { data: undefined })) return;
       return new Response("not found", { status: 404 });
     }, websocket: { open(ws) { if (away) ws.close(); else sockets.add(ws); }, close(ws) { sockets.delete(ws); }, message() {} } });
-    relays.push(relay);
-    return { listening: () => relay.port !== undefined, close: async () => { await relay.stop(true); } };
+    const front = channelInFront(relay.port!);
+    relays.push(relay, { stop: async () => front.stop() } as unknown as typeof relay);
+    return { port: front.port, listening: () => relay.port !== undefined, close: async () => { front.stop(); } };
   };
   const ovis = {
     stop(how: "removed" | "stale") { away = how; for (const socket of sockets) socket.close(); },
@@ -226,7 +239,7 @@ describe("a PC whose own Ovis is away (#2047)", () => {
       ovis.start();
       clock += 10_000; manager.retryNow(MACHINE_ID);
       await until((machine) => machine.state === "connected");
-      expect(manager.endpoint(MACHINE_ID)?.token).toBe(NEW_TOKEN);
+      expect(await reachedWith(manager.endpoint(MACHINE_ID))).toBe(true);
       expect(shown.filter((machine) => machine.action_required)).toEqual([]);
       expect(operations).toEqual([]);
       expect(installs).toEqual([]);
@@ -462,7 +475,7 @@ describe("a PC whose own Ovis is away (#2047)", () => {
     await until((machine) => machine.action_required === "update_bridge");
     ovis.stop("removed");
     const response = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update-bridge`, {
-      method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+      method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, { readOnly: false, owner: true });
     expect(response.status).toBeLessThan(300);
     const waiting = await until((machine) => machine.state === "reconnecting" && !machine.updating && /own Ovis is not running/.test(machine.error ?? ""));
     expect(waiting.action_required ?? null).toBeNull();
@@ -498,7 +511,7 @@ describe("a PC whose own Ovis is older than this app", () => {
     expect(operations).toEqual([]);
     expect(connected.remote_ovis ?? null).toBeNull();
     expect(connected.action_required ?? null).toBeNull();
-    expect(manager.endpoint(MACHINE_ID)?.token).toBe(NEW_TOKEN);
+    expect(await reachedWith(manager.endpoint(MACHINE_ID))).toBe(true);
   });
 
   it("offers the update on the PC's card and waits when automatic updates are off", async () => {
@@ -508,7 +521,7 @@ describe("a PC whose own Ovis is older than this app", () => {
     expect(waiting.error).toContain("own Ovis v0.4.16");
     expect(installs).toEqual([]);
     const response = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update-bridge`, {
-      method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+      method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, { readOnly: false, owner: true });
     expect(response.status).toBeLessThan(300);
     await until((machine) => machine.state === "connected");
     expect(installs).toEqual([{ expected_revision: OFFERED }]);
@@ -518,7 +531,7 @@ describe("a PC whose own Ovis is older than this app", () => {
     const { manager, installs, until } = pc({ status: managedOffer(), afterInstall: { statuses: [{ phase: "building", step: "dependencies" }, { phase: "error", error: "bun install failed (exit 1)" }] } }, { autoUpdate: false, ownUpdate: { pollMs: 5 } });
     const waiting = await until((machine) => machine.action_required === "update_bridge");
     expect(waiting.ovis_update).toEqual({ how: "own", current_version: "0.4.16", latest_version: "0.4.18", updatable: true, reason: null, revision: OFFERED });
-    const update = () => handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+    const update = () => handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, { readOnly: false, owner: true });
     const response = await update();
     expect(response.status).toBe(202);
     expect(await response.json()).toEqual({ job_id: expect.any(String) });
@@ -536,7 +549,7 @@ describe("a PC whose own Ovis is older than this app", () => {
     const waiting = await until((machine) => machine.action_required === "update_bridge");
     expect(waiting.ovis_update?.revision).toBe(OFFERED);
     remote.status = managedOffer({ latest_revision: "e".repeat(40), latest_version: "0.4.19" });
-    const asked = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1", "content-type": "application/json" }, body: JSON.stringify({ revision: OFFERED }) }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+    const asked = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1", "content-type": "application/json" }, body: JSON.stringify({ revision: OFFERED }) }), manager, { readOnly: false, owner: true });
     expect(asked.status).toBe(202);
     const failed = await until((machine) => !machine.updating && typeof machine.update_error === "string");
     expect(failed.update_error).toContain("another release now than the one shown");
@@ -737,7 +750,7 @@ describe("a PC whose own Ovis is older than this app", () => {
     expect(waiting.error).toMatch(reason);
     expect(waiting.remote_ovis).toMatchObject({ updatable: false, address: `pc.invalid:${OWN_PORT}`, url: "https://home-server.example.ts.net" });
     expect(waiting.remote_ovis?.reason).toMatch(reason);
-    const asked = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
+    const asked = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/${MACHINE_ID}/update`, { method: "POST", headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1" } }), manager, { readOnly: false, owner: true });
     if (fix) {
       expect(waiting.ovis_update).toMatchObject({ how: "install", updatable: true, reason: null });
       expect(waiting.ovis_update?.steps?.[0]).toContain("process 4242");

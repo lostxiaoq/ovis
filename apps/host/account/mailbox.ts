@@ -5,241 +5,31 @@
  * never forge one: each is checked and applied like a record a client hands over directly.
  */
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { readFileSync } from "node:fs";
 import { writePrivateState } from "../platform/private-state.ts";
-import { logAccess } from "../platform/connection-diagnostics.ts";
-import { accountServiceOff, DEFAULT_ACCOUNT_SERVICE } from "../../../packages/protocol/web-policy.ts";
-import { ACCOUNT_RECORDS_MAX, isAccountKeyEncoding, isIsoTime } from "../../../packages/crypto/account-records.ts";
+import { ACCOUNT_RECORDS_MAX, isAccountKeyEncoding } from "../../../packages/crypto/account-records.ts";
 import { importPublicKey, importSecretKey } from "../../../packages/mux/relay-e2ee.ts";
 import { parseRelayPass } from "../../../packages/protocol/relay-pass.ts";
 import { answerServerChallenge } from "../../../packages/crypto/relay-server-proof.ts";
-import type { DeviceStore } from "../services/access/devices.ts";
 import type { RelayIdentity } from "../relay/identity.ts";
-import type { AccountHolds } from "./holds.ts";
-import { UNPINNED_CLEAR } from "./pc-binding.ts";
 import type { UsedReport } from "../../../packages/protocol/account-snapshot.ts";
-import { readSnapshot, type PageAnswer, type ReadOutcome, type SnapshotPorts } from "./snapshot-read.ts";
-import { applyAccountRecords, type AddGates, type RecordOutcome } from "./records.ts";
+import type { PageAnswer, ReadOutcome } from "./snapshot-read.ts";
+import { readAccountSnapshot, snapshotReadDevices, type ListingVerdict, type NamedListing, type SnapshotReadPorts } from "./mailbox-snapshot.ts";
+import { applyAccountRecords, type AddGates } from "./records.ts";
+import { askListingDevices, askServiceListing, ListingChecks, listingKeyDevices } from "./mailbox-listing.ts";
+import {
+  AccountServiceOff, AccountServiceRefusal, ADMISSION_TTL_MS, admissionKeys, ASKED_PULL_MS, completed, isAllow, LISTING_ID,
+  listingAdmitted, listingChanged, MAILBOX_PULL_MS, MAX_PAGES, namedListing, PENDING_MAX, readCompletion, readPending, refusalOf, removedKey,
+  retryAfterSeconds, scope, SERVICE_RETRY_MAX_MS, SIGN_IN_IDS_MAX, SIGN_IN_PULL_GAP_MS, SIGN_IN_PULL_MS, SIGN_IN_WAIT_MS, SNAPSHOT_RECHECK_MS,
+  snapshotVersion, VOUCH_READ_GAP_MS, VOUCH_READ_MS, waits, type AccountMailboxOptions, type CompletionScope, type SignInBatch, type Vouch,
+  type VouchWaiter,
+} from "./mailbox-parts.ts";
 
-/** The account service refused a PC route: its status and error code, when it named one. */
-export class AccountServiceRefusal extends Error {
-  /**
-   * `retryAfter`: the seconds the service asks to wait (its `retry-after`), or null when it names none. `accountGone`: the
-   * account named no longer exists (deleted, or folded into another), which a `not_listed` says apart from a removal.
-   */
-  constructor(readonly status: number, readonly code: string | null, readonly path: string, readonly retryAfter: number | null = null, readonly accountGone = false) {
-    super(`The account service answered ${status} to ${path}`);
-    this.name = "AccountServiceRefusal";
-  }
-}
-
-/** A refusal of `path` from the service's JSON problem envelope, including a listed PC's `step2_off` refusal. */
-async function refusalOf(response: Response, path: string): Promise<AccountServiceRefusal> {
-  const retryAfter = retryAfterSeconds(response.headers.get("retry-after"));
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch (error) {
-    if (error instanceof Error) return new AccountServiceRefusal(response.status, null, path, retryAfter);
-    throw error;
-  }
-  const problem = typeof body === "object" && body !== null && "error" in body && typeof body.error === "object" && body.error !== null ? body.error : null;
-  const code = problem !== null && "code" in problem && typeof problem.code === "string" ? problem.code : null;
-  return new AccountServiceRefusal(response.status, code, path, retryAfter, problem !== null && "account_gone" in problem && problem.account_gone === true);
-}
-
-export const MAILBOX_PULL_MS = 5 * 60_000;
-/** How old an admission may be for the PC to take an account join outside the pairing window. */
-export const ADMISSION_TTL_MS = 10 * 60_000;
-/** The least time between two pulls a join that missed asks for. */
-const ASKED_PULL_MS = 10_000;
-/** The least time between pulls for the same refused sign-in ID, once one read the mailbox. */
-export const SIGN_IN_PULL_MS = 60_000;
-/** Minimum spacing between refused-sign-in reads, regardless of how many unproved IDs ask. */
-export const SIGN_IN_PULL_GAP_MS = 4_000;
-export const SIGN_IN_WAIT_MS = 5_000;
-/** Optional per-ID suppression after a successful read. A full cache never keeps a new ID from sharing a read. */
-const SIGN_IN_IDS_MAX = 128;
-/** The least time between two reads of an account's admissions for links (vouch): a 429 may name a longer one. */
-export const VOUCH_READ_GAP_MS = ASKED_PULL_MS;
-/** How long one such read has for its two calls together. */
-export const VOUCH_READ_MS = 5_000;
-/**
- * The longest wait a 429 or 503 of the account service holds this PC's reads back, whatever its `Retry-After` names: one
- * answer never shuts QR adds, sign-ins or the periodic pull (and the removals it brings) for long.
- */
-export const SERVICE_RETRY_MAX_MS = 60_000;
-
-/**
- * The account service's word on a link's key (AccountMailbox.vouch): whether it holds an admission for it, or that it
- * could not be asked in time, and in how many seconds this PC may ask again.
- */
-export type Vouch = { readonly vouched: boolean } | { readonly unavailable: true; readonly retryAfter: number };
-
-interface VouchWaiter {
-  readonly account: string;
-  readonly key: string;
-  readonly firstLink: boolean;
-  readonly arrivedAt: number;
-  readonly answer: (vouch: Vouch) => void;
-}
-
-interface SignInBatch {
-  readonly account: string;
-  until: number;
-  readonly done: Promise<void>;
-  readonly finish: (read: boolean) => void;
-  holdUntil: number;
-  cancel?: (() => void) | undefined;
-  startedAt?: number;
-}
-
-/** `Retry-After` in whole seconds, as the account service sends it; null for none or another form. */
-function retryAfterSeconds(value: string | null): number | null {
-  return value !== null && /^\d{1,9}$/.test(value.trim()) ? Number(value.trim()) : null;
-}
-
-/** The well-formed keys of a list of admissions in a mailbox answer. */
-function admissionKeys(value: unknown): Set<string> {
-  const keys = new Set<string>();
-  if (!Array.isArray(value)) return keys;
-  for (const entry of value) {
-    const key = typeof entry === "object" && entry !== null ? (entry as { key?: unknown }).key : undefined;
-    if (isAccountKeyEncoding(key)) keys.add(key);
-  }
-  return keys;
-}
-
-function scope(account: string, serverId: string, key: string): string {
-  return `${account}\0${serverId}\0${key}`;
-}
-const MAX_PAGES = 20;
-
-export class AccountServiceOff extends Error {
-  constructor() {
-    super("The account service is turned off (OVIS_ACCOUNT_SERVICE_URL=off)");
-    this.name = "AccountServiceOff";
-  }
-}
-
-export function passAccountService(value?: string): string | Error | undefined {
-  try { return accountServiceUrl(value); } catch (error) {
-    if (error instanceof AccountServiceOff) return undefined;
-    return error instanceof Error ? error : new Error(String(error));
-  }
-}
-
-export function accountServiceUrl(value = process.env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE): string {
-  if (accountServiceOff(value)) throw new AccountServiceOff();
-  const url = new URL(value);
-  const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) throw new Error("The account service must be https");
-  return url.origin;
-}
-
-/**
- * Records that wait, across pulls (and restarts), until they apply: a remove whose signer is not a
- * member yet, and an add held back by the enrollment barrier or a waiting remove. At this many every
- * add waits too, and a page that would pass it is not acknowledged.
- */
-export const PENDING_MAX = 1000;
-
-const WAITING = new Set(["signer_not_member", "enrolling", "removal_pending"]);
-
-const waits = (outcome: RecordOutcome | undefined): boolean => outcome?.outcome === "refused" && WAITING.has(outcome.code);
-
-/** Null for a file that exists and will not parse: it is not an empty queue (it may hold the removes that gate adds). */
-function readPending(path: string | undefined): unknown[] | null {
-  if (!path) return [];
-  let value: unknown;
-  try { value = JSON.parse(readFileSync(path, "utf8")); } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
-  }
-  return Array.isArray(value) ? value.filter(record => removedKey(record) !== null) : null;
-}
-
-function removedKey(record: unknown): string | null {
-  if (typeof record !== "object" || record === null) return null;
-  const { kind, key } = record as { kind?: unknown; key?: unknown };
-  return kind === "remove" && typeof key === "string" ? key : null;
-}
-
-function isAllow(value: unknown): boolean {
-  return typeof value === "object" && value !== null && "kind" in value && value.kind === "allow";
-}
-
-const LISTING_ID = /^[0-9a-f]{32}$/;
-type CompletionScope = { readonly account: string; readonly listing_id: string };
-
-/** How long one positive answer for this PC's listing lets its account's devices in without asking again. */
-export const LISTING_CONFIRMED_MS = 60_000;
-/** The longest a pull skips the whole read while the service's `snapshot_version` stays the same: past it, a pull reads anyway. */
-export const SNAPSHOT_RECHECK_MS = 60 * 60_000;
-const SNAPSHOT_VERSION = /^[0-9a-f]{32}$/;
-
-/** A mailbox answer's `snapshot_version`; undefined when it names none, as a service from before the field. */
-function snapshotVersion(mailbox: Record<string, unknown>): string | undefined {
-  const version = mailbox.snapshot_version;
-  return typeof version === "string" && SNAPSHOT_VERSION.test(version) ? version : undefined;
-}
-/**
- * The account service's word on this PC's listing: `unreachable` when it gave none (so nothing was decided), `readd`
- * when an older binding could name no listing and was cleared for it, `refused` for every other end.
- */
-export type ListingVerdict = "confirmed" | "unreachable" | "readd" | "refused";
-
-/** A mailbox answer's word on this PC's listing, with the binding and account it was asked for. */
-interface NamedListing { readonly seq: number; readonly binding: string; readonly account: string; readonly listing: string | null | undefined }
-
-/** The listing a mailbox answer names for this PC: null for none the account confirms, undefined when it does not say. */
-function namedListing(mailbox: Record<string, unknown> | null): string | null | undefined {
-  const listing = mailbox?.listing_id;
-  return typeof listing === "string" && LISTING_ID.test(listing) ? listing : listing === null ? null : undefined;
-}
-
-/**
- * Whether a mailbox answer says the listing it names stands on a one-press admission this PC took; undefined when it
- * does not say, as a service from before the field.
- */
-function listingAdmitted(mailbox: Record<string, unknown> | null): boolean | undefined {
-  const said = mailbox?.listing_admitted;
-  return typeof said === "boolean" ? said : undefined;
-}
-
-/** A completion the service took: its answer names when, as the service writes a time. */
-function completed(answer: Record<string, unknown> | null): boolean {
-  return isIsoTime(answer?.completed_at);
-}
-
-function listingChanged(error: unknown): boolean {
-  return error instanceof AccountServiceRefusal && error.path === "/v1/pc/complete" && error.status === 409 && error.code === "listing_changed";
-}
-
-/** The completion receipt kept on disk. What an Ovis that followed a signed list owed for its join by the list is no receipt. */
-function readCompletion(path: string | undefined): CompletionScope | null {
-  if (!path) return null;
-  try {
-    const kept = JSON.parse(readFileSync(path, "utf8")) as Partial<Record<keyof CompletionScope, unknown>> | null;
-    if (kept === null || typeof kept !== "object" || typeof kept.account !== "string") return null;
-    return typeof kept.listing_id === "string" && LISTING_ID.test(kept.listing_id) ? { account: kept.account, listing_id: kept.listing_id } : null;
-  } catch { return null; }
-}
-
-export interface AccountMailboxOptions {
-  readonly pendingPath?: string;
-  /** where a bound add's completion receipt waits until the account service has it (complete) */
-  readonly completionPath?: string;
-  readonly devices: DeviceStore;
-  readonly identity: () => RelayIdentity | undefined;
-  readonly service: string | Error;
-  readonly fetch?: (request: Request) => Promise<Response>;
-  readonly holds?: AccountHolds;
-  /**
-   * The account's whole snapshot read (Step 2, S2-24), run after each pull: the account it reads and the ports that
-   * apply it, or null for none now. The server gives it only while OVIS_ACCOUNT_OPENS_ALL is on.
-   */
-  readonly snapshot?: { account(): string | null; ports(): SnapshotPorts | null; used?(): UsedReport };
-}
+export {
+  AccountServiceRefusal, MAILBOX_PULL_MS, ADMISSION_TTL_MS, SIGN_IN_PULL_MS, SIGN_IN_PULL_GAP_MS, SIGN_IN_WAIT_MS, VOUCH_READ_GAP_MS, VOUCH_READ_MS,
+  SERVICE_RETRY_MAX_MS, AccountServiceOff, passAccountService, accountServiceUrl, PENDING_MAX, LISTING_CONFIRMED_MS, SNAPSHOT_RECHECK_MS,
+} from "./mailbox-parts.ts";
+export type { AccountMailboxOptions, Vouch } from "./mailbox-parts.ts";
+export type { ListingVerdict };
 
 export class AccountMailbox {
   lastPullAt: string | null = null;
@@ -281,13 +71,15 @@ export class AccountMailbox {
   /** A bind's completion receipt the account service has not taken yet (account#57): sent again after each pull. */
   private completion: CompletionScope | null;
 
-  private listingConfirmed: { readonly key: string; readonly at: number; readonly wallAt: number; readonly seq: number } | null = null;
   /** What the pull under way read from its mailbox of this PC's listing in its account; undefined when it failed, or no link bound the PC. */
   private drainedListing: NamedListing | undefined;
-  /** The newest check that brought no yes: a yes asked for before it is not kept. */
-  private listingFailed: { readonly key: string; readonly seq: number } | null = null;
-  private listingChecks = 0;
-  private listingCheck: { readonly key: string; readonly verdict: Promise<ListingVerdict> } | null = null;
+  /** The yes that stands for this PC's listing and the checks under way; made before the constructor hands `this` out. */
+  private readonly listing = new ListingChecks({
+    devices: () => listingKeyDevices(this.options.devices),
+    identity: () => this.options.identity(),
+    stopped: () => this.stopped,
+    ask: (binding) => this.askListing(binding),
+  });
   /** The `snapshot_version` the pull under way read on its first mailbox page; undefined when it failed or named none. */
   private drainedVersion: string | undefined;
   /** The last pull's whole read that committed: the version its mailbox named, for which PC state, and when. */
@@ -333,7 +125,7 @@ export class AccountMailbox {
   }
 
   /**
-   * What holds an add back here (docs/account.md, "Enrolling a PC"): the enrollment barrier, a waiting
+   * What holds an add back here: the enrollment barrier, a waiting
    * remove for its key (whatever its signer), a held key, and a queue that is full or cannot be read.
    */
   gates(_source: "add" | "list" = "add"): AddGates {
@@ -378,7 +170,7 @@ export class AccountMailbox {
       if (clock.now() >= this.retryAt() && !this.unchangedSinceWholeRead(applied)) {
         const version = this.drainedVersion;
         // the listing this pull's own mailbox named: a read rests on no other
-        const read = await this.readSnapshotNow(this.drainedListing);
+        const read = await readAccountSnapshot(this.snapshotReadPorts(), this.drainedListing);
         adds += read.adds;
         const key = this.wholeReadKey();
         this.wholeRead = read.outcome?.committed && version !== undefined && key !== null && this.error === null
@@ -423,7 +215,30 @@ export class AccountMailbox {
   accountGone(): boolean { return this.goneAccount !== null && this.goneAccount === this.options.devices.account(); }
   /** One whole snapshot read now, in turn with pulls; null when the server gave no snapshot ports or there is nothing to read for. */
   readSnapshot(): Promise<ReadOutcome | null> {
-    return this.exclusively(async () => (await this.readSnapshotNow(await this.askListingNamed())).outcome);
+    return this.exclusively(async () => {
+      const answer = await this.askListingNamed();
+      return (await readAccountSnapshot(this.snapshotReadPorts(), answer)).outcome;
+    });
+  }
+
+  /**
+   * The state and calls of this mailbox a snapshot read uses (mailbox-snapshot.ts): every write goes back through this
+   * mailbox, and each is looked up when the read uses it. The device store is reached only through the calls it needs.
+   */
+  private snapshotReadPorts(): SnapshotReadPorts {
+    return {
+      devices: () => snapshotReadDevices(this.options.devices),
+      snapshot: () => this.options.snapshot,
+      stopped: () => this.stopped,
+      pendingError: () => this.pendingError,
+      snapshotPage: (account, cursor, used) => this.snapshotPage(account, cursor, used),
+      snapshotRefusal: (error) => error instanceof AccountServiceRefusal && error.path === "/v1/pc/snapshot" ? error : null,
+      checkListing: (binding) => this.listing.checkListing(binding),
+      listingFresh: (binding) => this.listingFresh(binding),
+      confirmListing: (binding, answer, at, wallAt) => this.listing.confirmListing(binding, answer, at, wallAt),
+      markGone: (account) => { this.goneAccount = account; },
+      fail: (error) => { this.error = error instanceof Error ? error.message : String(error); },
+    };
   }
 
   /**
@@ -438,227 +253,26 @@ export class AccountMailbox {
       const identity = this.options.identity();
       if (!identity) return undefined;
       // read as a pull reads it: an answer a pull would reject names nothing
-      return { binding, account, seq: ++this.listingChecks, listing: (await this.page(identity, account, null)).listing };
+      return { binding, account, seq: this.listing.nextSeq(), listing: (await this.page(identity, account, null)).listing };
     } catch { return undefined; }
   }
 
-  /**
-   * Whether the account still holds the listing this PC was admitted in. A successful snapshot identifies the account,
-   * not the listing, so only the admitted listing's scoped receipt answers. One positive answer stands for
-   * LISTING_CONFIRMED_MS from when it was asked for, so a burst of sign-ins asks once; nothing else is kept.
-   */
-  async confirmsListing(binding: string): Promise<ListingVerdict> {
-    const key = this.listingKey(binding);
-    if (key === null) return "refused";
-    if (this.listingStands(key)) return "confirmed";
-    const verdict = await (this.listingCheck?.key === key ? this.listingCheck.verdict : this.checkListing(binding));
-    if (verdict !== "confirmed") return verdict;
-    const now = this.listingKey(binding);
-    if (now === null) return "refused";
-    return this.listingStands(now) ? "confirmed" : "unreachable";
-  }
+  /** Whether the account still holds the listing this PC was admitted in (ListingChecks.confirmsListing). */
+  confirmsListing(binding: string): Promise<ListingVerdict> { return this.listing.confirmsListing(binding); }
 
   /** Whether a positive answer for this binding's listing stands now: what a grant or a commit made later than its check rests on. */
-  listingFresh(binding: string): boolean {
-    const key = this.listingKey(binding);
-    return key !== null && this.listingStands(key);
-  }
+  listingFresh(binding: string): boolean { return this.listing.listingFresh(binding); }
 
-  /**
-   * The same question, asked now: a read that releases account rows never rests on an answer from before its pages.
-   */
-  private checkListing(binding: string): Promise<ListingVerdict> {
-    const key = this.listingKey(binding);
-    if (key === null) return Promise.resolve("refused");
-    const at = this.options.devices.waitClock().now();
-    const wallAt = Date.now();
-    const seq = ++this.listingChecks;
-    const verdict = this.askListing(binding).then((answer) => {
-      const kept = this.listingConfirmed;
-      if (answer !== "confirmed") {
-        // a later check that brought no yes ends an earlier yes for the same listing, also one still on its way
-        const failed = this.listingFailed;
-        if (failed === null || failed.key !== key || failed.seq < seq) this.listingFailed = { key, seq };
-        if (kept !== null && kept.key === key && kept.seq <= seq) this.listingConfirmed = null;
-        return answer;
-      }
-      const confirmed = this.listingKey(binding);
-      if (confirmed === null) return "refused";
-      if (this.listingFailed?.key === confirmed && this.listingFailed.seq > seq) return answer;
-      if (kept === null || kept.key !== confirmed || kept.seq <= seq) this.listingConfirmed = { key: confirmed, at, wallAt, seq };
-      return answer;
-    });
-    if (this.listingCheck?.key !== key) {
-      const check = { key, verdict };
-      this.listingCheck = check;
-      void verdict.finally(() => { if (this.listingCheck === check) this.listingCheck = null; });
-    }
-    return verdict;
-  }
-
-  private listingKey(binding: string): string | null {
-    const { devices } = this.options;
-    const account = devices.account();
-    let identity: RelayIdentity | undefined;
-    try { identity = this.options.identity(); } catch { return null; }
-    if (this.stopped || !identity || account === null || (devices.serviceBinding() ?? devices.linkBinding()) !== binding) return null;
-    return [binding, account, identity.server_id, devices.serviceListing() ?? ""].join("\0");
-  }
-
-  /** Both clocks bound it: the PC's wall clock set back, or a sleep the monotonic clock did not count, extends nothing. */
-  private listingStands(key: string): boolean {
-    const kept = this.listingConfirmed;
-    if (kept === null || kept.key !== key) return false;
-    const age = this.options.devices.waitClock().now() - kept.at;
-    const wallAge = Date.now() - kept.wallAt;
-    return age >= 0 && age < LISTING_CONFIRMED_MS && wallAge >= 0 && wallAge < LISTING_CONFIRMED_MS;
-  }
-
-  private async askListing(binding: string): Promise<ListingVerdict> {
-    const { devices } = this.options;
-    const account = devices.account();
-    let identity: RelayIdentity | undefined;
-    try { identity = this.options.identity(); } catch { return "refused"; }
-    if (!identity || account === null || this.stopped) return "refused";
-    const serverId = identity.server_id;
-    const listing = devices.serviceListing();
-    const linked = devices.linkBinding() === binding;
-    const bound = () => !this.stopped && devices.account() === account && (linked ? devices.linkBinding() : devices.serviceBinding()) === binding
-      && this.options.identity()?.server_id === serverId;
-    if (!bound()) return "refused";
-    // every answer is for the listing it asked about: one that a pin or a clear replaced meanwhile decides nothing
-    const current = () => bound() && devices.serviceListing() === listing;
-    try {
-      if (linked) {
-        // This mailbox response names the listing of the PC proving its identity. It is not a device-list read.
-        const named = (await this.page(identity, account, null)).listing;
-        if (!current()) return "refused";
-        if (named === undefined) return "unreachable";
-        if (named === null || (listing !== undefined && named !== listing)) return "refused";
-        if (listing === undefined) devices.pinServiceListing(binding, named);
-        return bound() && devices.serviceListing() === named ? "confirmed" : "refused";
-      }
-      if (listing !== undefined) {
-        const answer = await this.listingCompleted(identity, { account, listing_id: listing });
-        return answer === "changed" || !current() ? "refused" : answer;
-      }
-      const pinned = await this.pinOldBinding(identity, binding, account, current);
-      if (pinned === "confirmed") return bound() && devices.serviceListing() !== undefined ? "confirmed" : "refused";
-      // the service did not say, or what it pinned is not confirmed yet: nothing is decided, and the binding stays
-      if (pinned === "unreachable") return bound() ? "unreachable" : "refused";
-      if (!current()) return "refused";
-      devices.clearAccountBinding("unlisted", UNPINNED_CLEAR);
-      return "readd";
-    } catch { return bound() ? "unreachable" : "refused"; }
-  }
-
-  private async listingCompleted(identity: RelayIdentity, scope: CompletionScope): Promise<"confirmed" | "changed" | "unreachable"> {
-    try { return completed(await this.confirmCompletion(identity, scope)) ? "confirmed" : "unreachable"; }
-    catch (error) { return listingChanged(error) ? "changed" : "unreachable"; }
-  }
-
-  /**
-   * The one place that says whether a binding from before listings were kept (0.5.9) may name one, and pins it. Two
-   * sources count. The completion receipt this PC kept from its bind, when the service still confirms that listing.
-   * With no receipt, the service's own word (`listing_admitted` beside `listing_id` in a mailbox answer) that the
-   * listing it holds this PC under stands on a one-press admission this PC took: that listing is pinned, then
-   * confirmed as every pinned one is. An admission as such is no evidence (a device of the account can list the PC
-   * again and admit it with no press here), nor is the account's current listing, which this PC's own mailbox pull
-   * would let it complete.
-   * `unpinnable`: the service refused the receipt, or said the listing stands on no such admission, or that there is
-   * none. `unreachable`: it did not say (no answer, a malformed one, or a service from before the field), which is
-   * never a no. What becomes of the binding is the caller's.
-   */
-  private async pinOldBinding(identity: RelayIdentity, binding: string, account: string, current: () => boolean): Promise<"confirmed" | "unreachable" | "unpinnable"> {
-    const receipt = this.completion;
-    if (receipt !== null && receipt.account === account) {
-      const kept = await this.listingCompleted(identity, receipt);
-      if (kept === "confirmed" && current()) this.options.devices.pinServiceListing(binding, receipt.listing_id);
-      return kept === "changed" ? "unpinnable" : kept;
-    }
-    // asked as a pull asks, acknowledging nothing: an answer a pull would reject says nothing
-    const said = await this.page(identity, account, null).catch(() => null);
-    if (said === null || said.admitted === undefined || said.listing === undefined || (said.listing === null && said.admitted)) return "unreachable";
-    if (said.listing === null || !said.admitted) return "unpinnable";
-    // the answer is for the binding and account it was asked for
-    if (!current()) return "unreachable";
-    this.options.devices.pinServiceListing(binding, said.listing);
-    // pinned from here on: a listing that changed since the answer is refused as any pinned one's, by the caller
-    const now = await this.listingCompleted(identity, { account, listing_id: said.listing });
-    return now === "changed" ? "unpinnable" : now;
-  }
-
-  /** `answer`: what this read's own mailbox call named as the PC's listing (a pull's drain, or askListingNamed). */
-  /** `whole`: the account's rows were read whole, or there were none to read, or the service reads none (step2_off): what unreadKey may rest on. */
-  /** `switching`: the read right before a move's switch, where a source that no longer exists has nothing left to apply. */
-  private async readSnapshotNow(answer?: NamedListing, switching = false): Promise<{ outcome: ReadOutcome | null; adds: number; whole: boolean }> {
-    const empty = { outcome: null, adds: 0, whole: true };
-    if (this.options.devices.accountRowsMoving()) return { ...empty, whole: false };
-    const snapshot = this.options.snapshot;
-    if (!snapshot || this.stopped) return empty;
-    const account = snapshot.account();
-    const ports = snapshot.ports();
-    if (account === null || ports === null) return empty;
-    const used = snapshot.used?.();
-    // the binding this read is for: a refusal answers for it alone, never for one made after it to the same account
-    const binding = this.options.devices.serviceBinding();
-    // A PC a device's link bound lets the account's rows in under the listing the account named at their first read.
-    // Another listing since is another add of this PC, made with no word of it: it leaves, as when it is not listed
-    const linked = this.options.devices.linkBinding();
-    // an answer is for the binding and account it was asked for: one that came back to another names nothing
-    const named = answer !== undefined && answer.binding === linked && answer.account === account ? answer.listing : undefined;
-    const pinned = linked === null ? undefined : this.options.devices.serviceListing();
-    const askedAt = this.options.devices.waitClock().now();
-    const wallAt = Date.now();
-    if (pinned !== undefined && typeof named === "string" && named !== pinned) {
-      logAccess({ event: "account.listing.replaced" });
-      this.options.devices.clearAccountBinding("unlisted", "account");
-      return empty;
-    }
-    let unlisted = false;
-    let gone = false;
-    let step2Off = false;
-    try {
-      const outcome = await readSnapshot(async (cursor) => {
-        const page = await this.snapshotPage(account, cursor, used).catch((error: unknown) => {
-          if (error instanceof AccountServiceRefusal && error.path === "/v1/pc/snapshot") {
-            // A hidden 404 is ambiguous. Only the named refusal can excuse legacy catch-up.
-            unlisted = error.status === 403 && error.code === "not_listed";
-            gone = unlisted && error.accountGone;
-            if (unlisted) logAccess({ event: "account.snapshot.refused", status: 403, reason: "not_listed" });
-            step2Off = error.status === 404 && error.code === "step2_off";
-          }
-          throw error;
-        });
-        return page;
-      }, { ...ports, scope: () => this.stopped ? null : ports.scope(),
-        // the snapshot is whole and checked, so the service answered this PC: the listing's answer is the newest thing the commit rests on
-        // one a link bound lets more in only under the listing its rows were let in under, named by this read's own mailbox
-        widen: async () => this.pendingError === null && (binding !== null ? await this.checkListing(binding) === "confirmed" && this.listingFresh(binding) : (linked === null || (typeof named === "string" && (pinned === undefined || named === pinned)))),
-        narrow: (snapshot) => { this.options.devices.dropListedRemoved(snapshot); },
-      });
-      if (step2Off && !this.stopped) ports.step2Off?.();
-      const devices = this.options.devices;
-      // A PC stands in its account on the account's listing of it: once the account stops listing it, it leaves. One a
-      // device's link just bound is listed by that device after its link: until then, for a bounded time, it is not yet listed
-      // An account that no longer exists removed nobody: the PC stays bound to it, rows and all, until its own window,
-      // signed in to an account, moves it there (apps/web/src/lib/useOwnWindowPrompts.ts); only a removal makes it leave
-      if (gone) this.goneAccount = account;
-      else if (outcome.committed) this.goneAccount = null;
-      if (unlisted && !gone && ((binding !== null && devices.serviceBinding() === binding) || (linked !== null && devices.linkBinding() === linked && !devices.awaitsFirstListing()))) devices.clearAccountBinding("unlisted", "account");
-      else if (outcome.committed && linked !== null && devices.linkBinding() === linked) {
-        if (typeof named === "string") devices.pinServiceListing(linked, named);
-        const key = this.listingKey(linked);
-        if (key !== null && answer && !(this.listingFailed?.key === key && this.listingFailed.seq > answer.seq)
-          && !(this.listingConfirmed?.key === key && this.listingConfirmed.seq > answer.seq)) {
-          this.listingConfirmed = { key, at: askedAt, wallAt, seq: answer.seq };
-        }
-      }
-      return { outcome, adds: 0, whole: outcome.committed || step2Off || (switching && gone) };
-    } catch (error) {
-      this.error = error instanceof Error ? error.message : String(error);
-      return empty;
-    }
+  /** One ask of the account service for `binding`'s listing (askServiceListing): the state it reads and the calls it makes are this mailbox's. */
+  private askListing(binding: string): Promise<ListingVerdict> {
+    return askServiceListing({
+      devices: () => askListingDevices(this.options.devices),
+      identity: () => this.options.identity(),
+      stopped: () => this.stopped,
+      completion: () => this.completion,
+      mailboxListing: (identity, account) => this.page(identity, account, null),
+      confirmCompletion: (identity, scope) => this.confirmCompletion(identity, scope),
+    }, binding);
   }
 
   /**
@@ -695,7 +309,7 @@ export class AccountMailbox {
       this.drainedAt = null;
       await this.drain();
       if (this.drainedAt === null || this.error !== null) return undefined;
-      const read = await this.readSnapshotNow(this.drainedListing, true);
+      const read = await readAccountSnapshot(this.snapshotReadPorts(), this.drainedListing, true);
       if (!read.whole || this.error !== null || this.stopped) return undefined;
       return work();
     });
@@ -838,7 +452,7 @@ export class AccountMailbox {
 
   /**
    * Whether `account` vouched for `key` at this PC: the account service holds a fresh admission for it
-   * (docs/account.md, "The account's word"). For a link made while a code made for a PC in no account lives; this PC
+   * (docs/relay.md, "Who gets in"). For a link made while a code made for a PC in no account lives; this PC
    * needs no member for it. It is answered by a read that starts after it was asked, so an admission posted before
    * the link was sent is seen. A read is two calls, the challenge and the mailbox call (which reads, applies and
    * acknowledges nothing), with VOUCH_READ_MS for both; one at a time, and VOUCH_READ_GAP_MS apart, so a flood of
@@ -1144,7 +758,7 @@ export class AccountMailbox {
       const admissions = new Map<string, number>();
       await retry();
       for (let page = 0; ; page++) {
-        const seq = page === 0 && linked !== null ? ++this.listingChecks : null;
+        const seq = page === 0 && linked !== null ? this.listing.nextSeq() : null;
         const { entries, waiting, listing, version } = await this.page(identity, account, ack);
         if (seq !== null && linked !== null) this.drainedListing = { binding: linked, account, listing, seq };
         if (page === 0) this.drainedVersion = version;

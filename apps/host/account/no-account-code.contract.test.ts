@@ -1,6 +1,6 @@
 /**
- * The pairing code made for a PC in no account (the relay tab's QR code; docs/account.md, "Who may admit a
- * device"): a device that pairs with it through the relay is no device of the PC until it has linked itself into
+ * The pairing code made for a PC in no account (the relay tab's QR code; docs/relay.md, "Who gets
+ * in"): a device that pairs with it through the relay is no device of the PC until it has linked itself into
  * an account. No test sleeps: the clock a waiting device is bounded on is moved by hand, and every wait is for the
  * event its line names, bounded.
  */
@@ -10,11 +10,12 @@ import { join } from "node:path";
 import { ACCOUNT_RECORD_PREFIX, newRecordId } from "../../../packages/crypto/account-records.ts";
 import type { DevicePairedEvent } from "../../../packages/protocol/protocol.ts";
 import type { HttpRequest } from "../../../packages/mux/relay-mux-engine.ts";
-import { DIRECT_CARRIER } from "../../../packages/mux/relay-mux.ts";
+import { DIRECT_CARRIER, E2EE_RESUME } from "../../../packages/mux/relay-mux.ts";
 import { PAIRING_LINK_MS, PAIRING_USES } from "../services/access/devices.ts";
 import { handleRequest } from "../routes/dispatch.ts";
 import { privateStateFs } from "../platform/private-state.ts";
-import { LEAVING_MS } from "../relay/session.ts";
+import { LEAVING_MS } from "../relay/session-policy.ts";
+import { ResumeTable } from "../relay/resume.ts";
 import { bounded, deferred, TestClock } from "../relay/test-helpers.ts";
 import { ask, ended, linkRecord, pair, pairingPc, phone, sendLink, setUpFor, signedInWith, signIn, untilNextRead, vouchFor, type Answer, type Pc, type Phone } from "./pairing.test-helpers.ts";
 
@@ -72,7 +73,7 @@ function holdRecordCheck() {
   return { reached: reached.promise, release: () => gate.resolve() };
 }
 
-/** The enrollment barrier as it is on disk (docs/account.md, "Enrolling a PC"), null with none. */
+/** The enrollment barrier as it is on disk, null with none. */
 function barrier(f: Pc): unknown {
   const path = join(f.stateDir, "account-enrolling.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
@@ -242,6 +243,37 @@ test(`a request a waiting device never finishes does not keep its session: ${LEA
   await expect(row.session.open("/api/account/status").response).rejects.toMatchObject({ code: "refused" });
   sessions.advance(1);
   expect(await ended(row.session)).toBe("auth_revoked");
+});
+
+test(`a waiting device's session whose carrier is lost while its last answer goes out still ends ${LEAVING_MS / 1000} seconds after the device is gone, not held for a resume`, async () => {
+  const f = await pc();
+  // the clock of the device's sessions, apart from the one its time to link is counted on
+  const sessions = new TestClock();
+  const suspended = deferred<void>();
+  const table = new ResumeTable({ clock: sessions, observe: (event) => { if (event.type === "suspended") suspended.resolve(); } });
+  const key = await phone();
+  const made = await pair(f, await f.tabCode(), key);
+  if ("error" in made) throw new Error(`The pairing was refused: ${made.error}`);
+  const ended = deferred<string>();
+  let over = false;
+  const signed = await signIn(f, made.id, key, { clock: sessions, resumeTable: table, resumeKey: new Uint8Array(32).fill(7), onClose: (code) => { over = true; ended.resolve(code); } }, [E2EE_RESUME]);
+  if ("error" in signed) throw new Error(`The sign-in was refused: ${signed.error}`);
+  const row = signed.link;
+  // a link whose body never comes; the stream makes the session one that is held for a resume
+  row.mux.openHttp({ target: "/api/account/link", method: "POST", headers: [["content-type", "application/json"], ["x-herdr-machine", "1"]], body: "stream" });
+  await row.flush();
+  expect(table.size).toBe(1);
+  f.clock.advance(PAIRING_LINK_MS);
+  // the device is gone: its session takes no new request, and waits for the one on its way
+  await expect(row.open("/api/account/status").response).rejects.toMatchObject({ code: "refused" });
+  // then its carrier goes: the session is held, and its own clock stands still
+  row.channel.close();
+  await bounded(suspended.promise);
+  sessions.advance(LEAVING_MS - 1);
+  expect([over, table.size]).toEqual([false, 1]);
+  sessions.advance(1);
+  expect(await bounded(ended.promise)).toBe("auth_revoked");
+  expect(table.size).toBe(0);
 });
 
 test("the link of a waiting device makes it a member, announced once; the code ends, and the devices that still waited under it go", async () => {

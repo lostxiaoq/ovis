@@ -9,7 +9,8 @@ import type { StoredDevice } from "./access/device-registry.ts";
 import { PreferenceStore } from "./preferences.ts";
 import { privateStateFs, writePrivateState } from "../platform/private-state.ts";
 import { startFakePushService, type FakePushService } from "./notify/push.fake.ts";
-import { createPushService, PUSH_EXTRA_KEYS } from "./notify/push.ts";
+import { createPushService } from "./notify/push.ts";
+import { PUSH_EXTRA_KEYS } from "./notify/push-payload.ts";
 import { mergeRegistries, mergeSiblingState, recordedLegacyCredential, siblingStateDir } from "./state-merge.ts";
 
 it("settled sibling twins share membership and the signed add only for the reconciled binding", () => {
@@ -469,7 +470,7 @@ describe("paired devices of the install's other state dir", () => {
     expect(merged(code, unmarked)).toMatchObject({ relay_public_key: "k2", joined_by: "code" });
     expect(merged(unmarked, code)).toMatchObject({ relay_public_key: "k2", joined_by: "code" });
     // a mark this PC does not know, null included, counts as the device's own word against a vouched one, in either order
-    for (const odd of [null, "something else"] as unknown as StoredDevice["joined_by"][]) {
+    for (const odd of [null, "something else"] as unknown as NonNullable<StoredDevice["joined_by"]>[]) {
       const unknown = row({ linked_at: "2026-11-15T01:00:00.000Z", joined_by: odd });
       const vouched = row({ relay_public_key: "k2", linked_at: "2026-11-15T02:00:00.000Z", joined_by: "code" });
       expect(merged(unknown, vouched)).toMatchObject({ relay_public_key: "k2", joined_by: odd });

@@ -55,6 +55,9 @@ export class Finishes {
 
   get epoch(): string { return this.lifetime.epoch; }
 
+  /** Read-only lookup of a pane's current finish counter without advancing or mutating state. */
+  current(paneId: string): number { return this.panes.get(paneId)?.id ?? 0; }
+
   status(paneId: string, status: AgentStatus): { finish_epoch: string; finish_id: number } {
     if (this.standalone) this.lifetime.observe();
     const finish_epoch = this.epoch;

@@ -90,7 +90,7 @@ export type NoteBlock = "no-pane" | "pc-offline" | "pane-gone" | "watching" | "p
  * Why the diff's own pane cannot take a note, or null when it can. Only that pane ever does: never
  * one on another PC, nor whichever is selected now.
  */
-export function noteBlock({ paneId, pane, watching, observing = false, mounted = true, reachable = true }: { paneId: string | null; reachable?: boolean; mounted?: boolean; pane: { agent?: string | null; agent_status: AgentStatus } | undefined; watching: boolean; observing?: boolean }): NoteBlock | null {
+export function noteBlock({ paneId, pane, watching, observing = false, mounted = true, reachable = true }: { paneId: string | null; reachable?: boolean; mounted?: boolean; pane: { agent?: string | null | undefined; agent_status: AgentStatus } | undefined; watching: boolean; observing?: boolean }): NoteBlock | null {
   if (paneId === null) return "no-pane";
   if (!reachable) return "pc-offline";
   if (pane === undefined) return "pane-gone";

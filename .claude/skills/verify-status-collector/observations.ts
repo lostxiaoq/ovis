@@ -13,8 +13,8 @@ export interface Reading {
 export class Observations {
   step = 0;
   reading?: Reading;
-  event?: HerdrPane;
-  live?: number;
+  event?: HerdrPane | undefined;
+  live?: number | undefined;
   outage = false;
   readonly told = new Map<string, AgentStatus>();
   private readonly known = new Map<string, AgentStatus>();

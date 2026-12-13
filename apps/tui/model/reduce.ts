@@ -75,7 +75,7 @@ export type ScreenEvent =
   /** a deadline the state named came due */
   | { readonly type: "deadline"; readonly name: string; readonly at: number }
   /** an action chosen without a key (a menu entry, a click) */
-  | { readonly type: "action"; readonly action: KeyAction; readonly index?: number; readonly at: number }
+  | { readonly type: "action"; readonly action: KeyAction; readonly index?: number | undefined; readonly at: number }
   /** focus a workspace, tab or pane (a click, or the neighbour a directional focus found) */
   | { readonly type: "select"; readonly target: Target; readonly at: number }
   /** A focus move in a wide zoomed tab, once the document confirmed its pane. */

@@ -7,9 +7,10 @@ import type { HerdrPane, PanePromptResponse, SlashCommand } from "../../../packa
 import { commandInvocations, commandOutcome, CommandReservations, ownsCommandDialog, WINDOW_MS, type CommandSend } from "./outcome.ts";
 import { parsePrompt } from "../dialogs/live.ts";
 import { finishPrompt, type DialogReader } from "../dialogs/shared.ts";
-import { bindCommandProcess, commandSendFrom, handlePromptRequest, noteCommandEvidence, noteHookCommand, noteSubmitted } from "./prompt.ts";
-import { socketAddress } from "../herdr/client.ts";
-import { readCommandTranscript } from "./conversation.ts";
+import { bindCommandProcess, commandSendFrom, noteCommandEvidence, noteHookCommand, noteSubmitted } from "./command-sends.ts";
+import { handlePromptRequest } from "./prompt.ts";
+import { socketAddress } from "../herdr/legacy/socket.ts";
+import { readCommandTranscript } from "./transcript-paths.ts";
 import * as processStart from "../platform/process-start.ts";
 import { registry } from "../dialogs/registry.ts";
 import { source as claudeSource } from "../skills/claude.ts";
@@ -59,6 +60,15 @@ describe("command invocation syntax", () => {
       expect(commandInvocations(agent, "/myext run", [])).toHaveLength(1);
     }
     expect(commandInvocations("claude", "/plugin/task run", [{ ...row("plugin/task"), source: "skill" }])).toHaveLength(1);
+  });
+});
+
+describe("how a command reached the agent", () => {
+  it("names a command sent as data live, and any other typed", () => {
+    expect(outcome({ ...send(), path: "live" }).path).toBe("live");
+    expect(outcome(send()).path).toBe("typed");
+    // an older app's bare /resume was never sent at all
+    expect("path" in outcome({ ...send("/resume"), withheld: true })).toBe(false);
   });
 });
 
@@ -359,7 +369,7 @@ const resultReader: DialogReader = {
 
 let readerPaneSequence = 0;
 
-async function withFakeHerdr(pane: { agent: string; status: string; screen: string; terminal_id?: string; agent_session?: HerdrPane["agent_session"]; pid?: number; argv?: string[]; cwd?: string }, run: (paneId: string, keys: unknown[], processReads: () => number, calls: () => Record<string, number>) => Promise<void>): Promise<void> {
+async function withFakeHerdr(pane: { agent: string; status: string; screen: string; terminal_id?: string | undefined; agent_session?: HerdrPane["agent_session"]; pid?: number | undefined; argv?: string[] | undefined; cwd?: string | undefined }, run: (paneId: string, keys: unknown[], processReads: () => number, calls: () => Record<string, number>) => Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "herdr-outcome-reader-"));
   const socketPath = join(root, "herdr.sock");
   const previous = process.env.HERDR_SOCKET;
@@ -434,10 +444,10 @@ const served = async (paneId: string): Promise<PanePromptResponse> =>
 
 describe("session-scoped command outcomes", () => {
   const session = (value: string) => ({ agent: "claude", kind: "id", source: "herdr:claude", value });
-  const target = () => ({
+  const target = (agent_session: Required<Pick<HerdrPane, "agent_session">>["agent_session"] = session("earlier")) => ({
     pane_id: "fixture", workspace_id: "w", tab_id: "t", terminal_id: "terminal",
     focused: false, revision: 0, agent: "claude", agent_status: "idle", status: "idle",
-    agent_session: session("earlier"), screen: "",
+    agent_session, screen: "",
   });
   const submit = async (paneId: string, pane: HerdrPane, text: string) => {
     const command = commandSendFrom(pane, "claude", [row("context"), row("clear"), row("new"), row("resume")], text);
@@ -450,7 +460,7 @@ describe("session-scoped command outcomes", () => {
   for (const agent of ["claude", "codex"]) {
     for (const replacement of ["session", "terminal", "process"]) {
       it(`keeps ${agent}'s first-turn receipt through session discovery, then drops it on a new ${replacement}`, async () => {
-        const pane = { ...target(), agent, agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+        const pane = { ...target(null), agent, pid: 2147483645 };
         await withFakeHerdr(pane, async (paneId) => {
           const text = agent === "codex" ? "$imagegen" : "/context";
           const catalog: SlashCommand[] = agent === "codex"
@@ -475,7 +485,7 @@ describe("session-scoped command outcomes", () => {
   // native Windows lists only the shell; a renamed agent executable matches no known program
   for (const foreground of ["no process", "another program"] as const) {
     it(`keeps codex's first-turn receipt through session discovery when its process cannot be told: ${foreground}`, async () => {
-      const pane = { ...target(), agent: "codex", agent_session: null as HerdrPane["agent_session"],
+      const pane = { ...target(null), agent: "codex",
         ...foreground === "another program" ? { pid: 2147483645, argv: ["/opt/fixture/agent-launcher", "--fixture"] } : {} };
       await withFakeHerdr(pane, async (paneId) => {
         const command = commandSendFrom(pane, "codex", [{ ...row("imagegen"), source: "skill", trigger: "$" }], "$imagegen");
@@ -493,7 +503,7 @@ describe("session-scoped command outcomes", () => {
   }
 
   it("keeps all first-turn sends when the session is discovered before the first poll", async () => {
-    const pane = { ...target(), agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+    const pane = { ...target(null), pid: 2147483645 };
     await withFakeHerdr(pane, async (paneId) => {
       const first = await submit(paneId, pane, "/context");
       const second = await submit(paneId, pane, "/context");
@@ -506,7 +516,7 @@ describe("session-scoped command outcomes", () => {
 
   for (const text of ["/clear", "/new", "/resume next"]) {
     it(`does not carry a first-turn ${text} into yet another session`, async () => {
-      const pane = { ...target(), agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+      const pane = { ...target(null), pid: 2147483645 };
       await withFakeHerdr(pane, async (paneId) => {
         const current = await submit(paneId, pane, text);
         expect((await served(paneId)).outcomes).toHaveLength(1);
@@ -520,7 +530,7 @@ describe("session-scoped command outcomes", () => {
 
   for (const text of ["/clear", "/new", "/resume next"]) {
     it(`does not carry a sessionless ${text} into a different agent process`, async () => {
-      const pane = { ...target(), agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+      const pane = { ...target(null), pid: 2147483645 };
       await withFakeHerdr(pane, async (paneId) => {
         await submit(paneId, pane, text);
         expect((await served(paneId)).outcomes).toHaveLength(1);
@@ -532,7 +542,7 @@ describe("session-scoped command outcomes", () => {
     });
 
     it(`keeps ${text}'s own row after first-turn discovery and its subsequent session change`, async () => {
-      const pane = { ...target(), agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+      const pane = { ...target(null), pid: 2147483645 };
       await withFakeHerdr(pane, async (paneId) => {
         const earlier = await submit(paneId, pane, "/context");
         expect((await served(paneId)).outcomes?.map(({ id }) => id)).toEqual([earlier.id]);
@@ -602,7 +612,7 @@ describe("session-scoped command outcomes", () => {
 
   for (const [label, foreground] of [["no process", []], ["only the shell", [{ pid: 2147483640, argv: ["bash"] }]]] as const) {
     it(`asks for an omp pane's processes again when the poll's read names ${label}`, async () => {
-      const pane = { ...target(), agent: "omp", pid: 2147483645, argv: ["omp"], cwd: "/tmp", agent_session: null as HerdrPane["agent_session"] };
+      const pane = { ...target(null), agent: "omp", pid: 2147483645, argv: ["omp"], cwd: "/tmp" };
       await withFakeHerdr(pane, async (paneId, _keys, processReads) => {
         await readCommandTranscript(paneId, undefined, { processes: { foreground_processes: [...foreground] } as never }).catch(() => null);
         expect(processReads()).toBe(1);
@@ -703,7 +713,7 @@ describe("session-scoped command outcomes", () => {
   // herdr names an OmO pane `pi` (its process cannot be told on native Windows): the session herdr reports under
   // that label is the one the OmO send started, and a later one is not
   it("adopts an unmatched OmO send into the session herdr reports under the pane's label at the send", async () => {
-    const pane = { ...target(), agent: "pi", agent_session: null as HerdrPane["agent_session"] };
+    const pane = { ...target(null), agent: "pi" };
     await withFakeHerdr(pane, async (paneId) => {
       const command = commandSendFrom(pane, "omo", [row("context")], "/context");
       if (!command) throw new Error("fixture command was not recorded");
@@ -720,7 +730,7 @@ describe("session-scoped command outcomes", () => {
   });
 
   it("does not adopt a send no process was bound to into another agent's session in the same terminal", async () => {
-    const pane = { ...target(), agent: "codex", agent_session: null as HerdrPane["agent_session"] };
+    const pane = { ...target(null), agent: "codex" };
     await withFakeHerdr(pane, async (paneId) => {
       const command = commandSendFrom(pane, "codex", [{ ...row("imagegen"), source: "skill", trigger: "$" }], "$imagegen");
       if (!command) throw new Error("fixture command was not recorded");
@@ -734,7 +744,7 @@ describe("session-scoped command outcomes", () => {
   });
 
   it("leaves a send unidentified when its process answers as started after the send, and never adopts it", async () => {
-    const pane = { ...target(), agent_session: null as HerdrPane["agent_session"], pid: 2147483645 };
+    const pane = { ...target(null), pid: 2147483645 };
     const late = spyOn(processStart, "processStartUpperBoundAsync").mockImplementation(async () => Date.now() + 1000);
     try {
       await withFakeHerdr(pane, async (paneId) => {
@@ -1256,7 +1266,8 @@ describe("registered result evidence", () => {
     expect(outcome(sent(), { ...input, screen: block }).state).toBe("accepted");
     expect(outcome(sent(), { ...input, screen: `> /other\n${block}` }).state).toBe("accepted");
     expect(outcome(sent(), { ...input, screen: `> /reload-skills\n> /other\n${block}` }).state).toBe("accepted");
-    expect(outcome(sent(), { ...input, readers: [{ ...resultReader, kind: undefined }] }).state).toBe("accepted");
+    const { kind: _kind, ...plainReader } = resultReader;
+    expect(outcome(sent(), { ...input, readers: [plainReader] }).state).toBe("accepted");
   });
   it("does not reuse unchanged output and accepts a new anchored result", () => {
     const input = { screen: `${anchor}\n> /reload-skills\n${block}`, readers: [resultReader] };

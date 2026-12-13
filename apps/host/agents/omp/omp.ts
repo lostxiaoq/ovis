@@ -2,10 +2,11 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-import { darwinProcess } from "../claude/claude-store.ts";
+import { darwinProcess } from "../../platform/darwin-process.ts";
 import { darwinStartTime } from "../../platform/darwin-process.ts";
 import { paneProcessInfo, processInfoAskedAt, type ProcessInfo } from "../../herdr/client.ts";
-import { heldTranscript, runsAgent, storeRelative, type StoreRoots, transcriptHeader } from "../gjc/gjc-runtime.ts";
+import { runsAgent } from "../common/agent-processes.ts";
+import { heldTranscript, storeRelative, type StoreRoots, transcriptHeader } from "../common/held-transcript.ts";
 import { ompProcessMemory, ompRoutingEnviron, processStartTicks } from "../common/process-memory.ts";
 import { processStartIdentity } from "../../platform/process-start.ts";
 import { windowsHeldFile } from "../../platform/windows-held-file.ts";
@@ -52,7 +53,7 @@ const VALUE_OPTIONS = new Set([
  * `--trusted-extension`, which loads only its own files (omp refuses it together with the others).
  */
 export interface OmpLaunch {
-  profile: string | null; sessionDir: boolean; cwd: string | null; sessionDirValue?: string;
+  profile: string | null; sessionDir: boolean; cwd: string | null; sessionDirValue?: string | undefined;
   extensions: string[]; noExtensions: boolean;
 }
 
@@ -164,7 +165,7 @@ function ompProfileName(value: string | undefined): string | undefined | null {
 }
 
 /**
- * Where one omp process writes its sessions and terminal breadcrumbs (gjc-runtime.ts StoreRoots):
+ * Where one omp process writes its sessions and terminal breadcrumbs (held-transcript.ts StoreRoots):
  * `sessions/<cwd>/<id>.jsonl` (depth 2), or a session directory of its own holding `<id>.jsonl`
  * (depth 1) while its breadcrumbs stay where the agent directory puts them.
  */
@@ -264,7 +265,7 @@ function routingEnviron(pid: number): readonly string[] | null {
 export interface OmpRoute {
   /** Windows candidate layout only: no transcript is authorized until RM names its exact file. */
   askedAt?: number;
-  supervisedStarts?: ReadonlyMap<number, number>;
+  supervisedStarts?: ReadonlyMap<number, number> | undefined;
   paneId?: string;
   heldIdentityOf?: (path: string) => string | undefined;
   supervisedTranscript?: string;

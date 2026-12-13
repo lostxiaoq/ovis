@@ -20,7 +20,7 @@ import * as alertWebhook from "../services/notify/alert-webhook.ts";
 import * as paneRoutes from "./pane-routes.ts";
 import * as integrationsRoutes from "./integrations-routes.ts";
 import * as auth from "../services/access/auth.ts";
-import * as devicesModule from "../services/access/devices.ts";
+import * as deviceRequests from "../services/access/device-requests.ts";
 import * as preferencesModule from "../services/preferences.ts";
 import * as seenModule from "../services/notify/seen.ts";
 import * as tailscale from "../services/access/tailscale.ts";
@@ -38,7 +38,7 @@ import * as fileRoutes from "./file-routes.ts";
 import * as machineFiles from "../services/files/machine-files.ts";
 import * as backgroundAgent from "../panes/background-agent.ts";
 import * as herdrClient from "../herdr/client.ts";
-import * as pushModule from "../services/notify/push.ts";
+import * as pushModule from "../services/notify/push-requests.ts";
 import * as prompt from "../panes/prompt.ts";
 import * as updateApi from "../services/updates/update-api.ts";
 import * as herdrUpdate from "../services/updates/herdr-update.ts";
@@ -120,7 +120,7 @@ beforeAll(() => {
   origin = `http://127.0.0.1:${app.port}`;
   for (const [module, name] of [
     [machineApi, "handleMachineRequest"], [auth, "handleAuthRequest"], [pendingRoutes, "handlePendingRequest"],
-    [joinNotices, "handleJoinSeen"], [tailnetNodes, "handleTailnetNodeRequest"], [devicesModule, "handleDeviceRequest"],
+    [joinNotices, "handleJoinSeen"], [tailnetNodes, "handleTailnetNodeRequest"], [deviceRequests, "handleDeviceRequest"],
     [updateApi, "handleUpdateRequest"], [herdrUpdate, "handleHerdrUpdateRequest"], [portal, "handlePortalRequest"],
     [accountRoutes, "handleAccountRequest"], [relayRoutes, "handleRelayRequest"], [telemetry, "handleTelemetryRequest"],
     [preferencesModule, "handlePreferencesRequest"], [seenModule, "handleSeenRequest"], [systemStats, "handleSystemRequest"],
@@ -158,6 +158,7 @@ beforeAll(() => {
   ] as const) answering(service as unknown as Module, name, answer, `${label}.${name}`);
   passing(services.agentInstaller as unknown as Module, "handle", "agentInstaller.handle");
   failing(services.core as unknown as Module, "clientSnapshot", "core.clientSnapshot");
+  failing(services.core as unknown as Module, "passiveSnapshot", "core.passiveSnapshot");
 });
 
 afterAll(async () => {
@@ -285,6 +286,7 @@ const REQUESTS: readonly (readonly [Caller, string, string])[] = [
   ["owner", "POST", "/api/herdr-ui"],
   ["owner", "GET", "/api/access"],
   ["owner", "GET", "/api/session"],
+  ["owner", "GET", "/api/session?passive=1"],
   // the handlers asked in turn, then the last word
   ["owner", "GET", "/api/agents"],
   ["owner", "POST", "/api/pane/prompt"],
@@ -425,6 +427,7 @@ const EXPECTED: readonly string[] = [
   "owner POST /api/herdr-ui => 400 unmatched timeout(60)",
   "owner GET /api/access => 200 /api/access timeout(60) remoteAccess",
   "owner GET /api/session => 500 /api/session timeout(60) core.clientSnapshot",
+  "owner GET /api/session?passive=1 => 500 /api/session timeout(60) core.passiveSnapshot",
   "owner GET /api/agents => 299 unmatched timeout(60) handleAgentsRequest",
   `owner POST /api/pane/prompt => 404 unmatched timeout(60) ${ASKED} ${ASKED_AFTER_TASKS} handlePaneModelRequest handlePromptRequest`,
   `owner GET /api/pane/background-agent => 299 unmatched timeout(60) ${ASKED} handleBackgroundAgentRequest`,

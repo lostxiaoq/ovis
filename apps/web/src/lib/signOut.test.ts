@@ -26,7 +26,7 @@ describe("ending a sign-in", () => {
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (url: URL | RequestInfo, init?: RequestInit) => {
     calls.push({ url: String(url), method: init?.method });
     if (String(url) === "/api/health") return new Response(null, { status: 502 });
-    return String(url) === "/api/health?scope=bridge" ? Response.json({ auth: in_({ via: left }) }) : new Response(null, { status: 204 });
+    return String(url) === "/api/health?scope=bridge" ? Response.json({ auth: in_(left === undefined ? {} : { via: left }) }) : new Response(null, { status: 204 });
   }, { preconnect: globalThis.fetch.preconnect }));
   afterAll(() => fetchSpy.mockRestore());
   afterEach(() => { calls.length = 0; left = undefined; });

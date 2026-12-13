@@ -4,14 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { activePluginScript, releaseCheckout } from "./plugin-runtime.ts";
 import { updateStateDir } from "../host/platform/update-state.ts";
+import { testGitEnv } from "../../scripts/test-git.ts";
 
 let root: string, state: string, updates: string, revision: string, release: string;
 beforeEach(() => {
   // the active release comes back canonical; macOS's tmpdir is a symlink into /private
   root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-plugin-runtime-")));
   state = join(root, "state");
-  Bun.spawnSync(["git", "init", "-q", root], { windowsHide: true });
-  Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "fixture"], { cwd: root, windowsHide: true });
+  Bun.spawnSync(["git", "init", "-q", root], { env: testGitEnv(), windowsHide: true });
+  Bun.spawnSync(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "fixture"], { cwd: root, env: testGitEnv(), windowsHide: true });
   revision = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root, windowsHide: true }).stdout.toString().trim();
   updates = updateStateDir(root, 7317, state);
   release = join(updates, "release-test");

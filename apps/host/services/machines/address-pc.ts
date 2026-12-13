@@ -20,6 +20,7 @@ import { MAX_LARGE_WS_MESSAGE_BYTES, REQUEST_HEADERS, RESPONSE_HEADERS } from ".
 import { OUTPUT_STALLED_CLOSE_CODE } from "../../../../packages/protocol/terminal-flow.ts";
 import { OUTPUT_HARD_BYTES } from "../../terminal/output-window.ts";
 import { writePrivateState } from "../../platform/private-state.ts";
+import { socketHandler } from "../../platform/socket-handler.ts";
 import { readCappedJson, REMOTE_LIMITS } from "../../platform/remote-json.ts";
 
 /** Why no PC was added by its address (POST /api/machines/address answers `address_pc_<failure>`, the app words each one). */
@@ -194,11 +195,12 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
   };
   // a 401 from one of that PC's routes, or a socket that never opened, may be that route's own answer: that PC is
   // asked once whether it still takes this one, and only a 401 there too is a revocation. It is answered before the
-  // 401 or the socket's close is passed on, so the manager hears the refusal before the failure
+  // 401 or the socket's close is passed on, so the manager hears the refusal before the failure. It asks the passive
+  // roster route, which delivers nothing there: a PC without it (0.5.16) still checks the credential first, 401 or 404
   const checkRefused = async (): Promise<void> => {
     if (closed) return;
     try {
-      const response = await fetch(`${origin}/api/session`, { headers: { authorization: `Device ${deviceToken}` }, redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
+      const response = await fetch(`${origin}/api/session/passive`, { headers: { authorization: `Device ${deviceToken}` }, redirect: "error", signal: AbortSignal.timeout(PAIR_MS) });
       void response.body?.cancel();
       if (response.status === 401) refused();
     } catch { }
@@ -220,7 +222,7 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
       try {
         response = await fetch(origin + target, {
           method: request.method, headers: upstreamHeaders(request.headers), redirect: "error", signal: request.signal,
-          body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+          body: request.method === "GET" || request.method === "HEAD" ? null : request.body,
         });
       } catch { return new Response(null, { status: 502 }); }
       if (response.status === 401) await checkRefused();
@@ -239,20 +241,21 @@ export function openAddressPcForward(origin: string, deviceToken: string, onLost
         const upstream = new RuntimeSocket(origin.replace(/^http/, "ws") + local.data.target, { headers: { authorization: `Device ${deviceToken}` } });
         upstream.binaryType = "arraybuffer";
         local.data.upstream = upstream;
-        upstream.onopen = () => {
+        const failed = () => { local.close(1011, "Connection to that PC failed"); upstream.close(); };
+        upstream.onopen = socketHandler(() => {
           local.data.opened = true;
           for (const message of local.data.waiting) upstream.send(message);
           local.data.waiting = []; local.data.waitingBytes = 0;
-        };
+        }, failed);
         // as this PC's own sockets: output that cannot be delivered, or backs up past the budget, ends the socket (4008)
-        upstream.onmessage = (event) => {
+        upstream.onmessage = socketHandler((event: MessageEvent) => {
           const sent = local.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer));
           if (sent === 0 || local.getBufferedAmount() > OUTPUT_HARD_BYTES + MAX_LARGE_WS_MESSAGE_BYTES) local.close(OUTPUT_STALLED_CLOSE_CODE, "output delivery failed");
-        };
-        upstream.onclose = async (event) => {
+        }, failed);
+        upstream.onclose = socketHandler(async (event: CloseEvent) => {
           if (!local.data.opened) await checkRefused();
           local.close(event.code >= 3000 && event.code <= 4999 || event.code === 1000 ? event.code : 1011, event.reason.slice(0, 100));
-        };
+        }, failed);
       },
       message(local, message) {
         const data = typeof message === "string" ? message : new Uint8Array(message);

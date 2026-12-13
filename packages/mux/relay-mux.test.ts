@@ -350,7 +350,7 @@ describe("WS fragment arithmetic", () => {
     [0, 1, 1], [1, 1048576, 16373], [0, undefined, 16377],
   ] as const) {
     it(`rejects invalid fragment flags=${flags} total=${total} bytes=${length}`, () => {
-      rejects(() => encodeFrame({ ...stream, type: FrameType.WS_DATA, flags, payload: { total_message_bytes: total, data: new Uint8Array(length) } }));
+      rejects(() => encodeFrame({ ...stream, type: FrameType.WS_DATA, flags, payload: { ...(total === undefined ? {} : { total_message_bytes: total }), data: new Uint8Array(length) } }));
     });
   }
   it("rejects truncated START before reading its length", () => {

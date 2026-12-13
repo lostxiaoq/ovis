@@ -87,7 +87,7 @@ function replaceAtomically(path: string, content: string, banner: string): void 
 export async function installExtensionFile(
   extensionPath: string,
   banner: string,
-  options: { remove?: boolean; build: () => Promise<string> },
+  options: { remove?: boolean | undefined; build: () => Promise<string> },
 ): Promise<InstallGjcIntegrationResult> {
   if (options.remove) {
     if (existingOwnership(extensionPath, banner) === "owned") rmSync(extensionPath);

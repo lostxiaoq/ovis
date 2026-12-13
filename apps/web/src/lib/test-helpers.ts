@@ -12,7 +12,7 @@ export function stubProperties(target: object, overrides: Record<PropertyKey, un
       target,
       key,
       "get" in desc || "set" in desc
-        ? { configurable: true, enumerable: desc.enumerable ?? true, get: desc.get, set: desc.set }
+        ? { ...desc, configurable: true, enumerable: desc.enumerable ?? true }
         : { configurable: true, writable: true, value: desc.value },
     );
   }

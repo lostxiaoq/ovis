@@ -2,7 +2,7 @@
  * A directory opened without following a link and held, and the entries inside it opened through the
  * very directory held, never by walking a path again: what the held object is (its identity) and where
  * it is now (its path) are asked of the open object itself. omp's blob reads stand on it (codex-images.ts
- * openBlob, conversation.ts ompBlobIdentity), so nothing swapped in a directory's place, or above it,
+ * openBlob, transcript-paths.ts ompBlobIdentity), so nothing swapped in a directory's place, or above it,
  * a link or another directory, can stand in for the one held.
  *
  * Linux reaches an entry through the held descriptor's /proc/self/fd link and names the descriptor by
@@ -148,6 +148,41 @@ const openNtdll = () => dlopen(join(system32(), "ntdll.dll"), {
 let windows: { kernel: ReturnType<typeof openKernel>; ntdll: ReturnType<typeof openNtdll> } | undefined;
 const windowsApi = () => windows ??= { kernel: openKernel(), ntdll: openNtdll() };
 
+const FILE_OPEN_IF = 3;
+
+/**
+ * Opens the entry `name` of the directory `root` is a handle on, by NtCreateFile relative to that handle, so no path is
+ * looked up again and nothing put in the directory's place since reaches it; never through a reparse point (the entry
+ * itself is opened, which a caller checks), a file made where there is none when `create` says so. Returns the handle.
+ */
+export function openUnderWindowsDirectory(root: bigint, name: string, { access, share, as, create }: { access: number; share: number; as: "directory" | "file"; create: boolean }): bigint {
+  const units = Buffer.from(entryName(name), "utf16le");
+  // one allocation, passed to the call itself, holds the structures and the name they point into:
+  // a pointer written into a buffer keeps nothing alive, so a separate name could be collected first
+  const attributes = Buffer.alloc(OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE + units.byteLength);
+  const base = BigInt(ptr(attributes));
+  units.copy(attributes, OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE);
+  // OBJECT_ATTRIBUTES { ULONG Length, HANDLE RootDirectory, PUNICODE_STRING ObjectName, ULONG Attributes, ... }
+  attributes.writeUInt32LE(OBJECT_ATTRIBUTES_SIZE, 0);
+  attributes.writeBigInt64LE(root, 8);
+  attributes.writeBigUInt64LE(base + BigInt(OBJECT_ATTRIBUTES_SIZE), 16);
+  attributes.writeUInt32LE(OBJ_CASE_INSENSITIVE, 24);
+  // then UNICODE_STRING { USHORT Length, USHORT MaximumLength, PWSTR Buffer }
+  attributes.writeUInt16LE(units.byteLength, OBJECT_ATTRIBUTES_SIZE);
+  attributes.writeUInt16LE(units.byteLength, OBJECT_ATTRIBUTES_SIZE + 2);
+  attributes.writeBigUInt64LE(base + BigInt(OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE), OBJECT_ATTRIBUTES_SIZE + 8);
+  const opened = Buffer.alloc(8), status = Buffer.alloc(16);
+  const directory = as === "directory";
+  const result = windowsApi().ntdll.NtCreateFile(opened, access, attributes, status, null, 0, share, create ? FILE_OPEN_IF : FILE_OPEN,
+    (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, null, 0);
+  const handle = opened.readBigInt64LE(0);
+  if (result !== 0) {
+    if (handle !== 0n) windowsApi().kernel.CloseHandle(handle);
+    throw new Error(`NtCreateFile refused ${name}: 0x${(result >>> 0).toString(16)}`);
+  }
+  return handle;
+}
+
 /**
  * An absolute Windows path as its root (`C:\`, or a share's `\\server\share\`) and the names below it,
  * a `\\?\` prefix taken off; null for any other form: a relative path, a device path (`\\.\`), or one
@@ -265,31 +300,11 @@ class WindowsHeld implements Held {
   }
 
   open(name: string, as: "directory" | "file"): WindowsHeld {
-    const units = Buffer.from(entryName(name), "utf16le");
-    // one allocation, passed to the call itself, holds the structures and the name they point into:
-    // a pointer written into a buffer keeps nothing alive, so a separate name could be collected first
-    const attributes = Buffer.alloc(OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE + units.byteLength);
-    const base = BigInt(ptr(attributes));
-    units.copy(attributes, OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE);
-    // OBJECT_ATTRIBUTES { ULONG Length, HANDLE RootDirectory, PUNICODE_STRING ObjectName, ULONG Attributes, ... }
-    attributes.writeUInt32LE(OBJECT_ATTRIBUTES_SIZE, 0);
-    attributes.writeBigInt64LE(this.handle, 8);
-    attributes.writeBigUInt64LE(base + BigInt(OBJECT_ATTRIBUTES_SIZE), 16);
-    attributes.writeUInt32LE(OBJ_CASE_INSENSITIVE, 24);
-    // then UNICODE_STRING { USHORT Length, USHORT MaximumLength, PWSTR Buffer }
-    attributes.writeUInt16LE(units.byteLength, OBJECT_ATTRIBUTES_SIZE);
-    attributes.writeUInt16LE(units.byteLength, OBJECT_ATTRIBUTES_SIZE + 2);
-    attributes.writeBigUInt64LE(base + BigInt(OBJECT_ATTRIBUTES_SIZE + UNICODE_STRING_SIZE), OBJECT_ATTRIBUTES_SIZE + 8);
-    const opened = Buffer.alloc(8), status = Buffer.alloc(16);
     const directory = as === "directory";
-    const result = windowsApi().ntdll.NtCreateFile(opened, (directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE : FILE_READ_DATA) | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      attributes, status, null, 0, FILE_SHARE_ALL, FILE_OPEN,
-      (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, null, 0);
-    const handle = opened.readBigInt64LE(0);
-    if (result !== 0) {
-      if (handle !== 0n) windowsApi().kernel.CloseHandle(handle);
-      throw new Error(`NtCreateFile refused ${name}: 0x${(result >>> 0).toString(16)}`);
-    }
+    const handle = openUnderWindowsDirectory(this.handle, name, {
+      access: (directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE : FILE_READ_DATA) | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      share: FILE_SHARE_ALL, as, create: false,
+    });
     return WindowsHeld.checked(handle, as);
   }
 

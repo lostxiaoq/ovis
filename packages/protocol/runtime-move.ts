@@ -58,28 +58,110 @@ export interface MovePlan {
 /**
  * Why no move is offered: the server does not serve herdr, the PC has no herdr-core or the runtime
  * cannot be switched from here, or the Herdr app is installed and may arrange the core itself.
+ * `no_herdr_tui`: the desktop app's import finds no herdr on this PC, or none answering on the socket it found.
+ * `herdr_socket_link`: herdr's socket file is itself a link, so the import could not share its lock with an Ovis serving that herdr.
  */
-export type MoveUnavailable = "not_herdr" | "no_herdr_core" | "runtime_locked" | "herdr_app";
+export type MoveUnavailable = "not_herdr" | "no_herdr_core" | "runtime_locked" | "herdr_app" | "no_herdr_tui" | "herdr_socket_link";
 
 /**
  * Where the move is: `idle` (none asked for), `waiting` (asked for; it goes by itself once no pane is
  * busy), `moving` (ending agents, then building everything on herdr-core), `done` (the runtime is
  * switching to herdr-core), `rolled_back` (it could not finish: everything Ovis did is undone, `reason`
  * says why; `left` names the agents it could not reopen in herdr and why), `interrupted` (a server
- * stopped mid-move: see `left`).
+ * stopped mid-move, or its switch did not complete: see `left`, and MoveReopenOffer). `uncleared`: the rollback could not
+ * confirm that what the move started on its destination is gone, so some of it may still run there.
  */
 export type MoveStatus =
   | { state: "idle" }
   | { state: "waiting"; revision: string; stopping?: MoveStopping[] }
   | { state: "moving"; step: "ending_agents" | "building" | "starting_agents" | "switching"; done: number; total: number }
   | { state: "done" }
-  | { state: "rolled_back" | "interrupted"; reason: string; left: { pane_id: string; agent: string; why: string }[] };
+  | { state: "rolled_back"; reason: string; left: MoveLeft[]; uncleared?: true }
+  | { state: "interrupted"; reason: string; left: MoveLeft[]; uncleared?: true; reopen?: MoveReopenOffer };
+
+/**
+ * An agent a move could not leave where it was. An interrupted move's `why` is what the herdr-core it went to lists of
+ * the terminal recorded for it: `running_on_herdr_core` (that agent's own program in front there), `herdr_core_copy_ended`
+ * (no terminal at that address, or it finished), or `herdr_core_unknown` (a shell in front included); `unchecked` where
+ * nothing was looked at; once the person reopened it, `reopened`, `reopen_unconfirmed` (asked, and its start never
+ * confirmed: it may run in herdr) or `start_failed: …`.
+ */
+export interface MoveLeft {
+  pane_id: string;
+  agent: string;
+  why: string;
+}
+
+/**
+ * The agents of the interrupted move `move` (its journal's id) Ovis may reopen in their own herdr panes: each copy on
+ * herdr-core ended, the move made from the herdr socket this server serves, its pane a plain shell, and no herdr pane
+ * naming its conversation (what agentLaunch's live-pane check refuses). POST /api/runtime/move/reopen names the move and the panes shown (MoveReopenRequest); the server reopens
+ * only those still offered when it looks again under the move's lock, each once, and none of another move.
+ */
+export interface MoveReopenOffer {
+  move: string;
+  panes: string[];
+}
+
+export type MoveReopenRequest = MoveReopenOffer;
+
+/** How many of the asked agents started in herdr, how many herdr refused, and how many starts were never answered. */
+export interface MoveReopenResponse {
+  reopened: number;
+  failed: number;
+  unconfirmed: number;
+}
+
+/**
+ * Terminals earlier moves built on herdr-core that still run there, the runtime having been switched
+ * back to herdr: a move now would build a second copy beside them, so none starts until they are gone.
+ * `checked: false`: herdr-core could not be asked, and no move starts until it can be.
+ * Of the moves this server ran (its journals name them): `shells`, how many have a plain interactive
+ * shell in front, which POST /api/runtime/move/end-previous may end after a confirm; `running`, those
+ * with anything else in front (`command`, `?` when the core names none), which Ovis never ends.
+ * `others`: live terminals of moves another Ovis made to the same herdr-core, never ended from here.
+ */
+export interface MoveLeftOnCore {
+  checked: true;
+  shells: number;
+  running: { command: string; cwd: string }[];
+  others: number;
+}
+
+export type MovePrevious = { checked: false } | MoveLeftOnCore;
 
 /**
  * `install`: no herdr-core is on this PC, and Ovis can install that version itself
- * (POST /api/runtime/move/install); once it is in, the move is offered.
+ * (POST /api/runtime/move/install); once it is in, the move is offered. `previous`: what earlier
+ * moves left running on herdr-core, absent when herdr-core said nothing is.
+ * `mode: "import"`: the desktop app's server, which serves its own herdr-core: the same plan, wait and rollback bring
+ * herdr's session into that core, with no runtime switch at the end. Its earlier imports' terminals are the person's
+ * work in the app, so it never names them as `previous` and refuses a second copy beside them. Absent: the move.
  */
-export type MovePlanResponse = ({ available: true; plan: MovePlan } | { available: false; reason: MoveUnavailable; install?: { version: string } }) & { status: MoveStatus };
+export type MovePlanResponse = ({ available: true; plan: MovePlan; previous?: MovePrevious } | { available: false; reason: MoveUnavailable; install?: { version: string } }) & { status: MoveStatus; mode?: "import" };
+
+/**
+ * POST /api/runtime/move/end-previous with no token: the shells it would end (this server's own moves',
+ * a plain shell in front), under a token for exactly those terminals. With the token: each of them that
+ * is still that terminal with a plain shell in front is ended, read again right before; one that changed
+ * is skipped, and a list that is no longer the one shown is refused (`changed`), so the person is asked
+ * again. None is ever added.
+ */
+export interface MoveEndPreviousOffer {
+  token: string;
+  shells: { cwd: string }[];
+}
+
+export interface MoveEndPreviousRequest {
+  token?: string;
+}
+
+/** What the confirm ended and skipped, and what is left there. */
+export interface MoveEndPreviousResponse {
+  ended: number;
+  skipped: number;
+  previous: MovePrevious | null;
+}
 
 /**
  * A shell pane the waiting move sent Ctrl+C to (POST /api/runtime/move/stop) whose command still runs;
@@ -118,4 +200,21 @@ export interface MoveStopAllRequest {
 /** POST /api/runtime/move: the plan's revision as shown. Busy panes make it wait; DELETE cancels a wait. */
 export interface MoveStartRequest {
   revision: string;
+}
+
+/** GET what the one-time move suggestion needs beyond the plan, POST its answer (apps/web/src/components/MoveSuggestion.tsx) */
+export const MOVE_SUGGESTION_PATH = "/api/runtime/move-suggestion";
+
+/**
+ * `answered`: a device of this PC answered the suggestion (a marker in the state folder, never taken back). `tried`: this
+ * PC's server kept a journal of a move, set aside or not; a move cancelled or failed before its journal does not count.
+ */
+export interface MoveSuggestionFacts {
+  answered: boolean;
+  tried: boolean;
+}
+
+/** POST's answer: the marker is there */
+export interface MoveSuggestionAnswered {
+  answered: true;
 }

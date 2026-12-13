@@ -8,10 +8,11 @@
 
 import type { CoreChange } from "../../../packages/hc/core-model.ts";
 import { type LayoutNode, OVIS_LAYOUT_DOC } from "../../../packages/hc/layout-doc.ts";
-import { buildSnapshot, coreHost, type FirstTurn, type HcTerminal, isRecord, keptLayout, LAYOUT_DOC } from "../../../packages/hc/snapshot.ts";
+import { isRecord } from "../../../packages/hc/record.ts";
+import { buildSnapshot, coreHost, type FirstTurn, type HcTerminal, keptLayout, LAYOUT_DOC } from "../../../packages/hc/snapshot.ts";
 import { nestHelpers, sidebarAgents } from "../../../packages/protocol/agent-roster.ts";
 import { type AgentGroup, groupAgentRows, knownStatus, type KnownStatus, rollupStatus } from "../../../packages/protocol/attention.ts";
-import type { AgentStatus, PaneLayoutSnapshot } from "../../../packages/protocol/herdr-api.generated.ts";
+import type { AgentStatus, PaneLayoutSnapshot } from "../../../packages/protocol/runtime-api.ts";
 import { folderName } from "../../../packages/protocol/pane-title.ts";
 import { worktreeGroups } from "../../../packages/protocol/worktree-groups.ts";
 import { branchOf } from "./git-head.ts";
@@ -116,7 +117,8 @@ function buildAgents(snapshot: ReturnType<typeof buildSnapshot>, panes: Readonly
     ...snapshot,
     panes: snapshot.panes.map((pane) => {
       const summary = panes.get(pane.pane_id);
-      return summary ? { ...pane, agent_status: summary.status, agent: summary.agent ?? undefined } : pane;
+      // null, as herdr's PaneInfo writes an unknown agent (packages/protocol/runtime-api.ts is held to it); sidebarAgents reads both as none
+      return summary ? { ...pane, agent_status: summary.status, agent: summary.agent ?? null } : pane;
     }),
   };
   const rows = nestHelpers(sidebarAgents(shown)).flatMap((entry) => {

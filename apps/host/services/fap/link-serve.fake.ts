@@ -23,8 +23,9 @@ if (record !== undefined) appendFileSync(record, `${JSON.stringify({ start: star
 const lingers = mode === "linger" || mode === "stall_linger";
 if (lingers) process.on("SIGTERM", () => undefined);
 
-const OPS = ["thread_create", "thread_list", "thread_send"];
-const ENV_GIVEN = new Set(["thread_create", "thread_send"]);
+const DEFAULT_OPS = ["thread_create", "thread_list", "thread_send"];
+const OPS = process.env["FAKE_OPS"] ? (JSON.parse(process.env["FAKE_OPS"]) as string[]) : DEFAULT_OPS;
+const ENV_GIVEN = new Set(["thread_create", "thread_send", "harnesses", "models"]);
 const FRAME_KEYS: Record<string, readonly string[]> = {
   hello: ["versions"], call: ["op", "params", "env_given", "env", "selector"], close: [],
   subscribe: ["thread", "from_seq", "from_turn", "replay", "until_idle", "vocabulary", "all_scope", "selector"],
@@ -99,6 +100,11 @@ function serve(line: string): boolean {
       else if (threadOp && params["selector"] === undefined) refuse(id, "selector", "missing_field");
       else if (!threadOp && params["selector"] !== undefined) refuse(id, "selector", "unknown_field");
       else if (op === "thread_list") reply(id, { kind: "ok", threads: [{ thread: "00000000-0000-7000-8000-0000000000c1", name: "codex-c1" }], start: starts });
+      else if (op === "thread_read") reply(id, { kind: "ok", thread: { thread: args["thread"] ?? "00000000-0000-7000-8000-0000000000c1", name: "codex-c1" }, start: starts });
+      else if (op === "harnesses") reply(id, { kind: "ok", harnesses: [{ id: "codex" }], start: starts });
+      else if (op === "models") reply(id, { kind: "ok", models: [{ id: "gpt-5" }], start: starts });
+      else if (op === "sessions") reply(id, { kind: "ok", sessions: [], start: starts });
+      else if (op === "thread_config_get") reply(id, { kind: "ok", config: {}, start: starts });
       else if (op === "thread_create") reply(id, { kind: "ok", thread: { thread: "00000000-0000-7000-8000-0000000000c2", name: "codex-c2", status: "running" }, prompt: { turn_id: "t0001", delivery: "new_turn" } });
       else if (op === "thread_send" && args["thread"] === "says-not-sent") reply(id, { kind: "error", error: { code: "device_unavailable", message: "a host's own answer", details: { reason: "not_sent" } } });
       else if (op === "thread_send") reply(id, { kind: "ok", thread: args["thread"] ?? null, turn_id: "t0002", status: "queued" });

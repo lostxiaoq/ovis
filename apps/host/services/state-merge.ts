@@ -10,7 +10,7 @@
  * closed, empty one marked incomplete: its missing devices are never read as revoked.
  *
  * Push subscriptions go to the dir in use only, each taken over once, with the key pair it was made
- * for (push.ts PUSH_EXTRA_KEYS).
+ * for (push-payload.ts PUSH_EXTRA_KEYS).
  */
 import { createHash } from "node:crypto";
 import { lstatSync, copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
@@ -20,7 +20,7 @@ import type { RowOrigin } from "../account/admission-order.ts";
 import { OWED_STRIPS_FILE, owesStrip, readOwedStrips, VOUCHED, withoutMembership, type OwedStrip } from "./access/devices.ts";
 import { readDeviceRegistry, type DeviceRegistry, type StoredDevice } from "./access/device-registry.ts";
 import { preparePrivateState, publishPrivateState, writePrivateState } from "../platform/private-state.ts";
-import { normalizeEndpoint, PUSH_EXTRA_KEYS } from "./notify/push.ts";
+import { normalizeEndpoint, PUSH_EXTRA_KEYS } from "./notify/push-payload.ts";
 import { readStateId, STATE_ID_FILE, writeStateId } from "./preferences.ts";
 import { readStateDocument, writeStateDocument } from "../platform/state-document.ts";
 import { stateDirNames } from "../platform/update-state.ts";
@@ -68,7 +68,7 @@ interface MergeRecord {
   /** The relay identity those credentials were witnessed under: a later reset or a foreign sibling does not unwitness them. */
   legacy_identity?: string;
   preferences: Record<string, PreferencesSnapshot>;
-  preferences_target?: PreferencesSnapshot;
+  preferences_target?: PreferencesSnapshot | undefined;
   push: Record<string, string[]>;
   /** whether the merged registry had a closed gate: with both registries gone, the install is still not a fresh one */
   gated?: boolean;
@@ -80,7 +80,7 @@ interface MergeRecord {
    * revoked there since stays revoked, whatever bytes that left. A dir whose prepared file is still
    * there, or that was never written, did not get it, and keeps the base it was merged against.
    */
-  pending?: { ids: string[]; sides: Record<string, { same: boolean; temp: string | null; base: string[] | null }> };
+  pending?: { ids: string[]; sides: Record<string, { same: boolean; temp: string | null; base: string[] | null }> } | undefined;
 }
 
 const text = (value: unknown): string => JSON.stringify(value);
@@ -105,7 +105,7 @@ export interface MergeRules {
   readonly holdImports?: boolean;
   readonly dropConflictingKeys?: boolean;
   readonly onDropped?: (device: StoredDevice) => void;
-  readonly sharedLegacyIdentity?: string;
+  readonly sharedLegacyIdentity?: string | undefined;
   readonly moved?: (row: StoredDevice) => StoredDevice;
 }
 
@@ -392,11 +392,9 @@ function mergeDevices(active: string, sibling: string, base: MergeRecord | null,
       if (copy.token_hash !== device.token_hash) other.untrusted_created_at = copy.created_at;
       else if (copy.untrusted_created_at === undefined) delete other.untrusted_created_at;
       else other.untrusted_created_at = copy.untrusted_created_at;
-      if (copy.token_hash === device.token_hash && copy.off_pair_binding !== undefined) other.off_pair_binding = copy.off_pair_binding;
-      else delete other.off_pair_binding;
     }
     if (!rules.dropConflictingKeys && mineToo) {
-      if (Object.hasOwn(copy, "held")) other.held = copy.held;
+      if (Object.hasOwn(copy, "held")) other.held = copy.held!;
       else delete other.held;
     }
     return other;

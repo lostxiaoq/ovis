@@ -1,20 +1,29 @@
+import { agentSessionKey, OVIS_CODEX_SOURCE, sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { withoutTrailingBreaks } from "../../../packages/protocol/launch-rules.ts";
 import { stripVTControlCharacters } from "node:util";
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 import { displayWidth, secretPrompt } from "../../../packages/protocol/secret-prompt.ts";
 import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, FALLBACK_ENTER_WITHHELD_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, NO_AGENT_MESSAGE, submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
-import { agentPrompt, HerdrError, paneGet, paneProcessInfo, paneRead, paneScrollInfo, paneSendKeys, paneSendText, type ProcessInfo, faultOf, type HerdrFailureView } from "../herdr/client.ts";
+import { HerdrError, paneGet, paneProcessInfo, paneRead, paneScrollInfo, type ProcessInfo, faultOf, type HerdrFailureView } from "../herdr/client.ts";
+import { ovisWriter, type Writer, admitted, inputController } from "../terminal/input-ledger.ts";
 import { mirrorInput } from "../terminal/mirror-input.ts";
+import { closeMention } from "../agents/common/command-driver.ts";
+import { agentDriver } from "../agents/agent-driver.ts";
+import { codexSelectionCurrent } from "../agents/codex/codex-send.ts";
 import { resolveAgent, typingRoots } from "../agents/common/pane-context.ts";
 import { paneAgentOf } from "../panes/pane-agent.ts";
-import { claudeProcesses, paneProcessRoots } from "../panes/conversation.ts";
+import { claudeProcesses } from "../panes/transcript-claude.ts";
+import { paneProcessRoots } from "../panes/transcript-paths.ts";
 import { claudeRestoredPaste } from "../agents/claude/claude-store.ts";
 import type { CommandSend } from "../panes/outcome.ts";
-import { commandDataRoute, sendCodexTextAsData, sendCommandAsData } from "../panes/command-data-send.ts";
+import { commandDataRoute, sendCommandAsData } from "../panes/command-data-send.ts";
 import { processStartedAt } from "../platform/process-start.ts";
 import { isOmpProcess, ompLoadsIntegration } from "../agents/omp/omp.ts";
-import { processEnviron } from "../agents/omo/omo.ts";
-import { bindCommandProcess, CLAUDE_CLEAR_INPUT_KEYS, claudeBoxRows, claudeClearableDraft, claudeInputBoxContent, claudeInputDraft, foldedPlaceholder, claudeInputEmpty, claudeRestoredDraft, claudeRewindOpen, claudeSendAnywayBox, codexQuestionsCollapsed, heldCandidate, historyEndShowsLive, lastChatSubmitted, hermesInputDraft, noteCommandEvidence, noteSubmitted, parseInteractivePrompt, prepareCommandSend, viewportShowsLive } from "../panes/prompt.ts";
+import { processEnviron } from "../platform/process-env.ts";
+import { CLAUDE_CLEAR_INPUT_KEYS, claudeBoxRows, claudeClearableDraft, claudeInputBoxContent, claudeInputDraft, foldedPlaceholder, claudeInputEmpty, claudeRestoredDraft, claudeRewindOpen, claudeSendAnywayBox, historyEndShowsLive, viewportShowsLive } from "../agents/claude/claude-input.ts";
+import { hermesInputDraft } from "../agents/hermes/hermes-input.ts";
+import { bindCommandProcess, heldCandidate, lastChatSubmitted, noteCommandEvidence, noteSubmitted, prepareCommandSend } from "../panes/command-sends.ts";
+import { codexQuestionsCollapsed, parseInteractivePrompt } from "../panes/prompt-read.ts";
 import { agentPickerWaits, registry, SCREEN_READ_AGENTS } from "../dialogs/registry.ts";
 import { withoutEchoedDevinDraft } from "../dialogs/fallback.ts";
 import { codexOwnScreenOpen, CODEX_OWN_SCREEN_MESSAGE } from "../dialogs/codex.ts";
@@ -54,29 +63,6 @@ const RESTORED_CLEAR_SETTLE_MS = 300;
 const RESTORED_CLEAR_RESERVE_MS = 2_000;
 
 /**
- * A message whose last word is an `@file` mention leaves the agent's file suggestions open over
- * it, and the Enter after the paste takes the suggestion instead of sending: the message stays in
- * the input box (Claude Code 2.1.295, #404). A space after the mention closes them first; a
- * payload already in bracketed-paste markers gets it inside them.
- */
-export const closeMention = (text: string): string => {
-  const open = text.startsWith("\u001b[200~") ? "\u001b[200~" : "";
-  const close = open && text.endsWith("\u001b[201~") ? "\u001b[201~" : "";
-  const body = text.slice(open.length, text.length - close.length);
-  return /(?:^|\s)@\S+$/.test(body) ? `${open}${body} ${close}` : text;
-};
-
-/**
- * Whether a chat message may go to Codex as data (its server's turn/start or turn/steer) rather than typed: sent as it
- * was written (`sent`, after the agent's own shaping), and nothing the TUI reads itself: a shell command, a slash
- * command, a mention, a $skill, or a path (a pasted picture, which the TUI attaches), also one named by a picture's
- * file name alone, quoted or relative.
- */
-export const codexTakesAsData = (text: string, sent: string): boolean =>
-  sent === text && closeMention(sent) === text && !/(?:^|\s)[!/@$]\S*/u.test(text)
-  && !/\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|svg)(?![\p{L}\p{N}_])/iu.test(text);
-
-/**
  * The longest line the terminal's input line types raw; a longer one goes to the pane's agent as its prompt.
  * Typed raw, a line reaches the program in pty-sized reads, and Claude Code took each full one for a paste of
  * its own and dropped it before the Enter came: only the tail was sent (#1174). Lines of about 400 characters
@@ -90,7 +76,7 @@ export const refusedFirstWrite = (error: unknown): boolean => error instanceof H
   && (error.code === "agent_not_found" || submitNotTyped(error.code));
 
 export const modelSwitchText = (agent: string | null, text: string): string =>
-  agent === "omp" && text.trim() === "/model" ? "/switch" : text;
+  agentDriver(agent).rewriteCommand?.(text) ?? text;
 
 /**
  * Claude Code reads `\` + Enter as a new line, so the Enter after a message whose last character is a
@@ -101,7 +87,7 @@ export const modelSwitchText = (agent: string | null, text: string): string =>
  * A chat or queued message gets it; the terminal's input line types `\` + Enter as the keyboard does.
  */
 export const closeBackslash = (agent: string | null, text: string): string =>
-  agent === "claude" || agent === "pi" ? text.replace(/\\(\u001b\[201~)?$/, "\\ $1") : text;
+  agentDriver(agent).backslashContinuesLine ? text.replace(/\\(\u001b\[201~)?$/, "\\ $1") : text;
 
 /** How long after its process starts an omp that has not reported is waited for: from cold it takes up to about 20 s. */
 export const OMP_STARTUP_MS = 30_000;
@@ -193,7 +179,8 @@ async function paneRootsAs(pane: HerdrPane | undefined, kind: string): Promise<A
 
 export const pendingIdentity = (pane: HerdrPane): PendingIdentity => ({
   agent: resolveAgent(pane).agent, terminalId: pane.terminal_id,
-  session: pane.agent_session ? `${pane.agent_session.kind}:${pane.agent_session.source}:${pane.agent_session.value}` : null,
+  session: agentSessionKey(pane.agent_session),
+  codexSelection: pane.agent_session?.source === OVIS_CODEX_SOURCE ? pane.agent_session.selection : undefined,
 });
 
 export const pendingText = (text: string): string => {
@@ -406,9 +393,10 @@ export const CLAUDE_DIALOG_WAIT_MS = 10 * 60_000;
  * that send, and the composer gets it back only from its next prompt read, seconds after the drain.
  * `authorize` throws once the sender may no longer send: it is asked before each Esc, and again
  * right before herdr is written to. A send with less than RESTORED_CLEAR_RESERVE_MS left before its
- * `deadline` clears nothing: it would erase the copy, then time out without sending.
+ * `deadline` clears nothing: it would erase the copy, then time out without sending. The Esc presses are `writer`'s, the
+ * send's own (a queued message's pending writer, a composer send's connection).
  */
-export async function freeClaudeBox(paneId: string, working: boolean, authorize: () => void, deadline: number, automatic = false, sent = lastChatSubmitted(paneId)): Promise<void> {
+export async function freeClaudeBox(writer: Writer, paneId: string, working: boolean, authorize: () => void, deadline: number, automatic = false, sent = lastChatSubmitted(paneId)): Promise<void> {
   let refused: unknown;
   const allowed = (): boolean => { try { authorize(); return true; } catch (error) { refused = error; return false; } };
   const refusal = (error: unknown): never => { throw refused ?? error; };
@@ -427,11 +415,11 @@ export async function freeClaudeBox(paneId: string, working: boolean, authorize:
   // the read proved the box holds the copy: a lone Esc on an EMPTY box would open Claude's
   // rewind dialog instead
   authorize();
-  await paneSendKeys(paneId, ["esc"], undefined, allowed).catch(refusal);
+  await inputController.sendKeys(writer, paneId, ["esc"], { guard: allowed }).catch(refusal);
   // fixed wait: Claude Code takes the second Esc only after a gap
   await Bun.sleep(RESTORED_CLEAR_GAP_MS);
   authorize();
-  await paneSendKeys(paneId, ["esc"], undefined, allowed).catch(refusal);
+  await inputController.sendKeys(writer, paneId, ["esc"], { guard: allowed }).catch(refusal);
   // fixed wait: the box redraws after the two Esc presses before it reads empty
   await Bun.sleep(RESTORED_CLEAR_SETTLE_MS);
   if (claudeInputDraft(...await claudeBoxReads(paneId))) throw new HerdrError("input_draft", CLAUDE_INPUT_DRAFT_MESSAGE);
@@ -456,7 +444,19 @@ function maskedPromptAtAnyWidth(screen: string): boolean {
   return [Infinity, ...(above > 0 ? [above, above + 1] : [])].some((columns) => secretPrompt(screen, columns) !== null);
 }
 
-export function createSubmitText({ options, lastTyped, attachments, terminalAttach, SUBMIT_DEADLINE_MS, TYPED_SETTLE_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS, SUBMIT_DELAY_MS }: {
+interface Submission {
+  clearDraft?: string | undefined;
+  confirmation?: { draft: string | null; identity: PendingIdentity; box?: string | null } | undefined;
+  sendAnyway?: boolean;
+  agentOnly?: boolean;
+  sendNow?: boolean;
+  afterWriteFailure?: (() => void) | undefined;
+  writer?: Writer;
+  expectedTarget?: string | undefined;
+}
+
+export function createSubmitText({ currentLifetime, options, lastTyped, attachments, terminalAttach, SUBMIT_DEADLINE_MS, TYPED_SETTLE_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS, SUBMIT_DELAY_MS }: {
+  currentLifetime?: () => string | undefined;
   options: { submitDeadlineMs?: number; submitDelayMs?: number; ompReportPollMs?: number; ompStartupMs?: number; openCodeStateDir?: string };
   lastTyped: Map<string, number>;
   attachments: ReadonlyMap<string, { cols: number }>;
@@ -495,10 +495,19 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
    * the box still shows what they saw or reads empty. Never typed instead of agent.prompt.
    * Answers with the end of the turn the message became, where a Codex's own server took it as one (ServedTurn).
    */
-  async function submitText(paneId: string, text: string, payload: string, arrivedAt: number, fromTerminal = false, authorize: () => void = () => {},
-    clearDraft?: string, confirmation?: { draft: string | null; identity: PendingIdentity; box?: string | null }, sendAnyway = false, agentOnly = false,
-    sendNow = false, afterWriteFailure?: () => void): Promise<{ readonly over: Promise<boolean> } | void> {
+  async function submitText(paneId: string, text: string, payload: string, arrivedAt: number,
+    fromTerminal = false, authorize: () => void = () => {}, submission: Submission = {},
+  ): Promise<{ readonly over: Promise<boolean> } | void> {
+    const { clearDraft, confirmation, sendAnyway = false, agentOnly = false, sendNow = false,
+      afterWriteFailure, writer = ovisWriter("composer"), expectedTarget } = submission;
     ({ text, payload } = submitFraming(text, payload, fromTerminal));
+    const requireTarget = (pane: HerdrPane | undefined) => {
+      if (expectedTarget !== undefined && (!pane || sessionBinding(pane, currentLifetime?.()) !== expectedTarget || !codexSelectionCurrent(pane))) {
+        throw new HerdrError("pending_target_changed", "The pane changed. Check the agent session before sending.");
+      }
+    };
+    const unsupported = () => new HerdrError("session_target_unsupported", "This operation cannot address the selected conversation. Nothing was sent.");
+    if (expectedTarget !== undefined && (!agentOnly || fromTerminal || sendAnyway || clearDraft !== undefined)) throw unsupported();
     let clearedDraft = false;
     let writeStarted = false;
     let sentText = text;
@@ -557,7 +566,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         },
         sendEnter: async () => {
           inTime();
-          await paneSendKeys(paneId, ["Enter"], undefined, mayType);
+          await inputController.sendKeys(writer, paneId, ["Enter"], { guard: mayType });
         },
       });
     };
@@ -565,7 +574,10 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
     // fixed wait: herdr holds a lone ESC typed through the attach pty and says nothing when it lets go
     if (typed < TYPED_SETTLE_MS) await Bun.sleep(TYPED_SETTLE_MS - typed);
     lastTyped.delete(paneId);
-    inTime();
+    // every look at the agent's box, screen and session the message's bytes rest on, and the bytes, under one admission
+    // at the pane's write gate taken before the first look: a typing lease's holder can then change none of them in
+    // between (apps/host/terminal/input-ledger.ts)
+    return await admitted(paneId, writer, () => { inTime(); return undefined; }, async () => {
     try {
       if (!fromTerminal) {
         let pane = await paneGet(paneId).catch((error: unknown) => {
@@ -573,6 +585,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
           throw error;
         });
         inTime();
+        requireTarget(pane);
         const identity = pane ? pendingIdentity(pane) : null;
         const sameClaude = (current: PendingIdentity | null): boolean => current?.agent === "claude"
           && confirmation !== undefined && confirmation.draft === clearDraft
@@ -606,7 +619,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         if (claude && !sendAnyway) {
           if (clearDraft === undefined) {
             try {
-              await freeClaudeBox(paneId, pane?.agent_status === "working", authorize, arrivedAt + (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS));
+              await freeClaudeBox(writer, paneId, pane?.agent_status === "working", authorize, arrivedAt + (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS), expectedTarget !== undefined);
             } catch (error) {
               if (error instanceof InputDraftError) throw new InputDraftError(error.draft, identity ?? undefined, error.box, error.message);
               throw error;
@@ -653,7 +666,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
               try { inTime(reserve); clearedDraft = true; return true; } catch { return false; }
             };
             try {
-              await paneSendKeys(paneId, CLAUDE_CLEAR_INPUT_KEYS, undefined, allowed);
+              await inputController.sendKeys(writer, paneId, CLAUDE_CLEAR_INPUT_KEYS, { guard: allowed });
             } catch (error) {
               if (error instanceof HerdrError && error.code === "cancelled") inTime(reserve);
               throw error;
@@ -701,8 +714,12 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
           inTime();
         }
         if (pane) command = prepareCommandSend(pane, text, beforeScreen);
-        // an older app's bare /resume (prompt.ts olderAppResume): answered as pane-only, nothing typed
-        if (command?.withheld) { noteSubmitted(paneId, text, recorded(command)); return; }
+        // an older app's bare /resume (command-sends.ts olderAppResume): answered as pane-only, nothing typed
+        if (command?.withheld) {
+          if (expectedTarget !== undefined) throw unsupported();
+          noteSubmitted(paneId, text, recorded(command));
+          return;
+        }
         const snapshotTop = pane?.scroll?.max_offset_from_bottom;
         if (command && beforeScreen !== undefined && snapshotTop !== undefined) {
           void paneScrollInfo(paneId).then((scroll) => {
@@ -714,17 +731,21 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         inTime();
         const route = pane && command ? commandDataRoute(command, text) : null;
         if (pane && command && route) {
+          if (expectedTarget !== undefined && !agentDriver(route.agent).commands?.sessionBound) throw unsupported();
           const sending = command;
           const sendingTo = pane;
-          // asked as the request's bytes leave, as herdr asks at its write: a revoked sender or a spent deadline sends nothing
+          // asked as the request's bytes leave, as herdr asks at its write: a revoked sender or a spent deadline sends
+          // nothing, and one that goes is told to the input ledger then
           const mayWrite = (): boolean => {
-            try { inTime(); } catch (error) { refused = error; return false; }
-            if (!mayType()) return false;
+            try { inTime(); requireTarget(sendingTo); } catch (error) { refused = error; return false; }
+            if (!mayType() || !inputController.liveRequest(paneId, writer)) return false;
             bindCommandProcess(paneId, sending, seen, sendingTo);
             return true;
           };
+          if (expectedTarget !== undefined) requireTarget(await paneGet(paneId));
           const viaData = await sendCommandAsData(pane, route, mayWrite, options.openCodeStateDir);
           if (viaData) {
+            sending.path = "live";
             noteSubmitted(paneId, text, recorded(command), viaData.at);
             // evidence counts only after the send it belongs to (outcome.ts)
             if (viaData.ran) noteCommandEvidence(paneId, command.id, { kind: "native", at: Math.max(Date.now(), viaData.at + 1) });
@@ -769,7 +790,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
           const allowed = (): boolean => {
             try { inTime(); return true; } catch (error) { refused = error; return false; }
           };
-          const io = herdrSkillAttachIo(paneId);
+          const io = herdrSkillAttachIo(paneId, writer);
           const writes: SkillAttachIo = {
             ...io,
             sendText: (piece, guard) => io.sendText(piece, () => guard() && (typed = true)),
@@ -784,7 +805,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
             await revalidate();
             if (!allowed()) throw new HerdrError("cancelled", "The message's sender may no longer type into this pane");
             const sentAt = Date.now();
-            await paneSendKeys(paneId, ["Enter"], undefined, allowed);
+            await inputController.sendKeys(writer, paneId, ["Enter"], { guard: allowed });
             const final = recorded(skillsNotAttached(command, missed));
             noteSubmitted(paneId, text, final, sentAt);
             watch?.commit(final, prompt, attached);
@@ -800,10 +821,14 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         // a Codex on the server Ovis started for it takes plain text as a turn of its thread, at rest: nothing joins what
         // is typed in its own box, and none of its own screens takes it. Into a turn that thread runs, a message sent at
         // once is typed as before: it is the user's own send
-        if (pane && agent === "codex" && !command && clearDraft === undefined && !sendAnyway && codexTakesAsData(text, sent)) {
-          const viaData = await sendCodexTextAsData(pane, text, () => {
-            try { inTime(); } catch (error) { refused = error; return false; }
-            return mayType();
+        const nativeText = agentDriver(agent).text;
+        if (pane && !command && clearDraft === undefined && !sendAnyway && nativeText?.accepts(text, sent)) {
+          if (expectedTarget !== undefined) requireTarget(await paneGet(paneId));
+          if (expectedTarget !== undefined && !nativeText.sessionBound) throw unsupported();
+          const selected = pane;
+          const viaData = await nativeText.send(pane, text, () => {
+            try { inTime(); requireTarget(selected); } catch (error) { refused = error; return false; }
+            return mayType() && inputController.liveRequest(paneId, writer);
           });
           if (viaData?.turn === "started") {
             noteSubmitted(paneId, text, recorded(command), viaData.at);
@@ -839,8 +864,13 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         const watch = pane ? startOpenCodeWatch(pane, command, options.openCodeStateDir) : null;
         try {
           inTime();
+          if (expectedTarget !== undefined) {
+            requireTarget(await paneGet(paneId));
+            // agent.prompt only takes a pane. It cannot reject a new occupant at the point of acceptance.
+            throw unsupported();
+          }
           const sentAt = Date.now();
-          const delivery = agentPrompt(paneId, closeMention(sent), undefined, mayType).catch(firstWriteFailure);
+          const delivery = inputController.promptAgent(writer, paneId, closeMention(sent), mayType).catch(firstWriteFailure);
           bindCommandProcess(paneId, command, seen, pane);
           await delivery;
           // herdr's prompt already sent the Enter that queues a working Grok's follow-up. A failure
@@ -867,7 +897,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         try {
           inTime();
           const sentAt = Date.now();
-          await agentPrompt(paneId, closeMention(sentText), undefined, mayType).catch(firstWriteFailure);
+          await inputController.promptAgent(writer, paneId, closeMention(sentText), mayType).catch(firstWriteFailure);
           noteSubmitted(paneId, sentText, recorded(command), sentAt);
           return;
         } catch (error) {
@@ -879,7 +909,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
       const shaped = await mirrorInput(closeMention(payload), async () => await terminalAttach() ? null : await paneAgentOf(paneId));
       const beforePaste = pickerAgent !== undefined && pickerAgent !== "codex" ? await freeAgentPicker(paneId, pickerAgent) : undefined;
       inTime();
-      await paneSendText(paneId, shaped, undefined, mayType).catch(firstWriteFailure);
+      await inputController.sendText(writer, paneId, shaped, { guard: mayType }).catch(firstWriteFailure);
       // fixed wait: a TUI busy with the paste takes an Enter in the same chunk for a newline (SUBMIT_DELAY_MS)
       await Bun.sleep(options.submitDelayMs ?? SUBMIT_DELAY_MS);
       if (pickerAgent !== undefined) {
@@ -899,7 +929,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
       }
       authorize();
       const sentAt = Date.now();
-      await paneSendKeys(paneId, ["Enter"], undefined, mayType).catch(refusal);
+      await inputController.sendKeys(writer, paneId, ["Enter"], { guard: mayType }).catch(refusal);
       if (!fromTerminal) await confirmGrokQueue(closeMention(sentText));
       noteSubmitted(paneId, sentText, recorded(command), sentAt);
     } catch (error) {
@@ -909,6 +939,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
       }
       throw error;
     }
+    });
   }
   return submitText;
 }

@@ -7,7 +7,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { checkWithActionlintFixture } from "./check-actionlint-fixture.ts";
-import { CI_NODE_MAJOR, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, DESK_WAIT_MS, HOST_LIMITS, MAX_LOCK_PORT, MAX_RUNS_LIMIT, acquire, acquireWaiting, takeTicket, ticketDesk, ticketPorts, applyHostLimits, checkoutIdentity, describeGroup, describeHolders, endGroup, holdFile, isolate, isolateParent, lock, lockPort, maxRuns, needsLock, plan, processStart, slotPort, sanitizeCommand, slotsDir, takeoverLock, stopSessions, teardown, waitSeconds, warnNodeVersionMismatch } from "./check.ts";
+import { withBuiltClient, CI_NODE_MAJOR, TEMP_FREE_FILES_MIN, tempFolders, tempShortage, DESK_WAIT_MS, HOST_LIMITS, MAX_LOCK_PORT, MAX_RUNS_LIMIT, acquire, acquireWaiting, takeTicket, ticketDesk, ticketPorts, applyHostLimits, checkoutIdentity, describeGroup, describeHolders, endGroup, holdFile, isolate, isolateParent, lock, lockPort, maxRuns, needsLock, plan, processStart, slotPort, slotsDir, takeoverLock, stopSessions, teardown, waitSeconds, warnNodeVersionMismatch } from "./check.ts";
+import { sanitizeCommand } from "./check-command.ts";
 
 const made: string[] = [];
 afterEach(() => { for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true }); });
@@ -2145,4 +2146,13 @@ describe("check CLI", () => {
     expect(report.errors).toEqual(["typecheck exited with code 2"]);
     expect(readFileSync(join(cwd, "node_modules", "pc-row-rule"), "utf8"), "a check run asks typecheck for the PC row rule").toBe("1");
   }, 60_000);
+});
+
+describe("withBuiltClient", () => {
+  it("hands the commands and lanes after this run's build its dist/ through a variable the browser scripts alone read, never OVIS_ASSETS", () => {
+    expect(withBuiltClient({ PATH: "/bin" }, "/repo")).toEqual({ PATH: "/bin", OVIS_TEST_CLIENT_DIR: "/repo/dist" });
+    // a server a command runs as an install of its own still reads the OVIS_ASSETS it was given, or none
+    expect(withBuiltClient({ OVIS_ASSETS: "/srv/ovis" }, "/repo")).toEqual({ OVIS_ASSETS: "/srv/ovis", OVIS_TEST_CLIENT_DIR: "/repo/dist" });
+    expect(withBuiltClient({ OVIS_TEST_CLIENT_DIR: "/given/dist" }, "/repo")).toEqual({ OVIS_TEST_CLIENT_DIR: "/given/dist" });
+  });
 });

@@ -185,7 +185,7 @@ export const workspaceOrderEdit = (workspaceId: string, listed: readonly string[
 /** A new tab of a workspace: the workspace's id and name as shown, the tab's new id, and the worktree label its terminals carry. */
 export interface NewTab { space: string; tab: string; workspaceName: string; worktree: Record<string, string> }
 /** Where a new shell goes: a new workspace with its new ids, a new tab of a workspace, or a tab of its own in Other terminals; `name` as asked. */
-export type ShellPlace = ({ kind: "workspace"; space: string; tab: string } | ({ kind: "tab" } & NewTab) | { kind: "other" }) & { name?: string };
+export type ShellPlace = ({ kind: "workspace"; space: string; tab: string } | ({ kind: "tab" } & NewTab) | { kind: "other" }) & { name?: string | undefined };
 
 /**
  * The labels a new workspace's or tab's shell starts with, as the Herdr app labels its own: a new
@@ -271,7 +271,7 @@ export interface LayoutView { shown: SessionSnapshot; own: boolean }
 /** How a caller reads the core into a snapshot. */
 export interface ReadOptions {
   firstTurn?: FirstTurn;
-  sessionOf?: SessionOf;
+  sessionOf?: SessionOf | undefined;
   host: CoreHost;
   /** finished terminals too (`terminal.list` with `all`), each through `shown` before the snapshot groups it */
   all?: boolean;
@@ -328,13 +328,13 @@ export interface LayoutStoreOptions {
   /** a live terminal's record, refused for one finished or gone */
   terminal: (address: string) => Promise<HcTerminal>;
   /** what every shell the store starts runs in, over the core's own and under a call's `env`; unset, the core's own */
-  terminalEnv?: () => Promise<Record<string, string>>;
+  terminalEnv?: (() => Promise<Record<string, string>>) | undefined;
   /** where a split or a new tab starts in place of the folder it would use; unset, that folder */
   startFolder?: (folder: string | undefined) => string | undefined;
 }
 
 /** How a new shell starts: in `cwd`, with `env` over the store's, carrying `labels` besides its place. */
-export interface NewShell { cwd?: string; env?: Record<string, string>; labels?: Record<string, string> }
+export interface NewShell { cwd?: string | undefined; env?: Record<string, string> | undefined; labels?: Record<string, string> }
 
 type EndResult = { terminal: string; step: "removed" } | { terminal: string; step: "kill" | "rm"; error: unknown };
 
@@ -384,7 +384,7 @@ export class LayoutStore {
   }
 
   /** A shell hc keeps (a lost program comes back as a shell), labeled `labels`: its terminal's address, as hc answered the start. */
-  private async runShell(labels: Record<string, string>, { cwd, env }: { cwd?: string; env?: Record<string, string> } = {}): Promise<string> {
+  private async runShell(labels: Record<string, string>, { cwd, env }: { cwd?: string | undefined; env?: Record<string, string> | undefined } = {}): Promise<string> {
     const given = { ...await this.options.terminalEnv?.(), ...env };
     const used = Object.keys(given).length > 0 ? given : undefined;
     // a terminal a client starts has had nothing finish yet (herdr-app docs/labels.md)
@@ -395,7 +395,7 @@ export class LayoutStore {
    * A shell started (`runShell`), answered as herdr answers a new one: the workspace, tab and pane it shows as in the
    * snapshot right after.
    */
-  async startShell(labels: Record<string, string>, start: { cwd?: string; env?: Record<string, string> } = {}) {
+  async startShell(labels: Record<string, string>, start: { cwd?: string | undefined; env?: Record<string, string> | undefined } = {}) {
     const address = await this.runShell(labels, start);
     const { shown } = await this.options.snapshot();
     const root_pane = shown.panes.find((pane) => pane.pane_id === address);
@@ -426,7 +426,7 @@ export class LayoutStore {
    * the snapshot groups it by those labels (snapshot.ts `groups`). Names live in the app's document,
    * which Ovis never writes: a name given here is a label.
    */
-  async createWorkspace({ name, cwd, env, labels }: NewShell & { name?: string }) {
+  async createWorkspace({ name, cwd, env, labels }: NewShell & { name?: string | undefined }) {
     return this.startShell({ ...newShellLabels({ kind: "workspace", space: this.options.newId(), tab: this.options.newId(), name }), ...labels }, { cwd, env });
   }
 
@@ -444,8 +444,8 @@ export class LayoutStore {
    * at home once that folder is gone, unless `cwd` says. "Other terminals" is no space of the app's:
    * a tab there is a terminal of its own.
    */
-  async createTab(workspaceId: string, { name, cwd, env, labels }: NewShell & { name?: string }) {
-    const { shown } = await this.options.snapshot();
+  async createTab(workspaceId: string, { name, cwd, env, labels }: NewShell & { name?: string | undefined }, readWorkspace = this.options.snapshot) {
+    const { shown } = await readWorkspace();
     const workspace = shown.workspaces.find((candidate) => candidate.workspace_id === workspaceId);
     if (!workspace && workspaceId !== OTHER_WORKSPACE_ID) throw new AdapterError("workspace_not_found", `workspace ${workspaceId} not found`);
     const worked = shown.panes.find((pane) => pane.workspace_id === workspaceId)?.cwd || undefined;

@@ -98,7 +98,7 @@ export interface BoundedRun {
   readonly maxBytes: number;
   readonly graceMs: number;
   /** ends the command through its own handle, and refuses to start one, once aborted */
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /**

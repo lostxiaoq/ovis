@@ -48,7 +48,7 @@ export interface RunEffect {
   readonly name: string | null;
   /** a close: every terminal it ends, as the screen showed them; the caller ends nothing when the core holds others */
   readonly seen?: readonly Seen[];
-  readonly worktree?: WorktreeTarget;
+  readonly worktree?: WorktreeTarget | undefined;
   /** A directional focus or swap: the resolved neighbour at selection time, null at an edge. */
   readonly neighbor?: string | null;
   /** a pane moved to another workspace: that workspace */

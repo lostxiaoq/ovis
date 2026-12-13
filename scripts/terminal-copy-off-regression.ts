@@ -14,6 +14,7 @@ import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 export async function checkTerminalCopyOff(browser: Browser): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "ovis-copy-off-"));
@@ -31,7 +32,7 @@ setInterval(() => {}, 1000);
   let workspace: string | undefined;
   let targetWorkspace: string | undefined;
   try {
-    server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []), herdrConfigPath: configPath });
+    server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []), herdrConfigPath: configPath });
     const origin = `http://127.0.0.1:${server.port}`;
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-copy-off" });
     workspace = created.workspace.workspace_id;
@@ -167,5 +168,6 @@ setInterval(() => {}, 1000);
 }
 
 if (import.meta.main) {
+  await ensureBuiltClient("terminal-copy-off-regression");
   await withLiveBrowser({ tempPrefix: "ovis-copy-off-main-", server: false }, ({ browser }) => checkTerminalCopyOff(browser));
 }

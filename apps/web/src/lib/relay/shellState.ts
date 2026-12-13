@@ -2,7 +2,7 @@ import type { Root } from "react-dom/client";
 import type { HoldState } from "../../../../../packages/protocol/account-devices-api.ts";
 import type { PendingPushStore } from "../push.ts";
 import type { AppPlatform } from "../appShell.ts";
-import type { AccountStore } from "../account/store.ts";
+import type { AccountStore } from "../../../../../packages/account/store.ts";
 import type { EnrollmentState, ShellDeviceStore } from "./device.ts";
 import type { KeptMark } from "./keptStorage.ts";
 import type { openRelayTransport } from "./transport.ts";
@@ -20,10 +20,10 @@ import type { RelayOffer } from "../../../../../packages/mux/relay-offer.ts";
 import type { KnownPc } from "../account/knownPcs.ts";
 import type { MyPc } from "../account/myPcs.ts";
 import type { TelemetryOpenWay } from "../../../../../packages/protocol/telemetry.ts";
-import type { AccountProvider, AccountSession, SignInKey } from "../account/store.ts";
+import type { AccountProvider, AccountSession, SignInKey } from "../../../../../packages/account/store.ts";
 import { inNativeApp, onIos } from "../nativeApp.ts";
 import { serverIdOfPath } from "../shellMode.ts";
-import { RelayAdmissionTimeoutError, RelayNewSessionsRefusedError, RelayRefusedError, RelayUnreachableError, UnsafeRelayDestinationError } from "./channel.ts";
+import { RelayAdmissionTimeoutError, RelayNewSessionsRefusedError, RelayRefusedError, RelayUnreachableError, SecurityOfferChangedError, UnsafeRelayDestinationError } from "./channel.ts";
 import { ServerIdentityChangedError } from "./device.ts";
 import type { TypedCodeFailure } from "./pairCode.ts";
 import type { PendingConsent, RelayDevice } from "./device.ts";
@@ -70,7 +70,9 @@ export type RelayFailure = "pc-offline" | "pc-unresponsive" | "relay-unreachable
   /** the PC keeps this very device out by a block or a freeze there (`list_held_here`, which every app since 0.5.10 reads) */
   | "list-pc-held"
   /** the sign-in a marked pairing stopped for took longer than its code is good for: only a new scan pairs */
-  | "scan-expired";
+  | "scan-expired"
+  /** something on the way changed the security offer (a 4012): the shell draws its own screen for it (offerChangedOf) */
+  | "offer-changed";
 
 export type PcUpdate =
   | { phase: "reading" }
@@ -125,6 +127,11 @@ export type RelayShellState = { readonly accountSignIn?: true } & (
   | { kind: "compare"; name: string | null; digits: string; confirmed: boolean; /** the digits are typed from the PC's screen, never shown here */ typed?: boolean; /** the typed digits were not the PC's: the comparison ended */ wrong?: boolean; challenge?: number; /** a join a PC's own page started for itself: the PC takes the number, nothing is pressed here */ alone?: true; /** the PC itself approves it on its own screen (a first join), named by its system */ approveOn?: PairApprover }
   /** the phone's key for a PC whose identity changed is gone; only a new QR code from the PC pairs it again */
   | { kind: "forgotten"; name: string | null }
+  /**
+   * Something on the way changed the security offer, and the PC's direct carriers did not connect in its place: final,
+   * tried again only by the person (DESIGN 2.3, the guard on 4012). `path`: the relay's way, or the network's
+   */
+  | { kind: "offer-changed"; name: string | null; server_id: string; path: "relay" | "network" }
   /** a link with another key under a PC's id (forgedOffer): refused every time, and no saved key is touched */
   | { kind: "forged"; name: string | null; mismatch: KeyMismatch | null }
   /**
@@ -175,11 +182,18 @@ export function offerOf(device: RelayDevice): RelayOffer {
 }
 
 /** `code`: the attempt carried a pairing code; `paired`: it signed with a key the PC had admitted before. */
-/** The causes a PC names when it keeps out a join both sides approved (server/relay/session.ts KEPT_OUT_CAUSES). */
+/** The causes a PC names when it keeps out a join both sides approved (apps/host/relay/session-policy.ts KEPT_OUT_CAUSES). */
 const KEPT_OUT_CAUSES: Readonly<Record<string, RelayFailure>> = { list_held_here: "list-pc-held" };
+
+/** The screen of a changed security offer for the PC `offer` names, or null for any other failure. */
+export function offerChangedOf(error: unknown, offer: RelayOffer): Extract<RelayShellState, { kind: "offer-changed" }> | null {
+  return error instanceof SecurityOfferChangedError ? { kind: "offer-changed", name: offer.name ?? null, server_id: offer.server_id, path: error.path } : null;
+}
 
 export function failureOf(error: unknown, attempt: { code: boolean; paired: boolean; compared?: boolean; codeless?: boolean; approvalPending?: boolean }): RelayFailure {
   if (error instanceof UnsafeRelayDestinationError) return "bad-offer";
+  // its code is unsupported_transport, but no update on either end helps
+  if (error instanceof SecurityOfferChangedError) return "offer-changed";
   // the relay's own word, whatever the attempt was: the code held or the digits were approved, and the PC's account is past its limits
   if (error instanceof RelayNewSessionsRefusedError) return "new-devices-refused";
   // a link without a code that the PC refused before any digits: no code to blame, and the wire does not say why
@@ -327,7 +341,7 @@ export interface Attempt {
 }
 
 
-export type { SheetJoin } from "../account/store.ts";
+export type { SheetJoin } from "../../../../../packages/account/store.ts";
 /**
  * An address of the control page the hosted app had before 0.5.10 (`#overview`, `#pcs`, `#devices`, `#relay`,
  * `#settings`, with a query, or an older `#relay-dash-*` anchor; `#my-machines` of 0.5.6 to 0.5.9): the page is gone, and such a link or bookmark lands

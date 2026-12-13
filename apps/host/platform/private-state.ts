@@ -76,13 +76,27 @@ export function privateStateRefusal(path: string, platform: NodeJS.Platform = pr
 
 export const privateStateFs = { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync };
 
+/** Writes all of `bytes` to `fd`, however many writes it takes (from `position`, when given); `what` names it in the error. */
+export function writeAll(fd: number, bytes: Uint8Array, what: string, position?: number): void {
+  for (let written = 0; written < bytes.length;) {
+    const count = privateStateFs.writeSync(fd, bytes, written, bytes.length - written, position === undefined ? null : position + written);
+    if (count <= 0) throw new Error(`wrote no bytes to ${what}`);
+    written += count;
+  }
+}
+
 export interface PrivateStateWrite {
   /** false when the parent-directory fsync after the rename failed or was not attempted (Windows) */
   directorySynced: boolean;
 }
 
 export function writePrivateState(path: string, value: unknown, platform: NodeJS.Platform = process.platform, preservePermissions = false): PrivateStateWrite {
-  const temporary = preparePrivateState(path, value, platform, preservePermissions);
+  return writePrivateBytes(path, privateStateBytes(value), platform, preservePermissions);
+}
+
+/** The same durable replacement of `path`, with these exact bytes (a record that keeps a wire format of its own). */
+export function writePrivateBytes(path: string, bytes: Uint8Array, platform: NodeJS.Platform = process.platform, preservePermissions = false): PrivateStateWrite {
+  const temporary = prepareBytes(path, bytes, platform, preservePermissions);
   try { privateStateFs.renameSync(temporary, path); }
   catch (error) {
     // Cleanup failures must not mask the write failure the caller has to see.
@@ -97,12 +111,17 @@ export function publishPrivateState(temporary: string, path: string, platform: N
   return syncDirectory(dirname(path), platform);
 }
 
+const privateStateBytes = (value: unknown): Uint8Array => Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+
 /** The new bytes of `path`, flushed, in a private temporary file beside it; returns that file. */
 export function preparePrivateState(path: string, value: unknown, platform: NodeJS.Platform = process.platform, preservePermissions = false): string {
+  return prepareBytes(path, privateStateBytes(value), platform, preservePermissions);
+}
+
+function prepareBytes(path: string, bytes: Uint8Array, platform: NodeJS.Platform, preservePermissions: boolean): string {
   const fs = privateStateFs;
   const directory = dirname(path);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
   const temporary = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   // Never wider than 0600, and never wider than the file it replaces. The descriptor stays
   // writable whatever the mode: O_CREAT applies it only to later opens. Windows modes carry no
@@ -112,11 +131,7 @@ export function preparePrivateState(path: string, value: unknown, platform: Node
   // "wx": O_CREAT | O_EXCL, so this call never writes into a file it did not create
   let fd: number | null = fs.openSync(temporary, "wx", mode);
   try {
-    for (let written = 0; written < bytes.length;) {
-      const count = fs.writeSync(fd, bytes, written, bytes.length - written);
-      if (count <= 0) throw new Error(`wrote no bytes to ${temporary}`);
-      written += count;
-    }
+    writeAll(fd, bytes, temporary);
     // Restamp has already refused an untrusted destination. Match the original's metadata on the temp file,
     // never by changing the existing file in place.
     if (preservePermissions && existing) {

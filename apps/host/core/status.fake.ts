@@ -6,12 +6,14 @@ import { join } from "node:path";
 
 import type { AgentStatus, HerdrPane, TabInfo } from "../../../packages/protocol/protocol.ts";
 import * as collector from "../herdr-host/collector.ts";
-import * as conversation from "../panes/conversation.ts";
+import * as transcriptClaude from "../panes/transcript-claude.ts";
+import * as transcriptPaths from "../panes/transcript-paths.ts";
 import * as herdr from "../herdr/client.ts";
 import * as service from "../agents/opencode/opencode-service.ts";
 import { PendingInputs } from "../panes/pending-input.ts";
-import type { AlertTiming } from "../services/notify/push.ts";
+import type { AlertTiming } from "../services/notify/push-payload.ts";
 import { connectionData, type Client } from "./connections.ts";
+import { SessionManager } from "./session-manager.ts";
 
 type Handlers = { onStatus: collector.StatusCollectorHandlers["onStatus"]; onBaseline: (panes: readonly unknown[], newer?: ReadonlySet<string>, askedAt?: number, created?: ReadonlyMap<string, AgentStatus>, tabs?: readonly Pick<TabInfo, "tab_id" | "workspace_id" | "label" | "number">[]) => void; onReconciled: NonNullable<collector.StatusCollectorHandlers["onReconciled"]>; onResync: NonNullable<collector.StatusCollectorHandlers["onResync"]>; onPaneEnded: (paneId: string) => void; onPaneClosed: (paneId: string) => void; onPaneMoved: (from: string, to: string, status?: AgentStatus) => void; onHolderLost: () => void; onStructureChange: () => void; herdrLive?: { identity: () => string | null; onChange: (identity: string | null) => void } };
 export let handlers: Handlers;
@@ -67,19 +69,24 @@ export function useStatusFixtures() {
   type Lifecycle = Pick<Parameters<typeof createStatusHub>[0]["options"], "paneVacated" | "hookContextOf" | "observeHookAgent">;
   function hub<Owner = unknown, Lease = unknown>(path = transcript, queued?: PendingInputs<Owner, Lease>, drain?: (paneId: string) => void, herdrIdentity?: () => string | null, alertTiming?: Partial<AlertTiming>, lifecycle?: Lifecycle) {
     let panes: unknown[] = [];
+    let agents: unknown[] = [];
     let gate: Promise<void> | null = null;
     let reading: (() => void) | undefined;
     const lookups: Promise<unknown>[] = [];
     const polls: Promise<void>[] = [];
-    const answer = () => ({ agents: [], layouts: [], panes: structuredClone(panes), protocol: 1, tabs: [], version: "test", workspaces: [] });
+    const answer = () => ({ agents: structuredClone(agents), layouts: [], panes: structuredClone(panes), protocol: 1, tabs: [], version: "test", workspaces: [] });
     stubs.push(
       spyOn(herdr, "sessionSnapshot").mockImplementation(async () => { const read = answer(); reading?.(); if (gate) await gate; return read as never; }),
       spyOn(herdr, "paneGet").mockImplementation(() => { const read = Promise.resolve(structuredClone(panes[0]) as never); lookups.push(read); return read; }),
       spyOn(herdr, "paneProcessInfo").mockResolvedValue(undefined),
+      // what the herdr this run talks to says of these panes, which it does not have. Asked of it, a Codex pane's plan
+      // read, which no snapshot waits for, waited on its socket, and its answer could come during a later test, whose
+      // process stubs then took that read's lookups
+      spyOn(herdr, "agentGet").mockRejectedValue(new herdr.HerdrError("agent_not_found", "no agent in this pane")),
       spyOn(service, "readOpenCodeService").mockReturnValue(null),
-      spyOn(conversation, "claudePaneSession").mockResolvedValue({ path, startedAt: null, pid: null } as never),
-      spyOn(conversation, "claudePanePid").mockResolvedValue(null as never),
-      spyOn(conversation, "stoppedAgentJob").mockResolvedValue(false),
+      spyOn(transcriptClaude, "claudePaneSession").mockResolvedValue({ path, startedAt: null, pid: null } as never),
+      spyOn(transcriptClaude, "claudePanePid").mockResolvedValue(null as never),
+      spyOn(transcriptPaths, "stoppedAgentJob").mockResolvedValue(false),
     );
     const frames: { type: string; agent_status?: string; background_tasks?: number; background_wait?: boolean; turn_failed?: boolean }[] = [];
     const client: Client = { data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN, getBufferedAmount: () => 0, send: (encoded: string) => { frames.push(JSON.parse(encoded)); return 1; }, close: () => {} };
@@ -91,7 +98,8 @@ export function useStatusFixtures() {
     const fake = fakeCollector();
     // Restore the constructor at once: some cases start a real collector after building the hub.
     const status = (() => { try { return createStatusHub({
-      options: { stateDir: join(root, `state${++hubs}`), opencodeDb: store, machines: false, ...(herdrIdentity ? { herdrIdentity } : {}), cardTimer: (tick) => { cardTick = tick; return () => {}; }, ...(alertTiming ? { alertTiming } : {}), ...lifecycle },
+      sessions: new SessionManager(herdrIdentity),
+      options: { stateDir: join(root, `state${++hubs}`), opencodeDb: store, machines: false, cardTimer: (tick) => { cardTick = tick; return () => {}; }, ...(alertTiming ? { alertTiming } : {}), ...lifecycle },
       devices: { gated: false, has: () => true, onPaired: () => {} } as never, preferences: { get: () => ({ revision: 0, settings: {}, muted_panes: [] }), subscribe: () => () => {} } as never,
       clients: new Set([client]), present, pending, drainPending: drain ?? (() => {}), holdPendingPane: (paneId, fault) => { held.push({ paneId, code: fault.code }); },
       usage: { invalidate() {} } as never, usageLogin: { ended: () => false, forgetPanes() {} } as never,
@@ -110,6 +118,8 @@ export function useStatusFixtures() {
       ended: () => ({ push: [...ended], frames: frames.filter((seen) => seen.type === "pane-exited").length }),
       terminalsLost: () => frames.filter((seen) => seen.type === "terminals-lost").length,
       herdrSays: (...shown: unknown[]) => { panes = shown; },
+      /** the agent rows herdr reports beside its panes (none unless a case names them) */
+      herdrAgents: (...shown: unknown[]) => { agents = shown; },
       snapshot: async () => { const snapshot = await status.clientSnapshot(); await status.claudeAgents.refresh(panes as HerdrPane[]); return snapshot; },
       heldSnapshot: async () => {
         const opened = Promise.withResolvers<void>();

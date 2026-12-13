@@ -4,30 +4,35 @@
  * Windows branches is tested with rows and paths handed in (gjc-runtime.test.ts); these run
  * on the Windows runners of reusable CI and the remote-bundle workflow (#271).
  */
-import { expect, it, spyOn } from "bun:test";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { afterEach, expect, it, mock, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 
-import { claudeProcessSession, forgetClaudeSessions, processClaudeConfigDir } from "../../agents/claude/claude-store.ts";
+import { forgetClaudeSessions } from "../../agents/claude/claude-store.ts";
+import { claudeProcessSession, processClaudeConfigDir } from "../../agents/claude/claude-sessions.ts";
 import { agentStartArgs } from "../../agents/claude/claude-settings-file.ts";
 import { Database } from "bun:sqlite";
 
-import { codexRolloutPath, directoryKey, sameDirectory, storedCwdCondition } from "../../agents/codex/codex.ts";
-import { gjcSessionFile, storeRelative } from "../../agents/gjc/gjc-runtime.ts";
+import { directoryKey, sameDirectory } from "../../platform/directory-key.ts";
+import { gjcSessionFile, storeRelative } from "../../agents/common/held-transcript.ts";
 import { descendantArgv, windowsProcessTable } from "../../platform/windows-processes.ts";
 import { windowsBridgeFiles, windowsHost } from "./remote-host.ts";
-import { bridgeRegistry } from "./bridge.ts";
+import { bridgeRegistry, descriptorPath, ensureBridgeRegistry, legacyRegistry, registerBridge } from "./bridge.ts";
+import { stopRegisteredBridge } from "./bridge-proof.ts";
+import { registryUnsafe } from "./machine-setup.ts";
 import type { SshConnection } from "./ssh.ts";
 import { psQuote } from "../../platform/powershell.ts";
-import { powershellNativeArgs, shellCommandLine } from "../../agents/common/shell-agent.ts";
+import { powershellNativeArgs, shellCommandLine } from "../../platform/shell-quote.ts";
 import { REMOTE_BUNDLE_VERSION } from "../../../../packages/protocol/machines.ts";
 import { isAgyProcessName, windowsHolders } from "../../agents/agy/agy-store.ts";
 import { ancestorsToRepoRoot } from "../../skills/walk.ts";
 import { startInteractiveWindowsHerdr } from "../../herdr-host/windows-herdr-start.ts";
 import ts from "typescript-api";
+import { codexRolloutPath, storedCwdCondition } from "../../agents/codex/codex-rollout-paths.ts";
 
 const onWindows = process.platform === "win32";
 
@@ -306,17 +311,255 @@ it.skipIf(!onWindows)("recognizes Windows Agy executable names and full paths re
   expect(isAgyProcessName("C:\\Programs\\agyx.exe")).toBe(false);
 }, 30_000);
 
-it.skipIf(!onWindows)("keeps the bridges in the migration junction's target, read without going through it (release QA 7c)", async () => {
+it.skipIf(!onWindows)("reads this account's own profile folder as Windows sets it, read-only entries included, and refuses a write right for another SID", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-profile-")));
+  const run = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env(asSshSession(home)).nothrow().text();
+  const read = () => windowsHost.descriptors({ runPowerShell: run } as unknown as SshConnection).then((found) => found.length, (error: Error) => error.message);
+  // a read-only entry for an AppContainer capability, as on every real profile folder
+  const capability = "S-1-15-3-65536-599108337-2355189375-1353122160-3480128286-3345335107-485756383-4087318168-230526575";
+  try {
+    const bridges = join(home, ".ovis", "bridges");
+    ensureBridgeRegistry(bridges);
+    writeFileSync(join(bridges, "a1.json"), JSON.stringify({ port: 1, token: "a".repeat(64), socket_path: "a" }));
+    await Bun.$`icacls ${home} /grant ${`*${capability}:(RX)`}`.quiet();
+    expect(await read()).toBe(1);
+    await Bun.$`icacls ${home} /grant ${`*${capability}:(W)`}`.quiet();
+    expect(await read()).toContain(`at ${home} `);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+/**
+ * The environment Windows PowerShell gets in an SSH session, with this test's profile: not this process's PSModulePath,
+ * which a PowerShell 7 parent leaves pointing at its own modules, where 5.1 cannot load Get-Acl's.
+ */
+function asSshSession(home: string): Record<string, string | undefined> {
+  const { PSModulePath: _, ...rest } = process.env;
+  return { ...rest, USERPROFILE: home };
+}
+
+it.skipIf(!onWindows)("reads the old folder's registrations only as regular files, 16 KiB and a byte at most each, and only of the sockets asked for", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-legacy-")));
+  let said = "";
+  const run = async (script: string) => (said = await Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env(asSshSession(home)).nothrow().text());
+  try {
+    const legacy = join(home, ".config", "herdr-web-ui", "bridges");
+    mkdirSync(legacy, { recursive: true });
+    const name = (socket: string) => `${createHash("sha256").update(socket).digest("hex")}.json`;
+    writeFileSync(join(legacy, name("a")), JSON.stringify({ port: 1, token: "a".repeat(64), socket_path: "a" }));
+    writeFileSync(join(legacy, name("big")), "x".repeat(20_000));
+    writeFileSync(join(home, "elsewhere.json"), JSON.stringify({ port: 2, token: "b".repeat(64), socket_path: "linked" }));
+    symlinkSync(join(home, "elsewhere.json"), join(legacy, name("linked")), "file");
+    // one of a socket not asked for is never read
+    writeFileSync(join(legacy, name("other")), JSON.stringify({ port: 3, token: "c".repeat(64), socket_path: "other" }));
+    const found = await windowsHost.legacyDescriptors({ runPowerShell: run } as unknown as SshConnection, ["a", "big", "linked"]);
+    expect(found.map((descriptor) => descriptor.socket_path)).toEqual(["a"]);
+    expect(said.includes(name("other"))).toBe(false);
+    const sizes = said.split(/\r?\n/).filter((line) => line.startsWith("BODY ")).map((line) => Buffer.from(line.slice(line.lastIndexOf(" ") + 1), "base64").byteLength);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(16 * 1024 + 1);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("starts a bridge only into a bridges folder of the account's own, writing nothing into one that is not (#6427)", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-start-")));
+  const run = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env(asSshSession(home)).nothrow().text();
+  const start = () => windowsHost.start({ runPowerShell: run } as unknown as SshConnection, { session: undefined, herdrPath: "C:\\none\\herdr.exe", inspection: { home, platform: "win32-x64", runtimeDir: join(home, "no-runtime") }, headless: true } as never).then(() => "started", (error: Error) => error.message);
+  try {
+    const elsewhere = join(home, "elsewhere");
+    mkdirSync(join(home, ".ovis"), { recursive: true });
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(home, ".ovis", "bridges"), "junction");
+    expect(await start()).toContain(`at ${join(home, ".ovis", "bridges")} `);
+    expect(readdirSync(elsewhere)).toEqual([]);
+    rmSync(join(home, ".ovis", "bridges"));
+    // one another account may read
+    const bridges = join(home, ".ovis", "bridges");
+    mkdirSync(bridges);
+    const guest = (await run("(Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }).SID.Value")).trim();
+    await Bun.$`icacls ${bridges} /grant ${`*${guest}:(R)`}`.quiet();
+    expect(await start()).toContain(`at ${bridges} `);
+    expect(readdirSync(bridges)).toEqual([]);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("holds the profile folder and ~\\.ovis to the rule the app reads them with, creating nothing below one another account may change", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-parents-")));
+  const guest = (await Bun.$`powershell -NoProfile -NonInteractive -Command ${"(Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }).SID.Value"}`.env(asSshSession(home)).text()).trim();
+  try {
+    await Bun.$`icacls ${home} /grant ${`*${guest}:(W)`}`.quiet();
+    expect(() => ensureBridgeRegistry(join(home, ".ovis", "bridges"))).toThrow(registryUnsafe(home));
+    expect(existsSync(join(home, ".ovis"))).toBe(false);
+    await Bun.$`icacls ${home} /remove:g ${`*${guest}`}`.quiet();
+    mkdirSync(join(home, ".ovis"));
+    await Bun.$`icacls ${join(home, ".ovis")} /grant ${`*${guest}:(W)`}`.quiet();
+    expect(() => ensureBridgeRegistry(join(home, ".ovis", "bridges"))).toThrow(registryUnsafe(join(home, ".ovis")));
+    expect(existsSync(join(home, ".ovis", "bridges"))).toBe(false);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("refuses a ~\\.ovis\\bridges that is a file, reading nothing there and leaving it unchanged", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-file-")));
+  const run = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env(asSshSession(home)).nothrow().text();
+  try {
+    const bridges = join(home, ".ovis", "bridges");
+    mkdirSync(join(home, ".ovis"));
+    writeFileSync(bridges, "not a folder");
+    expect(() => ensureBridgeRegistry(bridges)).toThrow(registryUnsafe(bridges));
+    expect(await windowsHost.descriptors({ runPowerShell: run } as unknown as SshConnection).then(() => "read", (error: Error) => error.message)).toBe(registryUnsafe(bridges));
+    expect(readFileSync(bridges, "utf8")).toBe("not a folder");
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("refuses a ~\\.ovis that is a junction, creating nothing where it points", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-junction-")));
+  try {
+    const elsewhere = join(home, "elsewhere");
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(home, ".ovis"), "junction");
+    expect(() => ensureBridgeRegistry(join(home, ".ovis", "bridges"))).toThrow(registryUnsafe(join(home, ".ovis")));
+    expect(readdirSync(elsewhere)).toEqual([]);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("replaces every entry of a bridges folder that was there before, an extra read entry another account would inherit included", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-existing-")));
+  const ps = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.nothrow().text();
+  const rules = async (path: string) => (await ps(`[IO.Directory]::GetAccessControl('${path}').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }`)).trim().split(/\r?\n/).filter(Boolean).sort();
+  try {
+    const bridges = join(home, ".ovis", "bridges");
+    mkdirSync(bridges, { recursive: true });
+    // the built-in Guest account may read it, and what is put in it
+    const guest = (await ps("(Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }).SID.Value")).trim();
+    await Bun.$`icacls ${bridges} /grant ${`*${guest}:(OI)(CI)R`}`.quiet();
+    ensureBridgeRegistry(bridges);
+    const me = (await ps("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")).trim();
+    expect(await rules(bridges)).toEqual([me, "S-1-5-18", "S-1-5-32-544"].sort());
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("reads a registry whose Windows PowerShell cannot load the Security module (a PowerShell 7 module path first)", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-nosecurity-")));
+  // a Microsoft.PowerShell.Security that only PowerShell 7 can load, first on the module path: Windows PowerShell finds
+  // Get-Acl there and cannot load it, as it does with PowerShell 7's own modules first (a pwsh session's children)
+  const modules = join(home, "pwsh-modules"), security = join(modules, "Microsoft.PowerShell.Security");
+  mkdirSync(security, { recursive: true });
+  writeFileSync(join(security, "Microsoft.PowerShell.Security.psd1"), "@{ ModuleVersion = '7.0.0.0'; CompatiblePSEditions = @('Core'); PowerShellVersion = '7.0'; RootModule = 'Microsoft.PowerShell.Security.dll'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }");
+  const machine = (await Bun.$`powershell -NoProfile -Command ${"[Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')"}`.env(asSshSession(home)).text()).trim();
+  const run = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env({ ...asSshSession(home), PSModulePath: `${modules};${machine}` }).nothrow().text();
+  try {
+    // the module stand-in does what the hosted runner's did: Get-Acl cannot load
+    expect(await run("try { $null = Get-Acl -LiteralPath $env:USERPROFILE; 'loaded' } catch { 'not loaded' }")).toContain("not loaded");
+    const bridges = join(home, ".ovis", "bridges");
+    ensureBridgeRegistry(bridges);
+    writeFileSync(join(bridges, "a1.json"), JSON.stringify({ port: 1, token: "a".repeat(64), socket_path: "a" }));
+    const found = await windowsHost.descriptors({ runPowerShell: run } as unknown as SshConnection).then((list) => list.length, (error: Error) => error.message);
+    expect(found).toBe(1);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+/**
+ * node:fs as it was before any test here replaced it (mock.module changes the module in place, and mock.restore leaves
+ * a module mock as it is): what a test that makes one of its calls fail puts back.
+ */
+const realFs = { ...nodeFs };
+afterEach(async () => { await mock.module("node:fs", () => realFs); });
+
+it.skipIf(!onWindows)("registers in ~\\.ovis\\bridges when the legacy folder's lookup is refused, skipping only the entry for older apps", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-nolegacy-")));
+  const legacy = join(home, ".config", "herdr-web-ui");
+  mkdirSync(legacy, { recursive: true });
+  const saved = { USERPROFILE: process.env["USERPROFILE"], HERDR_SOCKET: process.env["HERDR_SOCKET"] };
+  process.env["USERPROFILE"] = home;
+  process.env["HERDR_SOCKET"] = join(home, "herdr.sock");
+  // the legacy folder's junction check (lstat) is refused, as for an account that may not read it; nothing else is
+  const refused = (path: unknown) => typeof path === "string" && path.toLowerCase() === legacy.toLowerCase();
+  await mock.module("node:fs", () => ({ ...realFs, lstatSync: (...args: Parameters<typeof realFs.lstatSync>) => {
+    if (refused(args[0])) throw Object.assign(new Error(`EACCES: permission denied, lstat '${legacy}'`), { code: "EACCES" });
+    return realFs.lstatSync(...args);
+  } }));
+  const warned = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    // the lookup does fail here, or this proves nothing
+    expect(() => legacyRegistry()).toThrow("EACCES");
+    const registration = registerBridge(4242, "f".repeat(64));
+    const said = { registered: registration.registered, strict: existsSync(descriptorPath()), copy: existsSync(join(legacy, "bridges")), skipped: warned.mock.calls.some((call) => String(call[0]).includes("entry for older apps is not written")) };
+    registration.close();
+    expect(said).toEqual({ registered: true, strict: true, copy: false, skipped: true });
+  } finally {
+    warned.mockRestore();
+    await mock.module("node:fs", () => realFs);
+    expect(lstatSync(legacy).isDirectory()).toBe(true);
+    process.env["USERPROFILE"] = saved.USERPROFILE;
+    if (saved.HERDR_SOCKET === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = saved.HERDR_SOCKET;
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("refuses a bridges folder or a registration another account may read", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-readable-")));
+  const run = (script: string) => Bun.$`powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`.env(asSshSession(home)).nothrow().text();
+  const read = () => windowsHost.descriptors({ runPowerShell: run } as unknown as SshConnection).then((found) => found.length, (error: Error) => error.message);
+  const guest = (await run("(Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' }).SID.Value")).trim();
+  try {
+    const bridges = join(home, ".ovis", "bridges"), file = join(bridges, "a1.json");
+    ensureBridgeRegistry(bridges);
+    writeFileSync(file, JSON.stringify({ port: 1, token: "a".repeat(64), socket_path: "a" }));
+    expect(await read()).toBe(1);
+    // the path as PowerShell lists it: a profile with a short (8.3) name, as a hosted runner's, comes back in its long form,
+    // so it is matched from the test's own folder down
+    await Bun.$`icacls ${file} /grant ${`*${guest}:(R)`}`.quiet();
+    expect(await read()).toContain(`${join(basename(home), ".ovis", "bridges", "a1.json")} is a link`);
+    await Bun.$`icacls ${file} /remove:g ${`*${guest}`}`.quiet();
+    await Bun.$`icacls ${bridges} /grant ${`*${guest}:(R)`}`.quiet();
+    expect(await read()).toContain(`${join(basename(home), ".ovis", "bridges")} is a link`);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("creates the bridges' folder with a DACL of this account, SYSTEM and Administrators alone, inheritance removed", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-dacl-")));
+  try {
+    const dir = join(home, ".ovis", "bridges");
+    ensureBridgeRegistry(dir);
+    // read through .NET, as the app reads it: no module, whatever the parent's module path (a hosted runner's steps run under pwsh)
+    const me = (await Bun.$`powershell -NoProfile -Command ${"[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"}`.text()).trim();
+    const read = `$a = (New-Object IO.DirectoryInfo '${dir}').GetAccessControl(); Write-Output ('protected=' + $a.AreAccessRulesProtected); $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { Write-Output ($_.IdentityReference.Value + ' ' + $_.AccessControlType + ' ' + $_.IsInherited) }`;
+    const lines = (await Bun.$`powershell -NoProfile -Command ${read}`.text()).trim().split(/\r?\n/).map((line) => line.trim());
+    expect(lines[0]).toBe("protected=True");
+    expect(lines.slice(1).sort()).toEqual([`${me} Allow False`, "S-1-5-18 Allow False", "S-1-5-32-544 Allow False"].sort());
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}, 30_000);
+
+it.skipIf(!onWindows)("keeps the older releases' bridges in the migration junction's target, read without going through it (release QA 7c)", async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-bridge-registry-")));
   const before = process.env["USERPROFILE"];
   const legacy = join(home, ".config", "herdr-web-ui");
   try {
     process.env["USERPROFILE"] = home;
-    expect(bridgeRegistry()).toBe(join(legacy, "bridges"));
+    expect(legacyRegistry()).toBe(join(legacy, "bridges"));
     const target = join(home, ".config", "ovis");
     mkdirSync(target, { recursive: true });
     symlinkSync(target, legacy, "junction");
-    expect(bridgeRegistry()).toBe(join(target, "bridges"));
+    expect(legacyRegistry()).toBe(join(target, "bridges"));
+    expect(bridgeRegistry()).toBe(join(home, ".ovis", "bridges"));
   } finally {
     if (before === undefined) delete process.env["USERPROFILE"]; else process.env["USERPROFILE"] = before;
     if (existsSync(legacy)) rmSync(legacy);
@@ -361,7 +604,10 @@ for (const migrated of [false, true]) {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "ovis-registry-native-")));
     const legacy = join(home, ".config", "herdr-web-ui");
     const target = migrated ? join(home, "physical [%TEMP%] registry's folder") : legacy;
-    const registry = join(target, "bridges");
+    // a bridge registers, logs and reports in ~\.ovis\bridges; the folder older releases used (behind its migration
+    // junction or not) stays where it is, and nothing of the launcher goes through it
+    const oldRegistry = join(target, "bridges");
+    const registry = join(home, ".ovis", "bridges");
     const session = migrated ? "web-qa" : undefined;
     const files = windowsBridgeFiles(session);
     const runPowerShell = async (script: string) =>
@@ -369,20 +615,29 @@ for (const migrated of [false, true]) {
     const ssh = { runPowerShell } as unknown as SshConnection;
     const failures: unknown[] = [];
     try {
-      mkdirSync(registry, { recursive: true });
+      mkdirSync(oldRegistry, { recursive: true });
+      ensureBridgeRegistry(registry);
       if (migrated) {
         mkdirSync(join(home, ".config"));
         symlinkSync(target, legacy, "junction");
       }
       const inspection = await windowsHost.inspect(ssh, session);
-      expect(inspection.registryDir).toBe(join(legacy, "bridges"));
-      const descriptor = { pid: 2147483647, port: 1, token: "fixture", socket_path: "C:\\Users\\홍길동\\herdr.sock", bridge_protocol: 1, bundle_version: REMOTE_BUNDLE_VERSION };
+      expect(inspection.registryDir).toBe(registry);
+      const descriptor = { pid: 2147483647, port: 1, token: "fixture", socket_path: "C:\\Users\\홍길동\\herdr.sock", bridge_protocol: 1, bundle_version: REMOTE_BUNDLE_VERSION, birth: { platform: "win32", value: "1" } };
       // UTF-8 without a BOM, as the bridge writes it: a non-ASCII profile must read back unchanged (#3852)
       writeFileSync(join(registry, "fixture[1].json"), JSON.stringify(descriptor));
       expect(await windowsHost.descriptors(ssh)).toEqual([descriptor]);
       expect((await windowsHost.inspect(ssh, session)).descriptors).toEqual([descriptor]);
-      await windowsHost.stop(ssh, descriptor.pid);
-      expect(existsSync(join(registry, "fixture[1].json"))).toBe(false);
+      // one read from the folder older releases used is never stopped from here, and nothing there is removed, though no
+      // process holds its pid either
+      const oldEntry = join(oldRegistry, `${createHash("sha256").update(descriptor.socket_path).digest("hex")}.json`);
+      writeFileSync(oldEntry, JSON.stringify(descriptor));
+      expect(await stopRegisteredBridge(ssh, "windows", { ...descriptor, legacy: true }, "win32-x64")).toBe(false);
+      expect(existsSync(oldEntry)).toBe(true);
+      // no process holds that pid: the bridge is gone, and the registration it could not withdraw goes too, from
+      // ~\.ovis\bridges alone
+      expect(await stopRegisteredBridge(ssh, "windows", descriptor, "win32-x64")).toBe(true);
+      expect([existsSync(join(registry, "fixture[1].json")), existsSync(oldEntry)]).toEqual([false, true]);
       mkdirSync(inspection.runtimeDir, { recursive: true });
       const standIn = join(home, "stand-in.ts");
       const startedPath = join(home, "started.json");
@@ -414,7 +669,7 @@ renameSync(${JSON.stringify(`${startedPath}.tmp`)}, ${JSON.stringify(startedPath
       expect(readFileSync(join(registry, files.log), "utf8")).toContain("bridge log line");
       expect(existsSync(join(registry, files.status))).toBe(false);
       writeFileSync(join(registry, files.status), "interactive_failed: this attempt");
-      expect(await windowsHost.startupNotice!(ssh, session)).toBe("this attempt");
+      expect(await windowsHost.startupNotice(ssh, session)).toBe("this attempt");
     } catch (error) { failures.push(error); }
     try {
       if (migrated && existsSync(legacy)) await runPowerShell(`[IO.Directory]::Delete(${psQuote(legacy)})`);

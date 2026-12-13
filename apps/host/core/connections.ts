@@ -2,6 +2,7 @@ import { subscribeMachineEvents, type MachineEventDocument } from "../services/m
 import { UNASKED_ROSTER_WIRE, wireMachineEvent, type RosterWire } from "../../../packages/protocol/compact-agents.ts";
 import type { ClientRole, ServerMessage } from "../../../packages/protocol/protocol.ts";
 import { OUTPUT_STALLED_CLOSE_CODE } from "../../../packages/protocol/terminal-flow.ts";
+import type { SocketGrant } from "../services/access/permission-manager.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
 import { checkedHerdrSocket, HerdrError, herdrSocketPath, LARGE_REPLY_BYTES } from "../herdr/client.ts";
 import { crossingMs, OUTPUT_HARD_BYTES, OUTPUT_LOW_BYTES, OUTPUT_STALL_MS, type OutputWindow } from "../terminal/output-window.ts";
@@ -11,31 +12,33 @@ import type { TelemetryIngress, TelemetrySurface } from "../../../packages/proto
 import type { MachineEvent } from "../../../packages/protocol/machines.ts";
 
 /** Whoever owns a socket in the core's place: it is handed the socket, each message and the close. Another PC's relay is one; an agent link session (services/fap) is another. */
-export interface SocketOwner { bind(client: ReturnType<typeof relayClient>): void; message(raw: string | Buffer): void; close(code?: number, reason?: string): void }
+export interface SocketOwner {
+  bind(client: ReturnType<typeof relayClient>): void;
+  message(raw: string | Buffer): void;
+  close(code?: number, reason?: string): void;
+  /** the browser behind it went away for now (its relay carrier suspended): no typing lease granted further on reaches it until it asks again */
+  retireLeases?(): void;
+}
 
-export interface SocketData {
+export interface SocketData extends Partial<SocketGrant> {
   /** Only the connection server grants this document; remote terminal relays do not. */
   machineEvents?: MachineEventDocument;
-  deviceId?: string;
   provedKey?: string;
-  readOnly?: boolean;
-  /** let in by the open LAN alone, while nothing was paired (access.ts `via: "open"`): no device, token, sign-in or
-   * bridge token stands behind it, so it ends when the pairing gate closes (admit) */
-  open?: boolean;
   relay?: SocketOwner;
+  /**
+   * A relay device's socket while its session waits for a resume (apps/host/relay/resume.ts): its pause never holds a
+   * pane back for another client, and a stop resets its stream instead of closing it.
+   */
+  away?: boolean;
   bridge?: boolean;
   /** A managed machine's own bearer can correlate submissions; it grants no bridge-only API access. */
   managedReceipts?: boolean;
   commandBrowser?: string;
-  surface?: TelemetrySurface;
-  ingress?: TelemetryIngress;
-  /** a visitor Portal signed in: the socket is closed after this many ms, and the page's reconnect meets Portal's sign-in again (apps/host/services/access/portal.ts `recheckMs`) */
-  recheckMs?: number;
-  /** let in on a grant that can later be refused: it ends when that refusal fires */
-  untilLock?: (close: () => void) => () => void;
+  surface?: TelemetrySurface | undefined;
+  ingress?: TelemetryIngress | undefined;
   connectionId: string;
   /** A fresh claim per attach lifetime; deleting it invalidates queued terminal keys. */
-  attached: Map<string, { keepSize: boolean; visibleCards?: boolean; receiptResumeId?: string; fitGrid?: { cols: number; rows: number; drives: boolean } }>;
+  attached: Map<string, { keepSize: boolean; visibleCards?: boolean; receiptResumeId?: string | undefined; fitGrid?: { cols: number; rows: number; drives: boolean }; /** the input ledger's number in the pane's last output frame to this connection */ writesThrough?: number }>;
   conversationInterests: Set<string>;
   conversationWatches: Set<string>;
   promptWatches: Set<string>;
@@ -44,10 +47,10 @@ export interface SocketData {
 
 interface ConnectionState {
   closing: boolean;
-  stopMachineEvents?: () => void;
+  stopMachineEvents?: (() => void) | undefined;
   machineWire?: RosterWire;
   /** a roster notice the socket refused, sent again when it drains (drainMachineEvents) */
-  pendingNotice?: () => void;
+  pendingNotice?: (() => void) | undefined;
   revoked: boolean;
   gated?: boolean;
   /** the connection's authority: observe connections cannot type or resize */
@@ -59,7 +62,7 @@ interface ConnectionState {
   unwatchGate?: () => void;
   unwatchLock?: () => void;
   recheck?: ReturnType<typeof setTimeout>;
-  excused?: { frames: ExcusedFrame[]; last: number };
+  excused?: { frames: ExcusedFrame[]; last: number } | undefined;
 }
 
 interface ExcusedFrame { ahead: number; frame: number; timer: ReturnType<typeof setTimeout> }
@@ -257,7 +260,7 @@ interface PaneView {
   process: Pick<PaneWatch, "kill" | "exited">;
   over: boolean;
   stopped: boolean;
-  next?: { cols: number; rows: number };
+  next?: { cols: number; rows: number } | undefined;
 }
 
 export function createConnections({ clients, present, pending, devices, detachClaimed, dropClaims, startWatch = (options) => new PaneWatch(options) }: {

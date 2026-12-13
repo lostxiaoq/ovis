@@ -25,7 +25,7 @@ export interface AgentCommandContext {
   readonly repoRoot: string | null;
   readonly env: readonly string[] | null;
   readonly roots: ProcessRoots;
-  readonly version?: string | null;
+  readonly version?: string | null | undefined;
   /**
    * The server's own environment, the fallback for a setting the pane's process does not name
    * (absent: `process.env`). A scan on a file thread (`file-pool.ts`) is handed the server's copy:
@@ -51,4 +51,11 @@ const omoFirstByName: AgentCommandSource = {
     return omo.discover(ctx).filter(({ name }) => !names.has(name) && Boolean(names.add(name)));
   },
 };
-export const AGENT_SOURCES: Record<string, AgentCommandSource> = { omo: omoFirstByName, claude, codex, pi, cmd, omp, gjc, opencode, devin, grok, hermes, agy, copilot, letta };
+const sources = { omo: omoFirstByName, claude, codex, pi, cmd, omp, gjc, opencode, devin, grok, hermes, agy, copilot, letta };
+export type CommandAgent = keyof typeof sources;
+export const AGENT_SOURCES: Record<string, AgentCommandSource> = sources;
+
+/** Both the host driver and the file worker read the same command catalog. */
+export function commandSource(agent: string | null | undefined): AgentCommandSource | undefined {
+  return agent && Object.hasOwn(AGENT_SOURCES, agent) ? AGENT_SOURCES[agent] : undefined;
+}

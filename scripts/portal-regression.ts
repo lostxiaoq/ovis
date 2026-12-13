@@ -10,11 +10,11 @@ import { PortalService } from "../apps/host/services/access/portal.ts";
 import { UsageService } from "../apps/host/services/usage/usage.ts";
 import type { PortalStatus, RemoteAccess } from "../packages/protocol/protocol.ts";
 import { waitUntil, withBrowserPage } from "./browser-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
-const dist = join(import.meta.dir, "..", "dist", "index.html");
-assert.ok(existsSync(dist), "dist/index.html is missing: run `bun run build` first");
+await ensureBuiltClient("portal-regression");
 
 const portalAddress = "https://herdr-portal-test-0123.relay.example";
 const token = "portal-browser-test-token";
@@ -116,7 +116,7 @@ await withLiveBrowser({ tempPrefix: "herdr-portal-browser-", server: false }, as
     }), { mode: 0o600 });
     const portal = new PortalService({ stateDir, bin: portalBin, fetch: relayFetch, readyTimeoutMs: 5_000, stopGraceMs: 1_000 });
     portals.push(portal);
-    const server = createServer({
+    const server = createServer({ distDir: runClientDir(),
       port: 0,
       hostname: "127.0.0.1",
       stateDir,
@@ -357,7 +357,7 @@ await withLiveBrowser({ tempPrefix: "herdr-portal-browser-", server: false }, as
     mkdirSync(blockedState, { recursive: true });
     const blockedPortal = new PortalService({ stateDir: blockedState, bin: portalBin, fetch: relayFetch });
     portals.push(blockedPortal);
-    const blockedServer = createServer({
+    const blockedServer = createServer({ distDir: runClientDir(),
       port: 0,
       hostname: "127.0.0.1",
       stateDir: blockedState,

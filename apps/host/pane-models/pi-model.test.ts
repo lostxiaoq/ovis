@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PiBridgeModelState } from "../../../packages/protocol/pi-ask-bridge.ts";
 import type { PiForegroundBridge } from "../agents/pi/pi.ts";
-import { ModelChangeFailed } from "./model-control.ts";
+import { ModelChangeFailed } from "../agents/common/model-control.ts";
 import { piModelControl } from "./pi-model.ts";
 
 const roots: string[] = [];
@@ -232,10 +232,27 @@ describe.skipIf(process.platform === "win32")("pi model control", () => {
     const wrongPid = changing(() => ({ version: 2, pid: 841, ok: true, state: STATE }));
     expect(await failure((await read(piModelControl(pane(), target(wrongPid.socket)))).change({ effort: "high" })))
       .toEqual(new ModelChangeFailed("pi did not answer the change; check its terminal"));
+    // the line broke after the change went: it may have reached pi
+    const arrived = Promise.withResolvers<void>();
+    const silent = bridge((request) => {
+      if (request.method === "GET") return Response.json(STATE);
+      arrived.resolve();
+      return new Promise<Response>(() => {});
+    });
+    const control = await read(piModelControl(pane(), target(silent.socket)));
+    const changed = failure(control.change({ effort: "high" }));
+    await arrived.promise;
+    servers.splice(0).forEach((server) => server.stop(true));
+    expect(await changed).toEqual(new ModelChangeFailed("pi did not answer the change; check its terminal"));
+  });
+
+  it("sends nothing to an extension that stopped listening, and asks its gate for nothing", async () => {
     const gone = changing(() => ({ version: 2, pid: 840, ok: true, state: STATE }));
-    const control = await read(piModelControl(pane(), target(gone.socket)));
+    let asked = 0;
+    const control = await read(piModelControl(pane(), target(gone.socket), undefined, () => { asked++; return true; }));
     servers.splice(0).forEach((server) => server.stop(true));
     expect(await failure(control.change({ effort: "high" })))
-      .toEqual(new ModelChangeFailed("pi did not answer the change; check its terminal"));
+      .toEqual(new ModelChangeFailed("pi's extension could not be reached; nothing was sent"));
+    expect(asked).toBe(0);
   });
 });

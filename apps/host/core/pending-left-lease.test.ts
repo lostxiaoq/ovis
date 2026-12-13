@@ -29,7 +29,7 @@ function pane() {
   spyOn(herdr, "paneSendText").mockImplementation(async (_pane, text) => { typed.push(text); });
   spyOn(herdr, "paneSendKeys").mockImplementation(async (_pane, keys) => { typed.push(keys.join(",")); });
   const frames: Array<{ type: string; messages?: Row[] }> = [];
-  const told: { then?: () => void } = {};
+  const told: { then?: (() => void) | undefined } = {};
   const page = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0,
     send: (value: string) => { frames.push(JSON.parse(value) as { type: string; messages?: Row[] }); told.then?.(); return 1; } };
   let tail: Promise<unknown> = Promise.resolve();
@@ -109,6 +109,20 @@ const BEFORE_LISTED: Array<[string, (d: Pane) => void, string]> = [
   ["its page opened the pane and left it", (d) => { d.opens(); d.leaves(); }, "first_message_unattended"],
   ["its pane's terminal restarted under its page", (d) => { d.opens(); d.delivery.holdPendingPane("p", RESTARTING); }, "input_not_ready"],
 ];
+
+it("does not publish a first message after the launch runtime changes during identity lookup", async () => {
+  const d = pane();
+  d.now.status = "idle";
+  let current = true;
+  const lookup = d.hold();
+  const asked = d.delivery.queueFirstMessage("p", "first words", "codex", connection(d), null, () => current);
+  await lookup.reached;
+  current = false;
+  lookup.release();
+  await expect(asked).rejects.toMatchObject({ code: "connect_failed" });
+  expect(d.delivery.pending.list(FIRST_MESSAGE_OWNER, "p")).toEqual([]);
+  expect(d.typed).toEqual([]);
+});
 
 it.each(BEFORE_LISTED)("holds a first message when %s while herdr was asked, before the message was listed", async (_what, happens, reason) => {
   const d = pane();

@@ -19,6 +19,8 @@ const diffAsked: { path: string; search: string; authorization: string | null; c
 const catalogAsked: string[] = [];
 const summaryAsked: { search: string; authorization: string | null }[] = [];
 const statusAsked: { search: string; authorization: string | null; cookie: string | null }[] = [];
+const sessionAsked: string[] = [];
+const SESSION = { snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "w1:p1", workspace_id: "w1", tab_id: "t1", agent: "claude", tokens: { quota: "off · private", eta: "soon" } }], agents: [] } };
 const remote = Bun.serve({
   port: 0,
   fetch(request) {
@@ -50,7 +52,10 @@ const remote = Bun.serve({
     // a file may be larger than any answer this server holds
     if (path === "/api/fs/file" && new URL(request.url).searchParams.get("path")?.endsWith("big.bin")) return new Response(new Uint8Array(LARGE_DOWNLOAD), { headers: { "content-type": "application/octet-stream", "content-disposition": "attachment; filename*=UTF-8''big.bin" } });
     if (path === "/api/fs/file") return new Response("%PDF-1.7", { headers: { "content-type": "application/pdf" } });
-    if (path === "/api/session") return Response.json({ snapshot: { workspaces: [], tabs: [], panes: [{ pane_id: "w1:p1", workspace_id: "w1", tab_id: "t1", agent: "claude", tokens: { quota: "off · private", eta: "soon" } }], agents: [] } });
+    if (path === "/api/session" || path === "/api/session/passive") {
+      sessionAsked.push(path);
+      return Response.json(SESSION);
+    }
     if (path === "/api/sessions/history") {
       historyAsked.push(request.headers.get("authorization"));
       return Response.json({ workspace_id: "w1", agent: "pi", cwd: "/work", sessions: [{ id: "s1", title: null, firstMessage: "a private prompt", startedAt: null, updatedAt: "2026-10-01T00:00:00.000Z", resume: null }] });
@@ -110,6 +115,18 @@ const remote = Bun.serve({
   },
 });
 afterAll(() => remote.stop());
+/** An older PC (0.5.16): its session route always reads actively, and it has no passive one. */
+const oldSessionAsked: string[] = [];
+const oldRemote = Bun.serve({
+  port: 0,
+  fetch(request) {
+    const path = new URL(request.url).pathname;
+    oldSessionAsked.push(path);
+    if (path === "/api/session") return Response.json(SESSION);
+    return Response.json({ error: { code: "not_found", message: `unknown endpoint ${path}` } }, { status: 404 });
+  },
+});
+afterAll(() => oldRemote.stop());
 
 const manager = {
   endpoint: () => ({ url: `http://127.0.0.1:${remote.port}`, token: "remote-token" }),
@@ -135,7 +152,7 @@ describe("PC proxy", () => {
 it("passes a pane summary request to the PC with its query, for a watching device too, and its answer back", async () => {
   const url = "http://127.0.0.1/api/machines/pc1/pane/summary?pane_id=w1%3Ap1&pane_id=w1%3Ap2";
   for (const readOnly of [false, true]) {
-    const response = await handleMachineRequest(new Request(url), manager, undefined, undefined, readOnly);
+    const response = await handleMachineRequest(new Request(url), manager, { readOnly });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ server_time: "2026-11-12T10:00:00.000Z", summaries: { "w1:p1": { role: "assistant", text: "Done.", at: "2026-11-12T09:59:00Z", asked_at: null } } });
   }
@@ -147,23 +164,23 @@ it("passes a pane summary request to the PC with its query, for a watching devic
 
 it("suppresses profile refreshes for watching devices without suppressing them for drivers", async () => {
   const url = "http://127.0.0.1/api/machines/pc1/agent-catalog?recheck=1";
-  expect((await handleMachineRequest(new Request(url), manager, undefined, undefined, true)).status).toBe(200);
-  expect((await handleMachineRequest(new Request(url), manager, undefined, undefined, false)).status).toBe(200);
+  expect((await handleMachineRequest(new Request(url), manager, { readOnly: true })).status).toBe(200);
+  expect((await handleMachineRequest(new Request(url), manager, { readOnly: false })).status).toBe(200);
   const agents = "http://127.0.0.1/api/machines/pc1/agents";
-  expect((await handleMachineRequest(new Request(agents), manager, undefined, undefined, true)).status).toBe(200);
-  expect((await handleMachineRequest(new Request(agents), manager, undefined, undefined, false)).status).toBe(200);
+  expect((await handleMachineRequest(new Request(agents), manager, { readOnly: true })).status).toBe(200);
+  expect((await handleMachineRequest(new Request(agents), manager, { readOnly: false })).status).toBe(200);
   expect(catalogAsked).toEqual(["?profile-recheck=0", "?recheck=1", "?profile-recheck=0", ""]);
 });
 
 it("never forwards a PC's session history to a watching device, nor a route spelled with a trailing, doubled or encoded slash", async () => {
   const base = "http://127.0.0.1/api/machines/pc1";
   const query = "?workspace_id=w1&agent=pi";
-  const watched = await handleMachineRequest(new Request(`${base}/sessions/history${query}`), manager, undefined, undefined, true);
+  const watched = await handleMachineRequest(new Request(`${base}/sessions/history${query}`), manager, { readOnly: true });
   expect(watched.status).toBe(403);
   expect(await watched.text()).not.toContain("a private prompt");
   for (const readOnly of [true, false]) {
     for (const path of ["sessions/history/", "sessions//history", "sessions%2Fhistory", "sessions%2fhistory", "pane/commands/", "workspace/directories/"]) {
-      const response = await handleMachineRequest(new Request(`${base}/${path}${query}`), manager, undefined, undefined, readOnly);
+      const response = await handleMachineRequest(new Request(`${base}/${path}${query}`), manager, { readOnly });
       expect([readOnly, path, response.status]).toEqual([readOnly, path, 404]);
     }
   }
@@ -177,7 +194,7 @@ it("never forwards a PC's session history to a watching device, nor a route spel
 
 it("has a connected PC read its account now for a Disconnect, with the PC's credential, never for a watching device or another site", async () => {
   const url = "http://127.0.0.1/api/machines/pc1/account/status?fresh=1&reason=disconnect";
-  const watched = await handleMachineRequest(new Request(url), manager, undefined, undefined, true);
+  const watched = await handleMachineRequest(new Request(url), manager, { readOnly: true });
   expect([watched.status, ((await watched.json()) as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
   const foreign = await handleMachineRequest(new Request(url, { headers: { origin: "http://evil.example" } }), manager);
   expect(foreign.status).toBe(403);
@@ -202,7 +219,7 @@ it("has a PC read its account now through here only for a Disconnect, which wait
 it("never asks a PC for a pane's or a folder's command rows for a watching device (#2132)", async () => {
   const base = "http://127.0.0.1/api/machines/pc1";
   for (const path of ["pane/commands?pane_id=w1:p1", "agent/commands?agent=claude"]) {
-    const watched = await handleMachineRequest(new Request(`${base}/${path}`), manager, undefined, undefined, true);
+    const watched = await handleMachineRequest(new Request(`${base}/${path}`), manager, { readOnly: true });
     expect([path, watched.status, ((await watched.json()) as { error: { code: string } }).error.code]).toEqual([path, 403, "read_only"]);
   }
   expect(commandsAsked).toEqual([]);
@@ -216,7 +233,7 @@ it("carries a save to a PC's file with its body and the PC's credential, and its
   const body = JSON.stringify({ pane_id: "w1:p1", path: "/work/notes.md", revision: "a".repeat(64), text: "new\n" });
   const put = (readOnly: boolean) => handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/fs/text", {
     method: "PUT", body, headers: { origin: "http://127.0.0.1", "x-herdr-machine": "1", "content-type": "application/json" },
-  }), manager, undefined, undefined, readOnly);
+  }), manager, { readOnly });
   const watched = await put(true);
   expect([watched.status, ((await watched.json()) as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
   expect(textAsked).toEqual([]);
@@ -237,7 +254,7 @@ it("never asks a PC for the paths under a pane's folder or a plugin run's output
   const base = "http://127.0.0.1/api/machines/pc1";
   const routes = ["pane/files?pane_id=w1:p1&q=env", "plugin/action?plugin_id=deploy&log_id=plugin-log-1", "pane/docs?pane_id=w1:p1"];
   for (const path of routes) {
-    const watched = await handleMachineRequest(new Request(`${base}/${path}`), manager, undefined, undefined, true);
+    const watched = await handleMachineRequest(new Request(`${base}/${path}`), manager, { readOnly: true });
     expect([path, watched.status, ((await watched.json()) as { error: { code: string } }).error.code]).toEqual([path, 403, "read_only"]);
   }
   expect(filesAsked).toEqual([]);
@@ -250,7 +267,7 @@ it("never asks a PC for the paths under a pane's folder or a plugin run's output
 
 it("never asks a PC for a repository's checkouts for a watching device (#2250)", async () => {
   const url = "http://127.0.0.1/api/machines/pc1/worktree/list?workspace_id=w1";
-  const watched = await handleMachineRequest(new Request(url), manager, undefined, undefined, true);
+  const watched = await handleMachineRequest(new Request(url), manager, { readOnly: true });
   expect([watched.status, ((await watched.json()) as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
   expect(worktreesAsked).toEqual([]);
   const driven = await handleMachineRequest(new Request(url), manager);
@@ -411,7 +428,7 @@ it("forwards a repository diff or history read with its query and the bridge's o
 it("gives a watching device a PC's plan card without Claude's plan file, even from a PC that ignores the ask", async () => {
   const before = promptAsked.length;
   const poll = async (pane: string, readOnly: boolean) => {
-    const response = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/pane/prompt?pane_id=${pane}`), manager, undefined, undefined, readOnly);
+    const response = await handleMachineRequest(new Request(`http://127.0.0.1/api/machines/pc1/pane/prompt?pane_id=${pane}`), manager, { readOnly });
     expect(response.status).toBe(200);
     return (await response.json()) as { prompt: Record<string, unknown> };
   };
@@ -429,16 +446,85 @@ it("passes a PC's session on without the token values this server's sidebar rows
   const rows = agentRowTokens(Bun.TOML.parse(`[ui.sidebar.agents]\nrows = [[{ token = "$quota", rules = [{ starts_with = "off", hide = true }] }, "$eta"]]`));
   const sidebar = { get: () => rows, subscribe: () => () => undefined };
   for (const readOnly of [true, false]) {
-    const response = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session"), manager, undefined, undefined, readOnly, sidebar);
+    const response = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session"), manager, { readOnly, herdrSidebar: sidebar });
     expect(response.status).toBe(200);
     const text = await response.text();
     expect(text).not.toContain("off · private");
     expect((JSON.parse(text) as { snapshot: { panes: { tokens: unknown }[] } }).snapshot.panes[0]!.tokens).toEqual({ eta: "soon" });
   }
   // any other method the PC answers with a body is filtered too (its session route takes them all)
-  const asked = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session", { method: "OPTIONS", headers: { "x-herdr-machine": "1" } }), manager, undefined, undefined, true, sidebar);
+  const asked = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session", { method: "OPTIONS", headers: { "x-herdr-machine": "1" } }), manager, { readOnly: true, herdrSidebar: sidebar });
   expect(await asked.text()).not.toContain("off · private");
-  expect((await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session", { method: "HEAD" }), manager, undefined, undefined, true, sidebar)).status).toBe(200);
-  const whole = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session"), manager, undefined, undefined, true, { get: () => null, subscribe: () => () => undefined });
+  expect((await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session", { method: "HEAD" }), manager, { readOnly: true, herdrSidebar: sidebar })).status).toBe(200);
+  const whole = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session"), manager, { readOnly: true, herdrSidebar: { get: () => null, subscribe: () => () => undefined } });
   expect(await whole.text()).toContain("off · private");
+});
+
+it("asks a PC for its roster passively for a watching device, and refuses rather than reading it actively on a PC that cannot (A3-1)", async () => {
+  const before = sessionAsked.length;
+  const url = "http://127.0.0.1/api/machines/pc1/session";
+  expect((await handleMachineRequest(new Request(url), manager, { readOnly: true })).status).toBe(200);
+  expect((await handleMachineRequest(new Request(url), manager, { readOnly: false })).status).toBe(200);
+  // the watcher's read takes the passive route; a driver's keeps the active one
+  expect(sessionAsked.slice(before)).toEqual(["/api/session/passive", "/api/session"]);
+
+  const oldManager = { endpoint: () => ({ url: `http://127.0.0.1:${oldRemote.port}`, token: "remote-token" }), trackTerminal: () => () => undefined } as unknown as MachineManager;
+  const refused = await handleMachineRequest(new Request(url), oldManager, { readOnly: true });
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toMatchObject({ error: { code: "watch_roster_unsupported" } });
+  // the older PC was never asked its active session route on the watcher's behalf
+  expect(oldSessionAsked).toEqual(["/api/session/passive"]);
+});
+
+it("asks a PC passively for a driver's passive roster read too, and refuses rather than reading actively on a PC that cannot", async () => {
+  const before = sessionAsked.length;
+  for (const url of ["http://127.0.0.1/api/machines/pc1/session/passive", "http://127.0.0.1/api/machines/pc1/session?passive=1"]) {
+    const answer = await handleMachineRequest(new Request(url), manager, { readOnly: false });
+    expect(answer.status).toBe(200);
+    // the roster still loses the token values this server's rows hide
+    expect(await answer.text()).toContain("\"pane_id\":\"w1:p1\"");
+  }
+  expect(sessionAsked.slice(before)).toEqual(["/api/session/passive", "/api/session/passive"]);
+
+  const oldBefore = oldSessionAsked.length;
+  const oldManager = { endpoint: () => ({ url: `http://127.0.0.1:${oldRemote.port}`, token: "remote-token" }), trackTerminal: () => () => undefined } as unknown as MachineManager;
+  for (const url of ["http://127.0.0.1/api/machines/pc1/session/passive", "http://127.0.0.1/api/machines/pc1/session?passive=1"]) {
+    const refused = await handleMachineRequest(new Request(url), oldManager, { readOnly: false });
+    expect(refused.status).toBe(409);
+  }
+  // the older PC was never asked its active session route
+  expect(oldSessionAsked.slice(oldBefore)).toEqual(["/api/session/passive", "/api/session/passive"]);
+
+  // nor does a passive read of a disconnected PC hurry its reconnect, whose refresh reads that PC actively
+  const retried: string[] = [];
+  const offline = { endpoint: () => null, retryNow: (id: string) => { retried.push(id); }, trackTerminal: () => () => undefined } as unknown as MachineManager;
+  expect((await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/session/passive"), offline, { readOnly: false })).status).toBe(503);
+  expect(retried).toEqual([]);
+});
+
+it("has no watching device hurry a disconnected PC's reconnect for its roster, nor prove its boot (A3-1)", async () => {
+  const retried: string[] = [];
+  const verified: string[] = [];
+  const offline = {
+    endpoint: () => null,
+    retryNow: (id: string) => { retried.push(id); },
+    verifySourceBoot: async (id: string) => { verified.push(id); return { refused: "unverified" }; },
+    list: () => [],
+    ownWindowDrives: () => false,
+    trackTerminal: () => () => undefined,
+  } as unknown as MachineManager;
+  const roster = "http://127.0.0.1/api/machines/pc1/session";
+  expect((await handleMachineRequest(new Request(roster), offline, { readOnly: true })).status).toBe(503);
+  // nor any other read of a watcher: the reconnect it would hurry reads that PC's session actively
+  expect((await handleMachineRequest(new Request("http://127.0.0.1/api/machines/pc1/agents"), offline, { readOnly: true })).status).toBe(503);
+  expect(retried).toEqual([]);
+  // a driver's read still asks for the reconnect at once
+  expect((await handleMachineRequest(new Request(roster), offline, { readOnly: false })).status).toBe(503);
+  expect(retried).toEqual(["pc1"]);
+
+  // a boot proof can start an active read of that PC's session: a watcher is refused before any is asked
+  const proof = await handleMachineRequest(new Request("http://127.0.0.1/api/machines?verify_source_boot=pc1"), offline, { readOnly: true });
+  expect(proof.status).toBe(403);
+  expect(await proof.json()).toMatchObject({ error: { code: "read_only" } });
+  expect(verified).toEqual([]);
 });

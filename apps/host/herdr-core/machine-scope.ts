@@ -1,6 +1,7 @@
 import { type ChannelHandlers, HcConnection, type HcConnectionOptions, HcError, type HcStreamMethod, type HcTransport } from "../../../packages/hc/connection.ts";
 import type { HcMethod, HcMethods } from "../../../packages/hc/hc-api.generated.ts";
-import { isRecord, statusTimeSupported } from "../../../packages/hc/snapshot.ts";
+import { isRecord } from "../../../packages/hc/record.ts";
+import { statusTimeSupported } from "../../../packages/hc/snapshot.ts";
 import { EVENT_LINE_BYTES } from "../../../packages/hc/event-stream.ts";
 
 /**
@@ -25,16 +26,16 @@ export class MachineScopedConnection extends HcConnection {
     this.prefix = `${machine}/`;
   }
 
-  override async call<M extends HcMethod>(method: M, params: HcMethods[M]["params"], timeoutMs?: number, cancel?: AbortSignal): Promise<HcMethods[M]["result"]> {
+  override async call<M extends HcMethod>(method: M, params: HcMethods[M]["params"], timeoutMs?: number, cancel?: AbortSignal, beforeWrite?: () => void): Promise<HcMethods[M]["result"]> {
     const timed = method !== "machine.list" && await this.stillThis(timeoutMs);
-    const result = await super.call(method, this.scoped(method, params), timeoutMs, cancel);
+    const result = await super.call(method, this.scoped(method, params), timeoutMs, cancel, beforeWrite);
     return this.mine(method, result, timed);
   }
 
-  override async open<M extends HcStreamMethod>(method: M, params: HcMethods[M]["params"], handlers: ChannelHandlers, timeoutMs?: number) {
+  override async open<M extends HcStreamMethod>(method: M, params: HcMethods[M]["params"], handlers: ChannelHandlers, timeoutMs?: number, beforeWrite?: () => void) {
     const timed = await this.stillThis(timeoutMs);
     const heard = method === "events.subscribe" ? { ...handlers, onData: this.eventLines(handlers.onData, timed) } : handlers;
-    const opened = await super.open(method, this.scoped(method, params), heard, timeoutMs);
+    const opened = await super.open(method, this.scoped(method, params), heard, timeoutMs, beforeWrite);
     return { ...opened, result: this.mine(method, opened.result, timed) };
   }
 

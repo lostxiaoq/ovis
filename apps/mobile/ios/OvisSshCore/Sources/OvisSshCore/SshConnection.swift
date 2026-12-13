@@ -9,6 +9,8 @@ import NIOSSH
 public final class SshConnection: @unchecked Sendable {
     public static let group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     public static let signInSeconds: Int64 = 30
+    /// The most of a command's output kept (run): a discovery answer longer than it is incomplete (SshCommands.discovered).
+    public static let outputBytes = 512 * 1024
 
     /// The host-key check of a connection: with no expected key the connection is refused as soon as the key is
     /// read (nothing is sent to an unconfirmed host, a password least of all) and the key is kept to show; with
@@ -329,7 +331,7 @@ public final class SshConnection: @unchecked Sendable {
                 outbound.finish()
                 for try await buffer in inbound {
                     let bytes = Data(buffer.readableBytesView)
-                    if text.count < 512 * 1024 { text.append(bytes) }
+                    if text.count < SshConnection.outputBytes { text.append(bytes) }
                     guard let lines else { continue }
                     for byte in bytes {
                         if byte == 0x0A {

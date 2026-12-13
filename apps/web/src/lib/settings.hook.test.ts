@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement, StrictMode } from "react";
 import { openPage, type Page } from "./page.fixture.ts";
-import { COMPOSER_ARTIFACTS_STORAGE_KEY, DEFAULT_SETTINGS, ENTER_SENDS_STORAGE_KEY, enterSendsOn, KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, KEY_BAR_OWN_STORAGE_KEY, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, PHONE_TABS_STORAGE_KEY, SettingsProvider, SIDEBAR_LIST_SWITCH_STORAGE_KEY, SIDEBAR_LISTS_STORAGE_KEY, useSettings, VOICE_ENGINE_STORAGE_KEY, type Settings } from "./settings.ts";
+import { COMPOSER_ARTIFACTS_STORAGE_KEY, ENTER_SENDS_STORAGE_KEY, enterSendsOn, KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, KEY_BAR_OWN_STORAGE_KEY, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, PHONE_TABS_STORAGE_KEY, SettingsProvider, SIDEBAR_LIST_SWITCH_STORAGE_KEY, SIDEBAR_LISTS_STORAGE_KEY, useSettings, VOICE_ENGINE_STORAGE_KEY } from "./settings.ts";
+import { DEFAULT_SETTINGS, type Settings } from "./settings-model.ts";
 import { SETTINGS_STORAGE_KEY } from "./themeBoot.ts";
+import { RENDERER_KEY, settingsRenderer } from "./ghostty/rendererPick.ts";
 
 describe("settings across tabs", () => {
   let page: Page;
@@ -44,7 +46,7 @@ describe("settings across tabs", () => {
   }
 
   async function storage(key: string | null): Promise<void> {
-    const event = new page.window.StorageEvent("storage", { key: key ?? undefined, storageArea: page.window.localStorage });
+    const event = new page.window.StorageEvent("storage", { ...(key === null ? {} : { key }), storageArea: page.window.localStorage });
     await act(async () => { page.window.dispatchEvent(event); });
   }
 
@@ -69,6 +71,28 @@ describe("settings across tabs", () => {
 
     await act(async () => { update({ sidebarLists: "all" }); });
     expect(JSON.parse(readRecord(SIDEBAR_LISTS_STORAGE_KEY) ?? "null")).toBe("all");
+  });
+
+  it("shows the terminal renderer another tab chose, as a terminal opened here takes it", async () => {
+    await open();
+    expect(settings.terminalRenderer).toBe("auto");
+    writeRecord(RENDERER_KEY, JSON.stringify("dom"));
+
+    await storage(RENDERER_KEY);
+
+    expect(settings.terminalRenderer).toBe("dom");
+    expect(writes).toBe(0);
+  });
+
+  it("hands the renderer chosen here to the terminals this tab opens, even where storage refused the choice", async () => {
+    await open();
+    expect(settingsRenderer()).toBe("auto");
+    full = true;
+    await act(async () => { update({ terminalRenderer: "dom" }); });
+    full = false;
+
+    expect(readRecord(RENDERER_KEY)).toBeNull();
+    expect(settingsRenderer()).toBe("dom");
   });
 
   it("follows the list switch another tab turned off", async () => {

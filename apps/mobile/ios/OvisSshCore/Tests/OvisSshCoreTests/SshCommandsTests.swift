@@ -69,6 +69,7 @@ final class SshCommandsTests: XCTestCase {
         XCTAssertEqual(parts.map { String(decoding: $0.body, as: UTF8.self) }, "{\"name\":\"집\"}")
     }
 
+    #if os(macOS)
     private func shell(_ script: String, home: URL) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -104,4 +105,5 @@ final class SshCommandsTests: XCTestCase {
         XCTAssertThrowsError(try SshCommands.unauthorize("short'"))
         XCTAssertThrowsError(try SshCommands.authorize("ssh-ed25519 x'; rm -rf ~"))
     }
+    #endif
 }

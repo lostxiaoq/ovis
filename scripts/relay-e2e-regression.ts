@@ -61,6 +61,9 @@ if (skewAt !== -1) {
   await $`git worktree add --detach ${tree} ${tag}`.cwd(repo);
   try {
     await $`bun install --frozen-lockfile`.cwd(tree);
+    // an install of the tag puts its release's Rust PTY host in place (every plugin install, update and install.sh run):
+    // without it the old PC mirrors herdr's panes, a mode no install of that release runs in
+    if (existsSync(join(tree, "scripts/pty-sidecar.ts"))) await $`bun scripts/pty-sidecar.ts install --strict`.cwd(tree);
     const run = await $`bun ${import.meta.path}`.cwd(repo).env({ ...process.env, RELAY_E2E_SERVER_DIR: tree }).nothrow();
     process.exitCode = run.exitCode;
   } finally {
@@ -343,7 +346,10 @@ async function main(): Promise<void> {
     // name that opens #4909's words and Retry, never a card over the list that names no PC
     const lostMark = page.locator(".machine-group header .machine-lost");
     const listCard = page.locator("#workspace-drawer > .error-state");
-    await frames(page, "the lost carrier told once its grace ran out", async () => await lostMark.count() + await listCard.count() > 0, 15_000);
+    // the session is held for a resume (DESIGN 2.5), so the roster's event stream outlives the carrier and says nothing:
+    // the first read to fail is the roster's next backstop read (STREAM_BACKSTOP_MS, 30 s, lib/useMachineRoster.ts), and
+    // the row tells CARRIER_GRACE_MS (10 s) after it, well inside the 60 s resume window
+    await frames(page, "the lost carrier told once its grace ran out", async () => await lostMark.count() + await listCard.count() > 0, 45_000);
     if (evidence) await phoneDrawerShots(page, "task-23-carrier-lost");
     assert.equal(await listCard.count(), 0, "no card over the list for a lost carrier");
     assert.equal(await lostMark.getAttribute("aria-label"), "Could not reach this machine");

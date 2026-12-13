@@ -1,10 +1,11 @@
-import { errorResponse, jsonResponse, setRequestRoute } from "../platform/http.ts";
-import { forgetPageMedia } from "../services/files/file-view.ts";
+import { jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { errorResponse } from "../herdr/worded-errors.ts";
+import { forgetPageMedia } from "../services/files/file-page.ts";
 import { handleAuthRequest } from "../services/access/auth.ts";
 import { handlePendingRequest } from "../account/pending-routes.ts";
 import { handleJoinSeen, JOIN_SEEN_PATH } from "../services/access/join-notices.ts";
 import { handleTailnetNodeRequest } from "../services/access/tailnet-nodes.ts";
-import { handleDeviceRequest } from "../services/access/devices.ts";
+import { handleDeviceRequest } from "../services/access/device-requests.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 
 /** Signing in and out, and the devices of this PC: waiting ones, joins seen, tailnet nodes and the paired ones. */

@@ -12,6 +12,7 @@ import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { waitUntil, withBrowserPage } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage, themeSide } from "./settings-page.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 const SEND_GRACE_MS = 24 * 60 * 60 * 1_000;
 
@@ -77,7 +78,7 @@ export async function checkTelemetrySettings(browser: Browser): Promise<void> {
       now: () => fixtureNow,
       noticeGraceMs: SEND_GRACE_MS,
     });
-    server = createServer({
+    server = createServer({ distDir: runClientDir(),
       port: 0,
       hostname: "127.0.0.1",
       token: "",
@@ -214,5 +215,6 @@ export async function checkTelemetrySettings(browser: Browser): Promise<void> {
 
 // Focused QA entry point, e.g. `bun run check run --build bun scripts/telemetry-regression.ts`.
 if (import.meta.main) {
+  await ensureBuiltClient("telemetry-regression");
   await withLiveBrowser({ tempPrefix: "ovis-telemetry-main-", server: false, args: ["--no-sandbox", "--accept-lang=en-US"] }, ({ browser }) => checkTelemetrySettings(browser));
 }

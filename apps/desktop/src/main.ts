@@ -7,7 +7,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readSaved } from "../../../packages/protocol/desktop-command-listener.ts";
 import { isFile, processStartSync } from "../../../packages/protocol/desktop-process.ts";
-import { choosePort, coreEnv, coreSession, endLeftover, installCore, layout, openLog, processCommand, serverEnv, startCore, startServer, stopServer, writeSaved, type RunningServer } from "./children.ts";
+import { choosePort, coreEnv, endLeftover, layout, openLog, processCommand, serverEnv, settleLaunch, startAppCore, startServer, stopServer, writeSaved, type RunningServer } from "./children.ts";
 import { accountServiceOf, startLoopbackSignIn, type LoopbackSignIn } from "./accountSignIn.ts";
 import { awakeLabel, DESKTOP_ACTIVITY_FILE, holdAwake, readAwakeSettings, readWorking, writeAwakeSettings, type AwakeSettings } from "./awake.ts";
 import { readUpdateChannel, type UpdateChannel } from "../../../packages/protocol/update.ts";
@@ -24,6 +24,8 @@ import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, readLinkBrowser
 import { homedir, userInfo } from "node:os";
 import { commandState, installCommand, READ_TERMINAL_PATH, readMacShellPath, SHELL_PATH_SCRIPT, shellPath, writeLauncher, type CommandHost } from "./terminalCommand.ts";
 import { readStagingProfile } from "./stagingProfile.ts";
+import { APP_SESSION, APP_SESSION_FILE, SHARED_SESSION } from "../../../packages/hc/app-session.ts";
+import { chosenSession, probeCore, sessionState, switchSession, type Choice, type SwitchResult } from "./coreSession.ts";
 import { WINDOW_SECRET_HEADER } from "../../../packages/protocol/machines.ts";
 
 type StepState = "pending" | "ok" | "failed";
@@ -144,7 +146,7 @@ function writeCommand(): void {
       desktopJson: savedPath,
       stateDir,
       configDir: join(app.getPath("userData"), "cli-settings"),
-      coreSession: coreSession(process.env),
+      coreSession: sessionState(process.env, app.getPath("userData")).session,
       accountService: process.env["OVIS_ACCOUNT_SERVICE_URL"]?.trim() || null,
     });
   } catch (error) {
@@ -234,7 +236,7 @@ function lifecycle(task: () => Promise<void>): Promise<void> {
   return busy;
 }
 
-const start = () => lifecycle(launch);
+const start = () => lifecycle(() => launch());
 
 const restart = () => lifecycle(async () => {
   const running = server;
@@ -243,7 +245,65 @@ const restart = () => lifecycle(async () => {
   await launch();
 });
 
-async function launch(): Promise<void> {
+/** why the last switch of session (Settings → Runtime) did not happen, which Settings shows, or null */
+let sessionRefusal: string | null = null;
+
+/**
+ * Settings → Runtime's switch between the app's own session and the shared one (coreSession.ts switchSession): the
+ * target is probed with S3's lock through the app's own server binary before anything stops, and no core is stopped.
+ * Settles once the switch is over: a refusal before anything stopped answers the page that asked; otherwise the page
+ * is loaded anew on whichever session the app ends on.
+ */
+async function switchSessions(): Promise<SwitchResult> {
+  const userData = app.getPath("userData");
+  const { offer } = sessionState(process.env, userData);
+  if (offer === null) return { switched: false, refusal: "there is no session to switch to", restored: true };
+  const from = chosenSession(userData);
+  const to = offer === "shared" ? SHARED_SESSION : APP_SESSION;
+  const served = async (session: Choice): Promise<string | null> => {
+    await launch(session);
+    return server !== null ? null : status.detail || "the Ovis server did not start";
+  };
+  // the switch's own answer; a lifecycle already under way runs none, and says so
+  let answer: (result: SwitchResult) => void = () => {};
+  const switching = new Promise<SwitchResult>((resolve) => { answer = resolve; });
+  await lifecycle(async () => {
+    answer(await switchSession(userData, from, to, {
+      probe: (session) => probeCore([programs.serverBinary, "core-free"], coreEnv(process.env, session)),
+      stopServer: async () => {
+        const running = server;
+        server = null;
+        if (running) await stopServer(running);
+      },
+      launch: served,
+      // said before the page loads again, so Settings shows why it stayed; restored only where its server serves again
+      restore: async (session, refusal) => {
+        sessionRefusal = refusal;
+        return served(session);
+      },
+    }));
+  });
+  answer({ switched: false, refusal: "Ovis was busy starting or stopping", restored: true });
+  const result = await switching;
+  sessionRefusal = result.switched ? null : result.refusal;
+  // neither session served: the connection screen says both reasons, and its Try again starts Ovis on the session it had
+  if (!result.switched && !result.restored) {
+    setStatus({ server: "failed", detail: `Ovis could not switch to hc session ${to} (${result.refusal}), nor start again on ${from} (${result.restoreFailure}). Try again starts it on ${from}.` });
+    showConnect();
+  }
+  writeCommand();
+  return result;
+}
+
+/**
+ * Starts the app's core and server, on `session` where the switch names one, else on the session the install chose.
+ * Every start goes through here, Try again's included: one that rejects says so on the connection screen.
+ */
+function launch(session?: Choice): Promise<void> {
+  return settleLaunch(() => launchOnce(session), (reason) => setStatus({ ...(status.core === "pending" ? { core: "failed" } : {}), server: "failed", detail: reason }));
+}
+
+async function launchOnce(session?: Choice): Promise<void> {
   setStatus({ core: "pending", server: "pending", detail: "" });
   showConnect();
   let log: WriteStream | null = null;
@@ -255,10 +315,10 @@ async function launch(): Promise<void> {
     // Probe alongside core startup; a slow profile need not add its full wait to the server start.
     const startupPath = process.platform === "darwin" ? terminalPath() : Promise.resolve(null);
     let hc: string;
+    const chosen = session ?? chosenSession(app.getPath("userData"));
     try {
       log = openLog(join(logs, "ovis.log"));
-      hc = await installCore(programs.hc, join(app.getPath("userData"), "bin"), coreEnv(process.env), log);
-      await startCore(hc, coreEnv(process.env), log);
+      hc = await startAppCore(programs.hc, app.getPath("userData"), coreEnv(process.env, chosen), log);
       setStatus({ core: "ok" });
     } catch (error) {
       setStatus({ core: "failed", detail: message(error) });
@@ -269,7 +329,7 @@ async function launch(): Promise<void> {
     const path = await startupPath;
     const port = await choosePort(saved.port);
     try {
-      const env = await serverEnv(process.env, { hc, stateDir, port, terminalPath: async () => path, windowSecret, ...(commandLauncher === null ? {} : { commandDir }) });
+      const env = await serverEnv(process.env, { hc, stateDir, port, session: chosen, appSessionFile: join(app.getPath("userData"), APP_SESSION_FILE), terminalPath: async () => path, windowSecret, ...(commandLauncher === null ? {} : { commandDir }) });
       if (quitting) return;
       // recorded as soon as it runs, so a crash of the app before it listens still leaves its pid behind
       const running = await startServer(programs, { ...env, OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
@@ -551,7 +611,7 @@ function admitRelays(): void {
 /**
  * The server's own pages in this app's windows send the launch's secret with each request and socket to that server, so
  * it can tell them from any other program on this PC that reaches its loopback address: only they may open, sign for
- * and drive the account PCs the window opened (docs/account.md "The desktop app"). Never to another address, and never
+ * and drive the account PCs the window opened (docs/account.md "The desktop app opens a saved relay pairing immediately"). Never to another address, and never
  * from a file the server shows at its address (an opaque origin).
  */
 function markOwnWindow(): void {
@@ -920,6 +980,12 @@ if (!app.requestSingleInstanceLock()) {
   });
   ipcMain.on("ovis:browser-open", (event, url: unknown) => {
     if (serverPage(event.senderFrame) && typeof url === "string") void openWebLink(url);
+  });
+  // Settings → Runtime: the session the app's core runs on, and the switch to the shared one (coreSession.ts); only the server's own page
+  ipcMain.handle("ovis:session", (event) => serverPage(event.senderFrame) ? (({ offer, note }) => ({ offer, note, refusal: sessionRefusal }))(sessionState(process.env, app.getPath("userData"))) : null);
+  ipcMain.handle("ovis:session-switch", (event) => {
+    if (!serverPage(event.senderFrame)) throw new Error("Switching sessions is not offered here");
+    return switchSessions();
   });
   // Settings → About → Terminal command (terminalCommand.ts): only the server's own page, and only once the launcher is written
   ipcMain.handle("ovis:command", (event) => serverPage(event.senderFrame) && commandLauncher !== null ? commandState(commandHost(commandLauncher)) : null);

@@ -22,13 +22,13 @@ export interface RelayDevice {
   readonly label: string;
   readonly server_public_key: string;
   readonly relay: string;
-  readonly name?: string;
+  readonly name?: string | undefined;
   /** the account key a link was sent for, before the PC's answer came: tried once if the PC refuses this key (apps/web/src/lib/account/join.ts) */
   readonly pending_key?: { readonly private_key: CryptoKey; readonly public_spki: string };
   /** the account this PC confirmed this pairing is a member of (a link it applied, or its account status): what leaving and disconnecting count as reached */
   readonly account?: string;
   readonly introduced_at?: number;
-  readonly direct?: readonly string[];
+  readonly direct?: readonly string[] | undefined;
   /** Ovis's relays the PC named in its last AUTH_OK (shared/relay-regions.ts hintedRelays): the ones a connection races */
   readonly relays?: readonly string[];
   /**
@@ -57,13 +57,16 @@ export interface RelayDevice {
 /**
  * One connection's observation: when it was made (an admission stamp: this device's clock, always past every stamp it gave
  * the same PC key before, so it orders admissions though the clock repeats or goes back), whether the PC stated the digest,
- * and the record its final WELCOME carried, unchecked.
+ * the record its final WELCOME carried, unchecked, the suite the connection negotiated (absent: suite 1, as every
+ * observation saved before suite 2 ran), and whether this client left suite 2 out itself (`classical_only`).
  */
 export interface SuiteObservation {
   readonly id: string;
   readonly at: number;
   readonly checked: boolean;
   readonly record?: unknown;
+  readonly suite?: number;
+  readonly classical_only?: true;
 }
 
 export interface RelayDeviceStore {

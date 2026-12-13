@@ -136,7 +136,7 @@ describe("copyText", () => {
     clipboardApi(undefined);
     const calls: Array<{ plugin: string; method: string; options?: Record<string, unknown> }> = [];
     installNativeClipboard("ios", async (plugin, method, options) => {
-      calls.push({ plugin, method, options });
+      calls.push({ plugin, method, ...(options === undefined ? {} : { options }) });
       return {};
     });
     expect(await copyText("native ios copy")).toBe(true);

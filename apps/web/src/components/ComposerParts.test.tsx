@@ -3,6 +3,7 @@ import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
 import * as settingsModule from "../lib/settings.ts";
+import { type Settings, DEFAULT_SETTINGS } from "../lib/settings-model.ts";
 import * as commandsModule from "../lib/usePaneCommands.ts";
 import * as usageModule from "../lib/usage.ts";
 import * as voiceModule from "./VoiceInput.tsx";
@@ -23,7 +24,7 @@ const COMMANDS: SlashCommand[] = [
   { name: "docs", description: "an at skill", source: "skill", trigger: "@" },
 ];
 let page: Page;
-let settings: settingsModule.Settings;
+let settings: Settings;
 
 beforeEach(() => {
   page = openPage("https://ovis.test/");
@@ -40,7 +41,7 @@ beforeEach(() => {
   spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
   spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
   spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
-  settings = { ...settingsModule.DEFAULT_SETTINGS, showUsage: false };
+  settings = { ...DEFAULT_SETTINGS, showUsage: false };
   spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
   spyOn(commandsModule, "usePaneCommands").mockReturnValue(COMMANDS);
   spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
@@ -202,7 +203,7 @@ it("draws the status row: the offline sentence, plan mode, the tasks count, and 
   expect(page.one(".composer-status-hint").textContent).toBe("· Connecting…");
   expect(status().dataset.hint).toBe("offline");
   await page.type(box(), "");
-  await page.render(<Composer {...props({ agentStatus: "working", backgroundTasks: 2, metadata: { permission_mode: "plan" } as ComposerProps["metadata"] })} />);
+  await page.render(<Composer {...props({ agentStatus: "working", backgroundTasks: 2, metadata: { permission_mode: "plan" } as NonNullable<ComposerProps["metadata"]> })} />);
   expect(status().dataset.offline).toBeUndefined();
   expect(status().dataset.status).toBe("working");
   expect(page.one(".composer-mode.is-text").textContent).toBe("·Plan mode");

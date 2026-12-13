@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 
 import type { TailnetNodesAnswer } from "../../../../packages/protocol/tailnet-nodes.ts";
-import { ApiError, fetchTailnetNodes } from "./api.ts";
+import { ApiError } from "@ovis/sdk/host";
+import { fetchTailnetNodes } from "./api.ts";
 import type { MachineSessionRegistry } from "./machineSession.ts";
-import { ADDED_POLL_MS } from "../components/AccountSection.tsx";
+import { ADDED_POLL_MS } from "../components/AddThisPc.tsx";
 
 /**
  * The tailnet nodes this PC keeps out and the one asking on the card (apps/host/services/access/tailnet-nodes.ts), read every ADDED_POLL_MS

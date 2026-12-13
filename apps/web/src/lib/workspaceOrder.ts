@@ -80,12 +80,12 @@ interface Hold {
   legacy: boolean;
   settleMark: number | null;
   /** the last roster's evidence when the newest move with a receipt since the hold last settled was sent; undefined until one */
-  sent?: Evidence | null;
-  inFlight?: Evidence | null;
+  sent?: Evidence | null | undefined;
+  inFlight?: Evidence | null | undefined;
   /** Keep a possible restart read even if the old boot sends another roster before recovery. */
-  restart?: OrderRead;
+  restart?: OrderRead | undefined;
   /** A recovered batch can have a different set of workspaces from what later drags saw. */
-  rebased?: string[];
+  rebased?: string[] | undefined;
 }
 interface PcOrder {
   shown: string[] | null;

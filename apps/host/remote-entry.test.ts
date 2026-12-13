@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { join as winJoin } from "node:path/win32";
@@ -56,9 +56,11 @@ describe("remote entry startup lock", () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "remote-entry-"));
     const socket = resolve(join(home, "config", "herdr", "herdr.sock"));
-    descriptor = join(home, ".config/herdr-web-ui/bridges", createHash("sha256").update(socket).digest("hex") + ".json");
+    descriptor = join(home, ".ovis/bridges", createHash("sha256").update(socket).digest("hex") + ".json");
     lock = descriptor + ".lock";
-    mkdirSync(join(home, ".config/herdr-web-ui/bridges"), { recursive: true });
+    // the account's own, as the bridge's check requires (this PC's umask may leave them group-writable)
+    mkdirSync(join(home, ".ovis/bridges"), { recursive: true, mode: 0o700 });
+    chmodSync(join(home, ".ovis"), 0o700);
   });
   afterEach(async () => {
     for (const other of others.splice(0)) { await other.stdin.end(); await other.exited; }
@@ -272,7 +274,7 @@ describe("remote entry startup lock", () => {
   it.skipIf(process.platform === "win32")("stops a bridge it could not register", async () => {
     const herdr = fakeHerdr();
     try {
-      const registered = join(home, ".config/herdr-web-ui/bridges", createHash("sha256").update(herdr.socket).digest("hex") + ".json");
+      const registered = join(home, ".ovis/bridges", createHash("sha256").update(herdr.socket).digest("hex") + ".json");
       // a guard this start cannot open stands for one left by another account
       mkdirSync(guardPath(registered));
       const run = await start();

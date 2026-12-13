@@ -8,8 +8,8 @@ import { pcLinksDeviceKey, type PcLinks } from "../../../../packages/protocol/pc
 import { getTransport, setTransport } from "../lib/transport.ts";
 import type { DesktopKeyPcs } from "../lib/account/desktopPcs.ts";
 import * as api from "../lib/api.ts";
-import { memoryAccountStore } from "../lib/account/store.ts";
-import { AccountService } from "../lib/account/service.ts";
+import { memoryAccountStore } from "../../../../packages/account/store.ts";
+import { AccountService } from "../../../../packages/account/service.ts";
 import { signedInAccount } from "../lib/account/useAccountPcs.ts";
 import { ACCOUNT_PCS_CHANGED_EVENT } from "../lib/account/myPcs.ts";
 import { indexedDeviceStore } from "../lib/relay/device.ts";
@@ -27,6 +27,8 @@ import { createDeviceListStore, RelayOrbitMap, RelayOrbitStage } from "./RelayOr
 import { HeaderPcSwitch } from "./HeaderPcSwitch.tsx";
 
 const machines: Machine[] = [{ id: "local", kind: "local", name: "Home", server_id: "a".repeat(32), enabled: true, state: "connected", error: null, snapshot: null }];
+// the home machine without its server id: what a relay tree or a keyless SSH registration starts from
+const { server_id: _home, ...keyless } = machines[0]!;
 const pcs = ["Desk", "Lab"].map((name, i) => ({
   name, server_id: (i ? "c" : "b").repeat(32), server_public_key: "key", relay: "wss://relay.example",
   offline: false, outdated: false, paired: false, linked: false, listed: true, joined: true as const,
@@ -115,7 +117,7 @@ it("reads each On PC's links over its own session: a PC another reaches live is 
   const [desk, lab] = [pcs[0]!.server_id, pcs[1]!.server_id];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs }), admit: async () => {} };
   // Desk is open in this window; the check finds Lab off, but Desk holds an SSH session to Lab and a phone of the account
-  const roster: Machine[] = [...machines, { ...machines[0]!, id: windowPcId(desk), kind: "relay", name: "Desk", server_id: undefined, relay: { server_id: desk, relay: "wss://relay.example" } }];
+  const roster: Machine[] = [...machines, { ...keyless, id: windowPcId(desk), kind: "relay", name: "Desk", relay: { server_id: desk, relay: "wss://relay.example" } }];
   const answer: PcLinks = { v: 1, checked_at: new Date().toISOString(), browsers: [],
     links: [{ id: "to-lab", name: "Lab link", kind: "ssh", state: "connected", server_id: lab }],
     devices: [{ account_device_key: pcLinksDeviceKey("phone-key"), connected: true, route: "relay" }] };
@@ -160,7 +162,7 @@ it("says On for a link-row PC another PC reaches live in the sidebar, Settings a
   const [desk, lab] = [pcs[0]!.server_id, pcs[1]!.server_id];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs }), admit: async () => {} };
   // the desktop window opens both by its key: Desk as a tree, Lab only a link row, which its check finds off
-  const roster: Machine[] = [...machines, { ...machines[0]!, id: windowPcId(desk), kind: "relay", name: "Desk", server_id: undefined, relay: { server_id: desk, relay: "wss://relay.example" } }];
+  const roster: Machine[] = [...machines, { ...keyless, id: windowPcId(desk), kind: "relay", name: "Desk", relay: { server_id: desk, relay: "wss://relay.example" } }];
   const desktop = { pcs: [{ server_id: desk, name: "Desk" }, { server_id: lab, name: "Lab" }], failures: new Map(), accountOff: new Set<string>(), account: "acct", signInAgain: null,
     status: new Map([[lab, { kind: "offline" as const, reason: "pc" as const, at: 1 }]]), recheck: noop, remove: noop, restore: noop, fallbackFor: () => false };
   const answer: PcLinks = { v: 1, checked_at: new Date().toISOString(), browsers: [], devices: [],
@@ -198,7 +200,7 @@ it("says On for a PC another PC reaches live on the list and the sidebar while t
   const [desk, lab] = [pcs[0]!.server_id, pcs[1]!.server_id];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs }), admit: async () => {} };
   // the desktop window opens both by its key: Desk as a tree, Lab only a link row, which its check finds off
-  const roster: Machine[] = [...machines, { ...machines[0]!, id: windowPcId(desk), kind: "relay", name: "Desk", server_id: undefined, relay: { server_id: desk, relay: "wss://relay.example" } }];
+  const roster: Machine[] = [...machines, { ...keyless, id: windowPcId(desk), kind: "relay", name: "Desk", relay: { server_id: desk, relay: "wss://relay.example" } }];
   const desktop = { pcs: [{ server_id: desk, name: "Desk" }, { server_id: lab, name: "Lab" }], failures: new Map(), accountOff: new Set<string>(), account: "acct", signInAgain: null,
     status: new Map([[lab, { kind: "offline" as const, reason: "pc" as const, at: 1 }]]), recheck: noop, remove: noop, restore: noop, fallbackFor: () => false };
   const answer: PcLinks = { v: 1, checked_at: new Date().toISOString(), browsers: [], devices: [],
@@ -239,7 +241,7 @@ it("says On for a PC another PC reaches live in the header's PC switch while the
   const [desk, lab] = [pcs[0]!.server_id, pcs[1]!.server_id];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs }), admit: async () => {} };
   // the desktop window opens both by its key: Desk as a tree, Lab only a link row, which its check finds off
-  const roster: Machine[] = [...machines, { ...machines[0]!, id: windowPcId(desk), kind: "relay", name: "Desk", server_id: undefined, relay: { server_id: desk, relay: "wss://relay.example" } }];
+  const roster: Machine[] = [...machines, { ...keyless, id: windowPcId(desk), kind: "relay", name: "Desk", relay: { server_id: desk, relay: "wss://relay.example" } }];
   const desktop = { pcs: [{ server_id: desk, name: "Desk" }, { server_id: lab, name: "Lab" }], failures: new Map(), accountOff: new Set<string>(), account: "acct", signInAgain: null,
     status: new Map([[lab, { kind: "offline" as const, reason: "pc" as const, at: 1 }]]), recheck: noop, remove: noop, restore: noop, fallbackFor: () => false };
   const answer: PcLinks = { v: 1, checked_at: new Date().toISOString(), browsers: [], devices: [],
@@ -273,7 +275,7 @@ it("says On for an SSH PC of this host's that no account row lists while another
   const [desk, nas] = [pcs[0]!.server_id, "e".repeat(32)];
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs }), admit: async () => {} };
   // this host's SSH session to the NAS, an Ovis PC of no account here, keeps failing; Desk holds a live SSH link to it
-  const roster: Machine[] = [...machines, { ...machines[0]!, id: windowPcId(desk), kind: "relay", name: "Desk", server_id: undefined, relay: { server_id: desk, relay: "wss://relay.example" } },
+  const roster: Machine[] = [...machines, { ...keyless, id: windowPcId(desk), kind: "relay", name: "Desk", relay: { server_id: desk, relay: "wss://relay.example" } },
     { ...machines[0]!, id: "nas", kind: "ssh", name: "Nas", server_id: nas, target: { destination: "me@nas.lan" }, state: "reconnecting",
       error: "ssh: connect to host nas.lan port 22: Connection refused" }];
   const answer: PcLinks = { v: 1, checked_at: new Date().toISOString(), browsers: [], devices: [],
@@ -413,8 +415,8 @@ it("draws the same satellites, device dots and head from either PC, one shared m
   const [a, b, nas] = [pcs[0]!.server_id, pcs[1]!.server_id, "e".repeat(32)];
   const directory = pcs.map(pc => ({ ...pc }));
   const source = { account: async () => "acct", list: async () => ({ account: "acct", pcs: directory }), admit: async () => {} };
-  const ssh = (id: string, name: string, server_id?: string): Machine => ({ ...machines[0]!, id, kind: "ssh", name, target: { destination: `me@${id}.lan` },
-    ...(server_id === undefined ? { server_id: undefined } : { server_id }) });
+  const ssh = (id: string, name: string, server_id?: string): Machine => ({ ...keyless, id, kind: "ssh", name, target: { destination: `me@${id}.lan` },
+    ...(server_id === undefined ? {} : { server_id }) });
   const phone: PairedDevice = { id: "phone-row", label: "Phone", role: "drive", created_at: "2026-12-01T00:00:00Z", last_seen_at: null, current: false,
     through_account: true, account_device_key: "phone-key", connection: { route: "relay", rtt_ms: 5, since: "2026-12-09T00:00:00Z" } };
   const chrome: PairedDevice = { id: "chrome", label: "Chrome", role: "drive", created_at: "2026-12-01T00:00:00Z", last_seen_at: new Date().toISOString(), current: false };
@@ -431,7 +433,7 @@ it("draws the same satellites, device dots and head from either PC, one shared m
     for (const [centre, other] of [[a, b], [b, a]] as const) {
       const local: Machine = { ...machines[0]!, server_id: centre };
       const roster: Machine[] = [local, ...own[centre]!.roster,
-        { ...machines[0]!, id: windowPcId(other), kind: "relay", name: "Other", server_id: undefined, relay: { server_id: other, relay: "wss://relay.example" } }];
+        { ...keyless, id: windowPcId(other), kind: "relay", name: "Other", relay: { server_id: other, relay: "wss://relay.example" } }];
       const answer = pcLinks([{ ...machines[0]!, server_id: other }, ...own[other]!.roster], own[other]!.devices);
       setTransport({ ...before, fetch: async () => Response.json(answer) });
       const devices = createDeviceListStore();

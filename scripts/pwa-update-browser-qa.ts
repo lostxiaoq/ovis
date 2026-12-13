@@ -1,4 +1,3 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -8,12 +7,15 @@ import { Database } from "bun:sqlite";
 import { chromium, type CDPSession } from "playwright-core";
 import { herdrRpc, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 import { chromePath } from "./chrome-path.ts";
+import { ensureBuiltClient } from "./built-client.ts";
 
 const repo = resolve(import.meta.dir, "..");
+// the client the copy starts from: the checkout's when current, else one built for this run
+const current = await ensureBuiltClient("pwa-update-browser-qa");
+await import("./test-herdr.ts");
 const root = mkdtempSync(join(tmpdir(), "ovis-pwa-"));
 const app = join(root, "app");
 const baseline = join(root, "baseline");
-const current = join(repo, "dist");
 const evidence = process.env.UI_EVIDENCE_DIR;
 const thread = "01a12d00-0000-7000-9000-000000000001";
 const codexHome = join(root, "codex-home");
@@ -128,7 +130,8 @@ try {
   await Promise.all([processReady, herdrRpc("pane.send_text", { pane_id: pane, text: `${standIn} resume ${thread}\n` })]);
   await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "codex", state: "idle", agent_session_path: transcript });
   const application: typeof import("../apps/host/index.ts") = await import(pathToFileURL(join(app, "apps/host/index.ts")).href);
-  server = application.createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), codexHome });
+  // the copy's own dist/, which the test swaps: never the one OVIS_ASSETS would name
+  server = application.createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), codexHome, distDir: join(app, "dist") });
   const origin = `http://127.0.0.1:${server.port}`;
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
 

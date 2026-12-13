@@ -13,9 +13,16 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { concatBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { toBase64Url } from "../crypto/relay-pair-sas.ts";
 import { MAX_FRAME_BYTES } from "./relay-mux.ts";
+import type { ResumeTrafficKeys } from "../crypto/resume-keys.ts";
 
 export type ClientSecureChannelOptions = Omit<ClientOptions, "minimumMode">;
-export type DaemonSecureChannelOptions = Omit<DaemonOptions, "minimumMode">;
+export type DaemonSecureChannelOptions = Omit<DaemonOptions, "minimumMode" | "hybrid"> & {
+  /**
+   * The suites this PC accepts, strongest first (apps/host/relay/suites.ts): read once per connection, as its hello
+   * arrives, and that one reading decides whether suite 2 is answered and is what `acceptedSuites` returns. [1] without it.
+   */
+  readonly suites?: () => readonly number[];
+};
 
 export const MAX_CARRIER_BINARY_BYTES = protectedRecordByteLength(MAX_FRAME_BYTES);
 export const MAX_CARRIER_TEXT_BYTES = 4 * Math.ceil(MAX_CARRIER_BINARY_BYTES / 3);
@@ -31,6 +38,8 @@ const DAEMON_RECORD_FAILURE_CLOSE_CODE = 1011;
 let handshakeInboundBytes = 0;
 
 const BINDING_DOMAIN = utf8ToBytes("ovis-relay-channel-binding/1");
+const HYBRID_BINDING_DOMAIN = utf8ToBytes("ovis-relay-channel-binding/2");
+const CLASSICAL_SUITES: readonly number[] = [1];
 
 /**
  * The two Noise handshake messages one end of a channel sent and accepted, as the carrier saw them.
@@ -41,10 +50,12 @@ const BINDING_DOMAIN = utf8ToBytes("ovis-relay-channel-binding/1");
 interface HandshakeRecord {
   hello?: string;
   /** the hello's exact bytes, taken once as it passed the wrapper, before anything parsed it: what `helloDigest` hashes */
-  helloBytes?: Uint8Array;
-  ready?: string;
+  helloBytes?: Uint8Array | undefined;
+  ready?: string | undefined;
   /** the client's latest inbound handshake text: the ready the vendor accepts is the one that opens it */
   latest?: string;
+  /** a PC's one reading of the suites it accepts, taken as the hello arrived */
+  suites?: readonly number[];
 }
 const bindings = new WeakMap<Channel, { record: HandshakeRecord; serverPublicKey: Uint8Array }>();
 
@@ -85,13 +96,18 @@ const lengthPrefixed = (bytes: Uint8Array): Uint8Array => {
 };
 
 /**
- * 32 bytes both ends of one protected handshake agree on and nobody else can make them share:
- * SHA-256 over a domain, the PC's static key and the two handshake messages. The pairing by
- * comparing digits (shared/relay-pair-sas.ts) is bound to it.
+ * 32 bytes both ends of one protected handshake agree on and nobody else can make them share. Suite 1: SHA-256 over a
+ * domain, the PC's static key and the two handshake messages, unchanged so an older peer agrees. Suite 2: SHA-256 over
+ * another domain, the PC's static key and the handshake hash, which covers both messages and the prologue. The pairing
+ * by comparing digits (shared/relay-pair-sas.ts) is bound to it.
  */
 export function channelBinding(channel: Channel): Uint8Array | undefined {
   const entry = bindings.get(channel);
   if (!entry || !channel.isOpen() || channel.securityMode() !== "protected") return;
+  if (channel.suite() === 2) {
+    const hash = channel.handshakeHash();
+    return hash && sha256(concatBytes(HYBRID_BINDING_DOMAIN, entry.serverPublicKey, hash));
+  }
   const hello = handshakeMessage(entry.record.hello);
   const ready = handshakeMessage(entry.record.ready);
   if (!hello || !ready) return;
@@ -108,10 +124,20 @@ export function helloDigest(channel: Channel): string | undefined {
   return bytes && toBase64Url(sha256(bytes));
 }
 
+/** The suites a PC's channel accepted, read once as its hello arrived: what the suite record it sends must list. */
+export function acceptedSuites(channel: Channel): readonly number[] {
+  return bindings.get(channel)?.record.suites ?? CLASSICAL_SUITES;
+}
+
 interface CarrierGuard {
   readonly transport: Transport;
   readonly endHandshake: () => void;
   readonly isClosed: () => boolean;
+  /**
+   * The channel over this carrier, once it exists: a refused message closes the carrier through it, so its cipher
+   * states are cleared before the real socket closes.
+   */
+  readonly bind: (channel: { close(code?: number, reason?: string): void }) => void;
 }
 
 /**
@@ -138,8 +164,11 @@ function guardCarrier(real: Transport, closeCode: () => number, budget: boolean,
     closed = true;
     closing.reject(new Error("Carrier closed"));
   };
+  let owner: { close(code?: number, reason?: string): void } | undefined;
   const refuse = (code: number, reason: string) => {
     if (closed) return;
+    // the channel clears its keys and then closes this guard's transport, which closes the real one
+    if (owner) { owner.close(code, reason); return; }
     markClosed();
     real.close(code, reason);
   };
@@ -191,7 +220,7 @@ function guardCarrier(real: Transport, closeCode: () => number, budget: boolean,
     transport.onclose?.(code, reason);
   };
   real.onerror = (error) => transport.onerror?.(error);
-  return { transport, endHandshake, isClosed: () => closed };
+  return { transport, endHandshake, isClosed: () => closed, bind: (channel) => { owner = channel; } };
 }
 
 function base64Bytes(text: string | ArrayBuffer): number {
@@ -249,6 +278,7 @@ export async function openClientSecureChannel(transport: Transport, options: Cli
       },
     },
   });
+  guard.bind(channel);
   bindings.set(channel, { record, serverPublicKey: importKey(options.daemonPublicKeyB64) });
   channel.onClose(rejectSends);
   const send = channel.send.bind(channel);
@@ -297,11 +327,13 @@ export function openDaemonSecureChannel(transport: Transport, options: DaemonSec
       if (record.hello === undefined) {
         record.hello = carrierText(data);
         record.helloBytes = bytes;
+        record.suites = options.suites?.() ?? CLASSICAL_SUITES;
       }
       return true;
     });
+  const { suites: _suites, ...vendorOptions } = options;
   const opening = openDaemon(guard.transport, {
-    ...options, minimumMode: "protected",
+    ...vendorOptions, minimumMode: "protected", hybrid: () => (record.suites ?? CLASSICAL_SUITES).includes(2),
     events: {
       ...options.events,
       // The vendor may finish a handshake whose carrier already closed; that channel never opens.
@@ -319,9 +351,178 @@ export function openDaemonSecureChannel(transport: Transport, options: DaemonSec
   // A refused handshake keeps counting until its carrier closes: the vendor may still queue.
   return opening.then((channel) => {
     if (guard.isClosed()) throw new Error("Connection closed during handshake");
+    guard.bind(channel);
     bindings.set(channel, { record, serverPublicKey: options.daemonKeyPair.publicKey });
     return channel;
   });
+}
+
+/**
+ * Why this end ends one of its carriers itself (a deadline, a full room, a stop, the relay's notice, a dropped send, a
+ * failed socket). It reaches the carrier's owner through the transport's `onerror`: the channel of its handshake, or
+ * the resume table for a resumed carrier, which takes the carrier out of what it holds, clears its keys and then closes
+ * its socket with this code and reason.
+ */
+export class CarrierRetired extends Error {
+  constructor(readonly code: number | undefined, readonly reason: string) {
+    super(reason);
+    this.name = "CarrierRetired";
+  }
+}
+
+/**
+ * The one way this end ends a carrier itself: its owner first, then the socket, which the owner's close has normally
+ * reached already and which closes here only for a carrier no owner holds yet (a handshake under way).
+ */
+export function retireCarrier(transport: Transport, closeSocket: (code?: number, reason?: string) => void,
+  code: number | undefined, reason: string): void {
+  transport.onerror?.(new CarrierRetired(code, reason));
+  closeSocket(code, reason);
+}
+
+/** The close an owner gives a carrier on `error`: a retirement's own code and reason, or `code` and `reason`. */
+export function retiredClose(error: unknown, code: number, reason: string): [number | undefined, string] {
+  return error instanceof CarrierRetired ? [error.code, error.reason] : [code, reason];
+}
+
+/** The longest first message read as an `e2ee_resume`: a request is about 250 bytes. */
+const RESUME_REQUEST_BYTES = 1024;
+
+function resumeRequestText(message: TransportMessage): string | undefined {
+  if (message.isBinary) return;
+  const size = typeof message.data === "string" ? message.data.length : message.data.byteLength;
+  if (size > RESUME_REQUEST_BYTES) return;
+  const text = carrierText(message.data);
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null && "type" in value && value.type === "e2ee_resume" ? text : undefined;
+  } catch { return; }
+}
+
+/**
+ * The PC's side of a new carrier: its first message decides. An `e2ee_resume` goes to `onResume`, which takes the
+ * carrier, and the promise resolves with null; anything else goes to the protected hello handler as before.
+ */
+export function openDaemonCarrier(transport: Transport,
+  options: DaemonSecureChannelOptions & { readonly onResume?: (text: string) => void }): Promise<Channel | null> {
+  const { onResume, onResumeKey, ...rest } = options;
+  // the split's resume key stays here until the channel is handed over: a handshake that fails after the split zeroes it
+  let exported: Uint8Array | undefined;
+  const zeroKey = (): void => {
+    exported?.fill(0);
+    exported = undefined;
+  };
+  const daemon: DaemonSecureChannelOptions = onResumeKey ? { ...rest, onResumeKey: (key) => { exported = key; } } : rest;
+  // the vendor's handoff rule, at the real handoff: the hook owns the key once it returns, and returns nothing
+  const handOver = (channel: Channel | null): Channel | null => {
+    const key = exported;
+    exported = undefined;
+    if (!key || !channel || !onResumeKey) {
+      key?.fill(0);
+      return channel;
+    }
+    let returned: unknown;
+    try {
+      returned = onResumeKey(key);
+      if (returned !== undefined) throw new TypeError("onResumeKey must take the key synchronously and return nothing");
+    } catch (error) {
+      // the hook did not take the key: it is zeroed, and the channel no caller will hold closes, its keys cleared first
+      key.fill(0);
+      try {
+        channel.close();
+      } catch {
+        // the socket may be closing already; the hook's failure is the one this open reports
+      }
+      // An async hook's promise is never awaited. Only now, with all three keys gone, is it observed (its own `then` is
+      // the hook's code), in this same turn so its rejection is not left unhandled.
+      if (returned !== undefined) {
+        try {
+          void Promise.resolve(returned).catch(() => undefined);
+        } catch {
+          // a value whose promise machinery throws is refused all the same; the handoff failure is the one reported
+        }
+      }
+      throw error;
+    }
+    return channel;
+  };
+  const wipe = (error: unknown): never => {
+    zeroKey();
+    throw error;
+  };
+  // The opener's end of the carrier. Every close the opener asks for before the channel is handed over ends this open,
+  // so the resume key nobody took is zeroed before the socket is: after the handover there is none left to zero.
+  const hello: Transport = {
+    send: (data) => transport.send(data),
+    close: (code, reason) => {
+      zeroKey();
+      transport.close(code, reason);
+    },
+    onmessage: null, onclose: null, onerror: null,
+  };
+  let first = true;
+  let resumed = false;
+  const taken = Promise.withResolvers<null>();
+  transport.onmessage = (message) => {
+    if (resumed) return;
+    if (first && onResume) {
+      first = false;
+      const text = resumeRequestText(message);
+      if (text !== undefined) {
+        resumed = true;
+        // the hello handler never saw a byte: told the carrier is not its own, it lets go
+        hello.onclose?.(4000, "resumed");
+        // the carrier is the hook's once it returns; a hook that throws fails this open, never the carrier's message
+        try {
+          onResume(text);
+        } catch (error) {
+          taken.reject(error);
+          return;
+        }
+        taken.resolve(null);
+        return;
+      }
+    }
+    return hello.onmessage?.(message);
+  };
+  transport.onclose = (code, reason) => { if (!resumed) hello.onclose?.(code, reason); };
+  transport.onerror = (error) => { if (!resumed) hello.onerror?.(error); };
+  // a resumed carrier settles as its hook did, whichever of the two the race reads first
+  const opening = openDaemonSecureChannel(hello, daemon).catch((error: unknown) => {
+    if (resumed) return taken.promise;
+    throw error;
+  });
+  return Promise.race([opening, taken.promise]).then(handOver, wipe);
+}
+
+/**
+ * A protected channel from the two keys of a resume, open at once on `transport`, behind the same size guard as a
+ * channel from a handshake. A text message on it goes to `onText` and never reaches the record parser: the repeats of
+ * a request or an answer that a resumed carrier may see. `binaryCiphertext` is what every client that offers resume
+ * asks for and every PC selects (the vendor's protected hello).
+ */
+export function openKeyedChannel(transport: Transport, options: {
+  readonly role: "client" | "daemon";
+  /** The resume's key handle: opened once here, its keys move into the channel's cipher states. */
+  readonly keys: ResumeTrafficKeys;
+  readonly events: NonNullable<ClientSecureChannelOptions["events"]>;
+  readonly onText: (text: string) => void;
+}): Channel {
+  const closeCode = options.role === "client" ? PROTECTED_RECORD_FAILED_CLOSE_CODE : DAEMON_RECORD_FAILURE_CLOSE_CODE;
+  const guard = guardCarrier(transport, () => closeCode, false, () => true);
+  const records: Transport = {
+    send: (data) => guard.transport.send(data), close: (code, reason) => guard.transport.close(code, reason),
+    onmessage: null, onclose: null, onerror: null,
+  };
+  guard.transport.onmessage = (message) => {
+    if (!message.isBinary) { options.onText(carrierText(message.data)); return; }
+    return records.onmessage?.(message);
+  };
+  guard.transport.onclose = (code, reason) => records.onclose?.(code, reason);
+  guard.transport.onerror = (error) => records.onerror?.(error);
+  const channel = options.keys.open(records, { role: options.role, binaryCiphertext: true, events: options.events });
+  guard.bind(channel);
+  return channel;
 }
 
 export {

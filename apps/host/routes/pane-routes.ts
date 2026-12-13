@@ -1,28 +1,24 @@
 /** The dispatcher in index.ts runs the access gate first. */
-import { withDataRoutes } from "../panes/command-data-send.ts";
+import type { AgentController, AgentStores, PaneInput } from "../core/index.ts";
 import type { AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../../../packages/protocol/protocol.ts";
-import { mergeCatalogSources } from "../agents/common/catalog-sources.ts";
-import { rememberPaneCommands, scanPaneCommands } from "../panes/commands.ts";
 import { paneDocuments, paneFiles } from "../services/files/files.ts";
 import { FILE_POLICY } from "../services/files/file-view.ts";
-import { badRequest, conflictResponse, errorResponse, isCount, isJsonObject, jsonResponse, layoutResponse, readJsonObject, requestFault, requestIdContext, setRequestRoute, wordedHeaders } from "../platform/http.ts";
-import { conversationImage, ConversationReadPending, ConversationUnavailable, forgetPaneTranscriptState, HistoryChanged, paneConversation, paneProcessRoots, paneTranscript, toolOutput, type ConversationPage } from "../panes/conversation.ts";
+import { badRequest, conflictResponse, isCount, isJsonObject, jsonResponse, readJsonObject, requestIdContext, setRequestRoute } from "../platform/http.ts";
+import { errorResponse, layoutResponse, requestFault, wordedHeaders } from "../herdr/worded-errors.ts";
+import { ConversationReadPending, ConversationUnavailable, HistoryChanged, toolOutput, type ConversationPage } from "../panes/conversation.ts";
+import { conversationImage } from "../panes/transcript-images.ts";
 import { copilotRecoverable, unavailableReason } from "../agents/common/conversation-shared.ts";
 import { MAX_SEARCH_QUERY, searchPattern, type ConversationSearchResponse } from "../../../packages/protocol/conversation-search.ts";
 import { PANE_SUMMARY_DEADLINE_MS, PANE_SUMMARY_KEEP_MS, PANE_SUMMARY_MAX_IDS, PANE_SUMMARY_PANE_MS, summaryOf, type PaneSummaries, type PaneSummary } from "../../../packages/protocol/pane-summary.ts";
 import { searchConversationPages } from "../panes/conversation-search.ts";
 import { OPENCODE_TOOL_REF } from "../agents/opencode/opencode.ts";
-import { openCodeFlagVersion, openCodeInstalledVersion } from "../agents/opencode/opencode-service.ts";
 import { DevinHistoryChanged } from "../agents/devin/devin.ts";
-import { agentRename, HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneClose, paneFind, paneFocus, paneGet, paneMoveBeside, paneProcessInfo, paneRead, paneRename, paneResize, paneScroll, paneScrollInfo, paneSelectionRead, paneSendKeys, paneSendText, paneSplit, paneSwap, paneSwapWith, paneZoom } from "../herdr/client.ts";
-import { plainPosixShell } from "../agents/common/shell-agent.ts";
-import { paneContext, resolveAgent } from "../agents/common/pane-context.ts";
-import { versionSourceOf } from "../panes/pane-agent.ts";
+import { HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneFind, paneFocus, paneGet, paneMoveBeside, paneRead, paneRename, paneResize, paneScroll, paneScrollInfo, paneSelectionRead, paneSplit, paneSwap, paneSwapWith, paneZoom } from "../herdr/client.ts";
+import { paneContext } from "../agents/common/pane-context.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { ompScreenContext } from "../agents/omp/omp-status.ts";
 import { PasteImageError, readImageBody, savePaneImage } from "../services/files/paste.ts";
 import { CLAUDE_REWIND_OPEN_MESSAGE } from "../dialogs/claude.ts";
-import { claudeRewindOpen } from "../panes/prompt.ts";
 import { expandedDirectory } from "../services/files/directories.ts";
 import { ConversationDiagnostics } from "../panes/conversation-diagnostics.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
@@ -63,7 +59,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = { codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; serialize?: <T>(paneId: string, task: () => Promise<T>) => Promise<T>; settleAfterTyping?: (paneId: string) => Promise<void>; personTyped?: (paneId: string) => void };
+export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf"> };
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -79,7 +75,7 @@ function pagePromptsOf(raw: string | null): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
 }
 
-export async function handlePaneRequest(request: Request, url: URL, pathname: string, options: PaneStores): Promise<Response | null> {
+export async function handlePaneRequest(request: Request, url: URL, pathname: string, options: PaneStores, agents: AgentController): Promise<Response | null> {
 
   if (pathname === "/api/pane/rename") {
     setRequestRoute(pathname);
@@ -104,7 +100,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     if (typeof payload.pane_id !== "string" || payload.pane_id.length === 0) return badRequest("missing_pane_id", "pane_id is required");
     if (payload.name !== null && typeof payload.name !== "string") return badRequest("invalid_name", "name must be a string, or null to clear it");
     try {
-      await agentRename(payload.pane_id, payload.name);
+      await agents.rename(payload.pane_id, payload.name);
       return jsonResponse({ ok: true });
     } catch (error) {
       return errorResponse(error);
@@ -124,7 +120,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     if (directory !== "" && cwd === null) return badRequest("invalid_cwd", "cwd must be an existing directory");
     try {
       // OpenCode types its skills one way per version: before any pane runs it, its service file says which
-      return jsonResponse({ commands: await scanPaneCommands(agent, cwd, undefined, agent === "opencode" ? openCodeInstalledVersion(options.openCodeStateDir) : undefined, request.signal) });
+      return jsonResponse({ commands: await agents.commands(agent, cwd, request.signal) });
     } catch (error) {
       return errorResponse(error);
     }
@@ -137,26 +133,8 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const paneId = url.searchParams.get("pane_id");
     if (!paneId) return badRequest("missing_pane_id", "pane_id query parameter is required");
     try {
+      if (pathname === "/api/pane/commands") return jsonResponse({ commands: await agents.paneCommands(paneId, request.signal, began) });
       const context = await paneContext(paneId);
-      if (pathname === "/api/pane/commands") {
-        const roots = await paneProcessRoots(paneId, context.agent);
-        const { agent } = resolveAgent(context.pane, roots);
-        const store = agent === "claude" || agent === "codex" || agent === "opencode"
-          ? await paneTranscript(paneId, options.codexHome, undefined, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData).then(versionSourceOf, () => null)
-          : null;
-        const { version: stored } = resolveAgent(context.pane, roots, store);
-        // a pane with no session yet has no stored version: OpenCode's service file still says how it types its skills
-        // (syntax only: the catalog's pin stays unverified, since only the store or a verified service may verify it).
-        // A pane with a session whose transcript is unreadable gets none: that session may be an OpenCode 1 one.
-        // A TUI started without the service (--standalone, --server) has no service file: its own flags say v2 (#1551)
-        const argv = roots.processes?.foreground_processes?.find((entry) => entry.pid === roots.pid)?.argv;
-        const version = stored ?? (agent === "opencode" && !context.pane.agent_session ? openCodeInstalledVersion(options.openCodeStateDir) ?? openCodeFlagVersion(argv) : null);
-        // on a file thread: a skill folder on a slow mount stalls only this request (#2254)
-        const scanned = await scanPaneCommands(agent, context.cwd, { ...roots.omo, environ: roots.environ }, version, request.signal, began);
-        const commands = withDataRoutes(agent, paneId, await mergeCatalogSources(agent, context.pane, context.cwd, scanned, undefined, { codexHome: options.codexHome, openCodeStateDir: options.openCodeStateDir }));
-        rememberPaneCommands(context.pane, agent, commands);
-        return jsonResponse({ commands });
-      }
       const limitRaw = url.searchParams.get("limit");
       const limit = limitRaw === null ? 20 : Number(limitRaw);
       if (!Number.isInteger(limit) || limit < 1) return badRequest("invalid_limit", "limit must be a positive integer");
@@ -289,7 +267,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const before = url.searchParams.get("before") ?? undefined;
     const historyId = url.searchParams.get("history_id") ?? undefined;
     try {
-      const read = (page: ConversationPage) => paneConversation(paneId, options.codexHome, page, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData);
+      const read = (page: ConversationPage) => agents.conversation(paneId, page);
       return jsonResponse(await searchConversationPages(read, pattern, { before, historyId }), 200, { "cache-control": "no-store" });
     } catch (error) {
       if (error instanceof HistoryChanged || error instanceof DevinHistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
@@ -360,7 +338,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         } else if (running !== undefined && Date.now() - running.startedAt < PANE_SUMMARY_DEADLINE_MS) entry = running;
         else {
           const started: SummaryReadEntry = {
-            read: paneConversation(paneId, options.codexHome, { prompts: 1 }, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData)
+            read: agents.conversation(paneId, { prompts: 1 })
               .then((conversation) => summaryOf(conversation.turns))
               .catch((error: unknown) => error instanceof ConversationUnavailable ? null : undefined)
               .finally(() => {
@@ -403,7 +381,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
       prompts: pagePromptsOf(url.searchParams.get("prompts")),
     };
     try {
-      const { version, ...conversation } = await paneConversation(paneId, options.codexHome, page, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData);
+      const { version, ...conversation } = await agents.conversation(paneId, page);
       conversationDiagnostics.recovered(paneId, requestIdContext.getStore()?.id);
       // The live extension knows the current window and fill, which the session file does not record together.
       // Only read omp's status bar if its extension has never reported. An unknown sample leaves the file as-is.
@@ -448,44 +426,18 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     if (payload instanceof Response) return payload;
     if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
     const paneId = payload.pane_id;
-    const serialize = options.serialize ?? (<T>(_paneId: string, task: () => Promise<T>) => task());
-    const personTyped = options.personTyped;
-    if (pathname === "/api/pane/input") {
-      if (typeof payload.text !== "string") return badRequest("missing_text", "text is required");
-      const text = payload.text;
-      try {
-        return await serialize(paneId, async () => {
-          await options.settleAfterTyping?.(paneId);
-          // text over Claude Code's rewind dialog would land in a Summarize row's add-context field
-          // (core/composer.ts); keys still go, so Esc can close it
-          const { agent } = await paneContext(paneId).catch(() => ({ agent: null }));
-          if (agent === "claude" && claudeRewindOpen((await paneRead({ paneId, source: "detection", format: "text" })).text)) {
-            return conflictResponse("rewind_dialog_open", CLAUDE_REWIND_OPEN_MESSAGE);
-          }
-          // pending's omp start guard counts typing before the first key lands
-          if (text) personTyped?.(paneId);
-          // a line typed into a shell ends with the Enter a person presses (CR), as Ovis's own start lines do
-          // (shell-agent.ts): herdr-core holds a send for up to a minute while a typed line has no CR, Ctrl+C or Ctrl+U,
-          // so one ended with LF, which the shell runs all the same, would hold the chat of the agent it started (#5525).
-          // Only a plain POSIX shell known to be in front: anything else (an agent, one behind ssh, a pane not read)
-          // keeps its bytes, as LF is Ctrl+J there, a new line in an agent's box
-          const front = agent === null ? (await paneProcessInfo(paneId).catch(() => null))?.foreground_processes?.[0]?.argv ?? undefined : undefined;
-          await paneSendText(paneId, front !== undefined && plainPosixShell(front) ? text.replace(/\r?\n/g, "\r") : text);
-          return jsonResponse({ ok: true });
-        });
-      } catch (error) {
-        return errorResponse(error);
-      }
-    }
-    if (!Array.isArray(payload.keys) || !payload.keys.every((key) => typeof key === "string")) return badRequest("missing_keys", "keys must be an array");
-    const keys = payload.keys;
     try {
-      return await serialize(paneId, async () => {
-        await options.settleAfterTyping?.(paneId);
-        if (keys.length) personTyped?.(paneId);
-        await paneSendKeys(paneId, keys);
-        return jsonResponse({ ok: true });
-      });
+      if (pathname === "/api/pane/input") {
+        if (typeof payload.text !== "string") return badRequest("missing_text", "text is required");
+        const refusal = await agents.send(paneId, { text: payload.text }, options);
+        if (refusal === "rewind_dialog_open") return conflictResponse(refusal, CLAUDE_REWIND_OPEN_MESSAGE);
+      } else {
+        const keys = payload.keys;
+        if (!Array.isArray(keys) || !keys.every(key => typeof key === "string")) return badRequest("missing_keys", "keys must be an array");
+        if (keys.length === 1 && keys[0] === "ctrl+c") await agents.interrupt(paneId, options);
+        else await agents.send(paneId, { keys }, options);
+      }
+      return jsonResponse({ ok: true });
     } catch (error) {
       return errorResponse(error);
     }
@@ -500,8 +452,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     try {
       // herdr emits pane.closed -> the collector broadcasts session-changed, so
       // every client refetches and the pane leaves sidebars on its own
-      await paneClose(payload.pane_id);
-      forgetPaneTranscriptState(payload.pane_id);
+      await agents.sessions.close({ paneId: payload.pane_id });
       return jsonResponse({ ok: true });
     } catch (error) {
       return errorResponse(error);

@@ -1,3 +1,4 @@
+import { SocketListeners } from "../lib/socketListeners.fixture.ts";
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { act, type ReactNode } from "react";
 import type { PaneControls, PaneView } from "../lib/actions.ts";
@@ -11,14 +12,13 @@ import { PaneFindContext } from "./PaneCanvas.tsx";
 import { PaneTerminal, type PaneTerminalProps } from "./PaneTerminal.tsx";
 
 // A socket that never opens: these tests pin what PaneTerminal draws and wires before a connection.
-class IdleSocket {
+class IdleSocket extends SocketListeners {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
   static readonly CLOSING = 2;
   static readonly CLOSED = 3;
   readyState = IdleSocket.CONNECTING;
-  constructor(readonly url: string) {}
-  addEventListener(): void {}
+  constructor(readonly url: string) { super(); }
   send(): void {}
   close(): void { this.readyState = IdleSocket.CLOSED; }
 }
@@ -121,6 +121,32 @@ describe("PaneTerminal parts (characterisation)", () => {
     expect(page.container.querySelector(".terminal-banner-observe")).toBeNull();
     await draw(pane({ paneId: "p1", role: "observe" }));
     expect(text(".terminal-banner-observe")).toEqual(["View only"]);
+  });
+
+  it("draws the composer on a chat pane, and takes it away once the pane ended", async () => {
+    const sockets: LiveSocket[] = [];
+    class LiveSocket extends SocketListeners {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readyState = LiveSocket.CONNECTING;
+      constructor(readonly url: string) { super(); sockets.push(this); }
+      send(): void {}
+      close(): void { this.readyState = LiveSocket.CLOSED; }
+      emit(type: string, event: unknown): void { for (const listener of this.listeners.get(type) ?? []) listener(event); }
+    }
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: LiveSocket });
+    await draw(pane({ paneId: "p1", view: "chat" }));
+    expect(page.container.querySelectorAll(".composer-text").length).toBe(1);
+    const socket = sockets[0]!;
+    await act(async () => {
+      socket.readyState = LiveSocket.OPEN;
+      socket.emit("open", {});
+      socket.emit("message", { data: JSON.stringify({ type: "features", features: ["input-ready"] }) });
+      socket.emit("message", { data: JSON.stringify({ type: "pty-exit", pane_id: "p1", code: 0 }) });
+    });
+    expect(page.container.querySelectorAll(".composer-text").length).toBe(0);
   });
 
   it("counts the key bar class on the shared terminal host across split panes", async () => {

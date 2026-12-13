@@ -1,7 +1,8 @@
 import { nativeSignIn, nativeSignInAvailable } from "../account/native.ts";
-import { AccountService, AccountServiceError, sameSignIn, SignedOutError } from "../account/service.ts";
-import { beginSignIn, redeemSignIn, SignInError, takePendingSignIn, type FinishOptions, type SignInReturn } from "../account/signin.ts";
-import type { AccountProvider, AccountSession, LinkSignIn, PendingSignIn } from "../account/store.ts";
+import { AccountService } from "../../../../../packages/account/service.ts";
+import { AccountServiceError, sameSignIn, SignedOutError } from "../../../../../packages/account/service-wire.ts";
+import { beginSignIn, redeemSignIn, SignInError, takePendingSignIn, type FinishOptions, type SignInReturn } from "../../../../../packages/account/signin.ts";
+import type { AccountProvider, AccountSession, LinkSignIn, PendingSignIn } from "../../../../../packages/account/store.ts";
 
 export interface MethodsChange {
   readonly account: string;

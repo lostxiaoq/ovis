@@ -1,6 +1,7 @@
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
 import { lstatSync } from "node:fs";
-import { copilotHistoryIdentity, paneTranscript, type NativeTranscript } from "./conversation.ts";
+import { copilotHistoryIdentity } from "./transcript-stream.ts";
+import { paneTranscript, type NativeTranscript } from "./transcript-paths.ts";
 import { ConversationUnavailable } from "../agents/common/conversation-shared.ts";
 import { lettaMessagesPath } from "../agents/letta/letta-store.ts";
 import { grokHeldTranscript } from "../agents/grok/grok-store.ts";
@@ -85,14 +86,14 @@ const RECORDS: Readonly<Record<string, RecordSource>> = {
     return found.source === "agy-transcript" ? within(found.path, agyRecord.pending(await agyPendingStepsOffThread(found.path))) : undefined;
   } },
   // state.db, read the same way (hermes.ts)
-  // its own dangerous-command panel card takes it (prompt.ts), the generic card too
+  // its own dangerous-command panel card takes it (prompt-read.ts), the generic card too
   hermes: { record: hermesRecord, read: async (paneId) => {
     const found = await paneTranscript(paneId);
     return found.source === "hermes-transcript"
       ? within(`${found.path}\0${found.sessionId}`, hermesRecord.pending(await hermesPendingMessagesOffThread(found.path, found.sessionId))) : undefined;
   } },
   // Kiro CLI V3's messages.jsonl, read under a single lease- and inode-verified binding (kiro.ts)
-  // its own approval card takes it (prompt.ts), the generic card too
+  // its own approval card takes it (prompt-read.ts), the generic card too
   kiro: { record: kiroRecord, read: async (paneId) => {
     const info = await paneProcessInfo(paneId).catch(() => null);
     const found = await readKiroV3MessagesTail(info);

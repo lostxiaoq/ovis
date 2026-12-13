@@ -1,6 +1,6 @@
 import type { Delivered, FapError, JsonObject, Link } from "../../../../packages/fap-link/link.ts";
 import type { HostSocketFrame, SocketErrorCode, SocketErrorData, SocketHello, Unavailable } from "../../../../packages/fap-link/socket.ts";
-import { OFFERED } from "./ops.ts";
+import { OFFERED, READ_OFFERED, RETRY } from "./ops.ts";
 import { LinkError } from "./pipe-link.ts";
 
 /** What the core hands a socket's owner: the socket, seen through these four. */
@@ -103,7 +103,7 @@ function readFrame(raw: string | Buffer): Frame | undefined {
 interface Stream {
   readonly stop: AbortController;
   credit: number;
-  wake?: () => void;
+  wake?: (() => void) | undefined;
   /** cancelled by the browser: nothing more is sent for it, but its slot is held until the link has let it go */
   cancelled?: true;
 }
@@ -113,15 +113,29 @@ interface Call {
   cancelled?: true;
 }
 
+export type SessionMode = "operate" | "read";
+export type SessionLimits = Partial<Record<keyof typeof LIMITS, number>>;
+export interface SessionOptions {
+  readonly limits?: SessionLimits;
+  readonly mode?: SessionMode;
+}
+
+function isSessionOptions(value: SessionLimits | SessionOptions | undefined): value is SessionOptions {
+  return value !== undefined && ("limits" in value || "mode" in value);
+}
+
 /**
  * One /ws/fap socket in front of the host's Link. It takes the frames of the subset and nothing else (a frame out of
  * grammar, out of order or too large closes the socket 1002), refuses what a browser may not ask (102: env, an op that
- * is not offered), answers each call with what the Link answered, and pulls a stream's next event only while the
- * browser has credit and the socket has room. Closing it stops every call's wait and every stream; the work a call
- * started goes on in the child, as the spec's cancel says.
+ * is not offered, or `all_scope` expansion in read mode), answers each call with what the Link answered, and pulls a
+ * stream's next event only while the browser has credit and the socket has room. Closing it stops every call's wait and
+ * every stream; the work a call started goes on in the child, as the spec's cancel says.
  */
-export function createSession(link: Link, limits: Partial<Record<keyof typeof LIMITS, number>> = {}): { bind(socket: OwnedSocket): void; message(raw: string | Buffer): void; close(code?: number, reason?: string): void } {
-  const bound = { ...LIMITS, ...limits };
+export function createSession(link: Link, limitsOrOptions?: SessionLimits | SessionOptions): { bind(socket: OwnedSocket): void; message(raw: string | Buffer): void; close(code?: number, reason?: string): void } {
+  const options: SessionOptions = isSessionOptions(limitsOrOptions) ? limitsOrOptions : (limitsOrOptions === undefined ? {} : { limits: limitsOrOptions });
+  const bound = { ...LIMITS, ...options.limits };
+  const mode: SessionMode = options.mode ?? "operate";
+  const allowedOps = mode === "read" ? READ_OFFERED : OFFERED;
   let socket: OwnedSocket | undefined;
   let closed = false;
   let lastId = 0;
@@ -184,7 +198,8 @@ export function createSession(link: Link, limits: Partial<Record<keyof typeof LI
     try {
       const host = await link.hello();
       if ("legacy" in host) throw new LinkError({ code: "unsupported", message: "The agent host is too old.", details: { reason: "hello_failed" } });
-      offered = { ...host, ops: host.ops.filter((op) => OFFERED.has(op)), access: host.access === "full" ? "operate" : host.access, wire: 1 };
+      const access: SocketHello["access"] = mode === "read" ? "read" : (host.access === "full" ? "operate" : host.access);
+      offered = { ...host, ops: host.ops.filter((op) => allowedOps.has(op)), access, wire: 1 };
       answer(id, offered as unknown as JsonObject);
     } catch (error) {
       const said = error instanceof LinkError ? error.error.details?.["reason"] : undefined;
@@ -201,16 +216,31 @@ export function createSession(link: Link, limits: Partial<Record<keyof typeof LI
       if (field in params) { refuse(id, 102, `This socket hands no environment to the agent host: leave ${field} out.`, { field }); return; }
     }
     const op = params["op"] as string;
-    if (!OFFERED.has(op) || !(offered?.ops.includes(op) ?? false)) { refuse(id, 102, `${op} is not offered on this socket.`, { op }); return; }
+    if (!allowedOps.has(op) || !(offered?.ops.includes(op) ?? false)) { refuse(id, 102, `${op} is not offered on this socket.`, { op }); return; }
+    const callParams = params["params"] as JsonObject;
+    if (mode === "read" && Object.hasOwn(callParams, "all_scope") && callParams["all_scope"] !== false) {
+      refuse(id, 102, "Read-only mode is limited to workspace scope: leave all_scope out.", { field: "all_scope" });
+      return;
+    }
     if (calls.size >= bound.pending) { refuse(id, 103, "Too many calls are waiting on this socket.", { limit: "pending" }); return; }
     if (closed) return;
     const call: Call = { stop: new AbortController() };
     calls.set(id, call);
     let result: unknown;
     try {
-      result = await link.call(op, params["params"] as JsonObject, { signal: call.stop.signal });
+      result = await link.call(op, callParams, { signal: call.stop.signal });
     } catch {
-      result = { kind: "error", error: { code: "device_unavailable", message: "The agent link failed this call.", details: { reason: "link_lost" } } };
+      // a link that throws gives no proof the call was never sent: a write may have run
+      result = RETRY[op] === "read"
+        ? { kind: "error", error: { code: "device_unavailable", message: "The agent link failed this call.", details: { reason: "link_lost" } } }
+        : {
+            kind: "error",
+            error: {
+              code: "device_unavailable",
+              message: "The agent link failed this call after it may have run: read the thread before calling again.",
+              details: { reason: "delivery_unknown", prior_effect: true, link: { phase: "unanswered" } },
+            },
+          };
     } finally {
       // the slot is free only once the link has let the call go, cancelled or not
       if (calls.get(id) === call) calls.delete(id);

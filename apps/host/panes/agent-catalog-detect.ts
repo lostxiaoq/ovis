@@ -3,7 +3,9 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { meetsMinVersion, parseVersion, type AgentCatalogEntry, type AgentInstallState, type CatalogPlatform } from "../../../packages/protocol/agent-catalog.ts";
-import { defaultAgentPathProbe, loginShell, shellCommandLine, type LoginPathProbe } from "../agents/common/shell-agent.ts";
+import { defaultAgentPathProbe } from "../agents/common/shell-agent.ts";
+import { loginShell, type LoginPathProbe } from "../platform/login-shell.ts";
+import { shellCommandLine } from "../platform/shell-quote.ts";
 
 export const VERSION_TIMEOUT_MS = 5_000;
 const VERSION_OUTPUT_BYTES = 4096;
@@ -218,7 +220,7 @@ export async function captureAgentCommand(executable: string, args: readonly str
   if (signal?.aborted) return { stdout: "", stderr: "", exitCode: null, timedOut: false };
   const { cmd, windowsVerbatimArguments } = versionSpawn(executable, args);
   const env = path === undefined && extra === undefined ? undefined : { ...process.env, ...(path === undefined ? {} : { PATH: path }), ...extra };
-  const child = Bun.spawn(cmd, { stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin), stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32", windowsVerbatimArguments, windowsHide: true, env, ...(cwd === undefined ? {} : { cwd }) });
+  const child = Bun.spawn(cmd, { stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin), stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32", windowsVerbatimArguments, windowsHide: true, ...(env === undefined ? {} : { env }), ...(cwd === undefined ? {} : { cwd }) });
   let timedOut = false;
   let stopReading!: () => void;
   const stop = new Promise<void>((resolve) => { stopReading = resolve; });

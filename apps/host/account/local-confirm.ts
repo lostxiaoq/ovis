@@ -1,5 +1,5 @@
 /**
- * Proof from this PC's own screen (docs/account.md, "Confirmed on this PC"): one named act, asked for by whoever
+ * Proof from this PC's own screen: one named act, asked for by whoever
  * may ask, answered on a screen of this PC that no caller of Ovis' routes can supply, and used up once by the code
  * that does the act. Only two paths answer one: the desktop-owner channel, a descriptor the desktop app that started
  * this server holds the other end of, and the local confirm listener, a page on 127.0.0.1 of its own that is not
@@ -326,17 +326,10 @@ const LOOPBACK_HEX = "0100007F";
 const ESTABLISHED = "01";
 
 /**
- * The uid of the one established row whose local end is the peer's own 127.0.0.1:port and whose remote end is this
- * listener's 127.0.0.1:port; the listener takes only 127.0.0.1 peers, so another address on the same ports is someone
- * else, and two such rows name nobody.
+ * The uid of each established row whose local end is the peer's own 127.0.0.1:port and whose remote end is this
+ * listener's 127.0.0.1:port (null where the uid is not a number). The listener takes only 127.0.0.1 peers, so another
+ * address on the same ports is someone else.
  */
-export function peerUidInTable(table: string, listenerPort: number, peerPort: number): number | null {
-  const uids = peerRowUids(table, listenerPort, peerPort);
-  // more than one connection on the same exact ends cannot be told apart: nobody
-  return uids.length === 1 ? uids[0]! : null;
-}
-
-/** The uid of each established 127.0.0.1 row on exactly these ends (null where the uid is not a number). */
 function peerRowUids(table: string, listenerPort: number, peerPort: number): (number | null)[] {
   const uids: (number | null)[] = [];
   for (const row of table.split("\n").slice(1)) {

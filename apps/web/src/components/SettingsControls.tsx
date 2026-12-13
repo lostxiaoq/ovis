@@ -2,7 +2,8 @@ import { Children, cloneElement, createContext, Fragment, isValidElement, useCon
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Minus, Plus, RotateCcw, type LucideIcon } from "lucide-react";
 
-import { DEFAULT_SETTINGS, useSettings, type Settings } from "../lib/settings.ts";
+import { useSettings } from "../lib/settings.ts";
+import { DEFAULT_SETTINGS, type Settings } from "../lib/settings-model.ts";
 import { useT } from "../lib/i18n.ts";
 import { focusInOtherModal } from "../lib/useFocusTrap.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
@@ -62,7 +63,7 @@ export function SettingsFold({ kind, keys, elsewhere = 0, children }: { kind: "m
   );
 }
 
-export function SettingsGroup({ title, note, className, section, heading = false, keepNote = false, ref, children }: { title?: string; note?: ReactNode; className?: string; section?: string; heading?: boolean; keepNote?: boolean; ref?: Ref<HTMLElement>; children: ReactNode }) {
+export function SettingsGroup({ title, note, className, section, heading = false, keepNote = false, ref, children }: { title?: string; note?: ReactNode; className?: string; section?: string | undefined; heading?: boolean; keepNote?: boolean; ref?: Ref<HTMLElement>; children: ReactNode }) {
   const words = useContext(SettingsQuery);
   const bare = useContext(SettingsBare);
   const titled = words.length > 0 && title !== undefined && matchesSettingsQuery(words, title);
@@ -370,8 +371,8 @@ function describedByRow(children: ReactNode, sentence: string | undefined): Reac
   });
 }
 
-export function SettingsRow({ label, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, mark, preview, condition, children }: { label: string; description?: ReactNode; keywords?: string; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
-  onReset?: () => void;
+export function SettingsRow({ label, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, mark, preview, condition, children }: { label: string; description?: ReactNode; keywords?: string | undefined; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
+  onReset?: (() => void) | undefined;
   resetAlso?: { changed: boolean; restore: () => void };
   icon?: LucideIcon;
   mark?: ReactNode;
@@ -412,12 +413,14 @@ export function SettingsRow({ label, description, keywords, held = false, htmlFo
         ) : label_}
         {/* a page without sentences still has them read out, and found by search */}
         {description !== undefined && !sentence.opened && <span id={sentenceId} className={bare === false ? "settings-description" : "visually-hidden"}>{description}</span>}
-        {condition}
       </div>
       {preview !== undefined && <span className="settings-row-preview" aria-hidden="true">{preview}</span>}
       <SettingsRowSentence.Provider value={description !== undefined ? sentenceId : undefined}>{describedByRow(children, description !== undefined ? sentenceId : undefined)}</SettingsRowSentence.Provider>
       {/* opened by a tap: under the name and the control, as wide as the row */}
       {sentence.opened && <span id={sentenceId} className="settings-description settings-row-sentence">{description}</span>}
+      {/* what the row's state says or asks: under the name, the fact and the controls, as wide as the row, so a long one
+          never squeezes them into a column beside it */}
+      {condition !== undefined && condition !== null && condition !== false && <div className="settings-row-condition">{condition}</div>}
       {sentence.shown !== null && sentence.row.current !== null && <RowSentence row={sentence.row.current} drawn={sentence.drawn}>{description}</RowSentence>}
     </div>
   );

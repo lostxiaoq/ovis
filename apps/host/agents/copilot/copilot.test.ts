@@ -9,10 +9,14 @@ import { CopilotActivity } from "../../panes/copilot-activity.ts";
 import * as copilotForeground from "./copilot-foreground.ts";
 import * as copilotStore from "./copilot-store.ts";
 import { copilotProcessSession, copilotTranscriptFile as selectedTranscriptFile, copilotUnwrittenSession as selectedUnwrittenSession, heldSessions, readCopilotProcessSession } from "./copilot-store.ts";
-import { ConversationUnavailable, forgetTranscriptState, HistoryChanged, paneConversation, readToldSessions, toolOutput, transcriptPage, transcriptToolOutput } from "../../panes/conversation.ts";
+import { ConversationUnavailable, HistoryChanged, paneConversation, toolOutput, transcriptToolOutput } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
+import { readToldSessions } from "../../panes/transcript-paths.ts";
+import { transcriptPage } from "../../panes/transcript-pages.ts";
 import { parseConversationMetadata } from "../../panes/conversation-metadata.ts";
 import * as herdr from "../../herdr/client.ts";
 import * as omo from "../omo/omo.ts";
+import * as processEnv from "../../platform/process-env.ts";
 import * as processStart from "../../platform/process-start.ts";
 import * as processOwner from "../../platform/process-owner.ts";
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
@@ -245,7 +249,7 @@ for (const archive of ["continued", "continued past large older copies", "unregi
 function foreignOwner(file: string) {
   const identity = fs.statSync(file, { bigint: true });
   const realFstat = fs.fstatSync;
-  function ownerStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
+  function ownerStat(fd: number, options?: fs.StatOptions & { bigint?: false | undefined }): fs.Stats;
   function ownerStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
   function ownerStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
   function ownerStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
@@ -755,7 +759,7 @@ it.skipIf(process.platform !== "linux")("reads the log again when it rotates whi
 function oneFileClockTick(file: string) {
   const now = fs.statSync(file, { bigint: true });
   const realFstat = fs.fstatSync;
-  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
+  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false | undefined }): fs.Stats;
   function tickStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
   function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
   function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
@@ -1252,7 +1256,7 @@ it.skipIf(process.platform !== "linux")("reuses peer claims across conversation 
     calls.push(paneId);
     return { pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] };
   });
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
+  const environment = spyOn(processEnv, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
   const snapshot = {
     panes: [ownPane, peerPane].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })),
     agents: [],
@@ -1323,7 +1327,7 @@ it.skipIf(process.platform !== "linux")("retries a failed Copilot process lookup
   } as unknown as SessionSnapshot;
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
   const rpc = spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
+  const environment = spyOn(processEnv, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
   let failure: (() => void) | null = null;
   let ownCalls = 0;
   let empty = false;
@@ -1400,7 +1404,7 @@ it.skipIf(process.platform !== "linux")("reads a Copilot pane at the page size t
   const snapshot = { panes: [{ pane_id: "sized", agent: "copilot", cwd: own.root }], agents: [] } as unknown as SessionSnapshot;
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const environment = spyOn(omo, "processEnviron").mockImplementation(() => own.environment);
+  const environment = spyOn(processEnv, "processEnviron").mockImplementation(() => own.environment);
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: own.pid, name: "copilot", argv: ["copilot"] }] }));
   const asked = (conversation: { turns: { role: string; parts: unknown[] }[] }) =>
     conversation.turns.filter((turn) => turn.role === "user").map((turn) => turn.parts[0]);
@@ -1431,7 +1435,7 @@ it.skipIf(process.platform !== "linux")("answers a changed history, not a missin
   appendFileSync(log, register(session));
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
+  const environment = spyOn(processEnv, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
     panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
   } as unknown as SessionSnapshot);
@@ -1470,7 +1474,7 @@ it.skipIf(process.platform !== "linux")("answers a pending read, with no recover
   appendFileSync(log, register(session));
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
+  const environment = spyOn(processEnv, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
     panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
   } as unknown as SessionSnapshot);
@@ -1523,7 +1527,7 @@ it.skipIf(process.platform !== "linux")("answers nothing from another session's 
   appendFileSync(log, register(session));
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
+  const environment = spyOn(processEnv, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
     panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
   } as unknown as SessionSnapshot);
@@ -1584,7 +1588,7 @@ it.skipIf(process.platform !== "linux")("does not retain the old history when th
     }
     return { pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] };
   });
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
+  const environment = spyOn(processEnv, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
     panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: root })), agents: [],
   } as unknown as SessionSnapshot);
@@ -1649,7 +1653,7 @@ it.skipIf(process.platform !== "linux").each([false, true])("does not retain the
     }
     return { pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? process.pid : active.child.pid, name: "copilot", argv: ["copilot"] }] };
   });
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
+  const environment = spyOn(processEnv, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
     panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: root })), agents: [],
   } as unknown as SessionSnapshot);
@@ -1807,7 +1811,7 @@ it.skipIf(process.platform !== "linux")("suggests --ui-server for any failure of
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) =>
     ({ pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
+  const environment = spyOn(processEnv, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
   const snapshot = { panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })), agents: [] } as unknown as SessionSnapshot;
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
   try {
@@ -1835,7 +1839,7 @@ it.skipIf(process.platform !== "linux")("shows the session the hook of the Copil
   const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
   const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) =>
     ({ pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
+  const environment = spyOn(processEnv, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
   const snapshot = { panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })), agents: [] } as unknown as SessionSnapshot;
   const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
   const birth = processOwner.readProcessBirth(own.pid);
@@ -2101,7 +2105,7 @@ for (const registered of [false, true]) {
     const realStat = fs.statSync;
     const clock = spyOn(Date, "now");
     let fail = false;
-    function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
+    function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false | undefined }): fs.Stats;
     function currentStat(path: fs.PathLike, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
     function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
     function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
@@ -2235,7 +2239,7 @@ it.skipIf(process.platform !== "linux")("bypasses unchanged metadata after a fai
   const timestamps = fixedLogTimestamps(log, now - 5000);
   const realStat = fs.statSync;
   let fail = false;
-  function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
+  function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false | undefined }): fs.Stats;
   function currentStat(path: fs.PathLike, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
   function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
   function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
@@ -2350,7 +2354,7 @@ it.skipIf(process.platform !== "linux")("reuses unchanged lifecycle log checks w
 function fixedLogTimestamps(log: string, mtime: number, ctime = mtime) {
   const identity = fs.statSync(log, { bigint: true });
   const realFstat = fs.fstatSync;
-  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
+  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false | undefined }): fs.Stats;
   function tickStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
   function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
   function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {

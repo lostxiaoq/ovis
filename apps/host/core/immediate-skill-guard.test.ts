@@ -3,10 +3,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
-import * as conversation from "../panes/conversation.ts";
+import * as transcriptPaths from "../panes/transcript-paths.ts";
 import * as herdr from "../herdr/client.ts";
 import * as native from "../panes/opencode-native.ts";
-import * as prompt from "../panes/prompt.ts";
+import * as prompt from "../panes/command-sends.ts";
 import { createSubmitText } from "./composer.ts";
 
 afterEach(() => mock.restore());
@@ -16,8 +16,11 @@ const PROMPT = "Enter passphrase for key '/tmp/key': ";
 async function send(race: "masked" | "live" | "first" | "wrapped" | "wide") {
   const pane = { pane_id: "p", terminal_id: "t", agent: "opencode", agent_status: "idle" } as HerdrPane;
   spyOn(herdr, "paneGet").mockImplementation(async () => pane);
-  spyOn(conversation, "paneProcessRoots").mockImplementation(async () => ({ omo: null, processes: undefined }) as Awaited<ReturnType<typeof conversation.paneProcessRoots>>);
-  spyOn(prompt, "prepareCommandSend").mockReturnValue({} as ReturnType<typeof prompt.prepareCommandSend>);
+  spyOn(transcriptPaths, "paneProcessRoots").mockImplementation(async () => ({ omo: null, processes: undefined }) as Awaited<ReturnType<typeof transcriptPaths.paneProcessRoots>>);
+  spyOn(prompt, "prepareCommandSend").mockReturnValue({
+    agent: "opencode", id: "skill", identity: "t", text: "@effect", at: Date.now(),
+    screen: "", form: null, invocations: [], store: null,
+  });
   spyOn(prompt, "bindCommandProcess").mockImplementation(() => {});
   spyOn(prompt, "noteSubmitted").mockImplementation(() => {});
   spyOn(native, "openCodeSkillsToType").mockImplementation(async (_pane, sent) => ({ sent, skills: ["effect"] }));

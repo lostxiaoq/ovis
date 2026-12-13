@@ -3,10 +3,12 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./index.ts";
-import { herdrRpc, herdrSocketPath, pluginLogList, sessionSnapshot, workspaceClose, workspaceCreate, type WorkspaceCreateResult, type WorktreeOpenResult } from "./herdr/client.ts";
+import { herdrRpc, herdrSocketPath, pluginLogList, sessionSnapshot, workspaceCreate, type WorkspaceCreateResult, type WorktreeOpenResult } from "./herdr/client.ts";
 import { disposableConfig } from "../../scripts/disposable-config.ts";
-import { MACHINE_PROXY_PATH } from "./routes/machine-api.ts";
+import { MACHINE_PROXY_PATH } from "./services/machines/machine-routing.ts";
 import type { ApiError, PluginActionResult, PluginActionsResponse } from "../../packages/protocol/protocol.ts";
+import { closeTestWorkspaces } from "../../scripts/test-herdr.ts";
+import { testGitEnv } from "../../scripts/test-git.ts";
 
 /**
  * herdr keeps linked plugins per user, not per session (`$XDG_CONFIG_HOME/herdr/plugins.json`), so
@@ -103,11 +105,13 @@ platforms = ["linux", "macos"]
   afterAll(async () => {
     server?.stop();
     impatient?.stop();
-    if (created) await workspaceClose(created.workspace.workspace_id).catch(() => undefined);
-    await herdrRpc("plugin.unlink", { plugin_id: PLUGIN }).catch(() => undefined);
-    rmSync(root, { recursive: true, force: true });
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(impatientStateDir, { recursive: true, force: true });
+    try { if (created) await closeTestWorkspaces([created.workspace.workspace_id]); }
+    finally {
+      await herdrRpc("plugin.unlink", { plugin_id: PLUGIN }).catch(() => undefined);
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(impatientStateDir, { recursive: true, force: true });
+    }
   });
 
   it("lists each plugin with its enabled state and the actions this platform can run, without their command lines", async () => {
@@ -156,7 +160,7 @@ platforms = ["linux", "macos"]
     const repo = join(scratch, "repo");
     const checkout = join(scratch, "checkout");
     for (const args of [["init", "-q", repo], ["-C", repo, "-c", "user.email=test@example.invalid", "-c", "user.name=test", "commit", "-q", "--allow-empty", "-m", "init"]]) {
-      expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+      expect(Bun.spawnSync(["git", ...args], { env: testGitEnv() }).exitCode).toBe(0);
     }
     const source = await workspaceCreate({ cwd: repo, label: "ovis-test-plugin-repo" });
     let elsewhere: WorktreeOpenResult | undefined;
@@ -189,8 +193,10 @@ platforms = ["linux", "macos"]
       expect(JSON.stringify(context)).not.toContain(scratch);
     } finally {
       if (elsewhere) await herdrRpc("worktree.remove", { workspace_id: elsewhere.workspace.workspace_id, force: true }, undefined, 60_000).catch(() => undefined);
-      await workspaceClose(source.workspace.workspace_id).catch(() => undefined);
-      rmSync(scratch, { recursive: true, force: true });
+      try { await closeTestWorkspaces([source.workspace.workspace_id]); }
+      finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
     }
   });
 

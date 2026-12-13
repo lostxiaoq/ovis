@@ -5,8 +5,9 @@
  * never a second one. Its number in the account's order only fills a block's signer_no and decides whether "Not me" is
  * offered.
  */
-import { newKey, type AccountSession, type AccountStore, type SignInKey } from "./store.ts";
-import { AccountServiceError, AccountServiceUnreachableError, sameSignIn, SignedOutError, type AccountService } from "./service.ts";
+import { newKey, type AccountSession, type AccountStore, type SignInKey } from "../../../../../packages/account/store.ts";
+import type { AccountService } from "../../../../../packages/account/service.ts";
+import { AccountServiceError, AccountServiceUnreachableError, sameSignIn, SignedOutError } from "../../../../../packages/account/service-wire.ts";
 
 export const SIGN_IN_KEY_REGISTERED_EVENT = "ovis:sign-in-key-registered";
 

@@ -43,6 +43,28 @@ it("sends a roster notice the socket refused once the socket drains", async () =
   expect(sent).toEqual([{ type: "machines-changed", revision: 1 }]);
 });
 
+it("answers a frame that is JSON but no object as it answers one of no known type: nothing sent, nothing thrown", async () => {
+  const { handler, client } = socket(false);
+  const sent = spyOn(client, "send");
+  for (const frame of ["null", "[]", "1", "\"x\"", "true", "{}"]) await handler.message(client, frame);
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it("closes only that socket with 1011 when a frame fails outside the frame handlers' own catch", async () => {
+  const { handler, client } = socket(false);
+  const closed: number[] = [];
+  client.close = (code?: number) => { closed.push(code ?? 0); };
+  client.data.relay = { message() { throw new TypeError("relay frame failed"); } } as unknown as NonNullable<typeof client.data.relay>;
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await handler.message(client, "{\"type\":\"ping\"}");
+    expect(closed).toEqual([1011]);
+    expect(logged).toHaveBeenCalledTimes(1);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
 it("flag off: a socket ignores It's me as before, without answering", async () => {
   const { handler, client } = socket(false);
   const sent = spyOn(client, "send");
@@ -291,7 +313,7 @@ it("records an abnormal close while running and stays quiet once the server is s
 
 it("words an error frame's message by the server's view of failed herdr calls, keeping the frame's own code, and keeps its own without a view", async () => {
   const view = () => ({ code: "worded", message: "the view's words" });
-  const told: Record<string, { code?: string; message?: string }[]> = {};
+  const told: Record<string, { code?: string | undefined; message?: string | undefined }[]> = {};
   for (const [name, herdrFailure] of [["view", view], ["none", undefined]] as const) {
     const handler = createSocket({
       clients: new Set(), present: new Set(), stopped: () => false, admit: () => true, setRole() {}, watchable: () => true, terminalHistory: () => false, terminalModes: () => false, watchPane() {}, unwatchPane() {},

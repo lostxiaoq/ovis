@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PairedDevice } from "../../../packages/protocol/access.ts";
-import { openRelayChannel, probePc } from "../../../packages/mux/relay-channel.ts";
+import { openRelayChannel, probePc, RelayResumeRefusedError } from "../../../packages/mux/relay-channel.ts";
+import { RESUME_UNKNOWN_SESSION } from "../../../packages/crypto/resume-keys.ts";
 import type { RelayChannel } from "../../../packages/mux/relay-channel.ts";
 import type { RelayDevice, RelayDeviceStore } from "../../../packages/mux/relay-device.ts";
 import { DIRECT_CARRIER, DIRECT_TAILNET, FrameType, MuxProtocolError } from "../../../packages/mux/relay-mux.ts";
@@ -10,7 +11,7 @@ import { decodeOffer } from "../../../packages/mux/relay-offer.ts";
 import type { RelayOffer } from "../../../packages/mux/relay-offer.ts";
 import { CHECK_GAP_MS, SignedInSessions } from "./admissions.ts";
 import type { Access } from "../services/access/access.ts";
-import { handleDeviceRequest } from "../services/access/devices.ts";
+import { handleDeviceRequest } from "../services/access/device-requests.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
 import { admissionDrops, directPeerAllowed, DirectCarrier, rankLanAddresses, tailnetAddresses } from "./direct.ts";
 import type { DirectCarrierOptions } from "./direct.ts";
@@ -20,18 +21,23 @@ import type { NetworkInterfaceInfo } from "node:os";
 import { loadRelayIdentity } from "./identity.ts";
 import { MIN_SUPPORTED_CLIENT_VERSION } from "./client-floor.ts";
 import { RelayService } from "./service.ts";
+import { ResumeTable } from "./resume.ts";
+import type { ResumeEvent } from "./resume.ts";
+import type { RelaySession } from "./session.ts";
+import { pingOverWs } from "../../../packages/mux/relay-carrier.test-helpers.ts";
+import type { RelaySocket } from "../../../packages/mux/relay-channel.ts";
 import { bounded, deferred, relayConnection, relayDevice, relayFixture, TestClock } from "./test-helpers.ts";
 import { startBunRelay } from "../../relay/bun.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step(); });
 
-async function directFixture(clock?: TestClock, minSupportedClient?: string, firewall?: DirectCarrierOptions["firewall"]) {
+async function directFixture(clock?: TestClock, minSupportedClient?: string, firewall?: DirectCarrierOptions["firewall"], resumeTable?: ResumeTable<RelaySession>) {
   const fixture = relayFixture();
   const identity = loadRelayIdentity(fixture.stateDir);
   const direct = new DirectCarrier({ identity, services: fixture.app.context.services, port: fixture.app.port,
     addresses: () => ["127.0.0.1"], preferredPort: 0, peerAllowed: () => true, ...(clock ? { clock } : {}), ...(minSupportedClient ? { minSupportedClient } : {}),
-    ...(firewall ? { firewall } : {}) });
+    ...(firewall ? { firewall } : {}), ...(resumeTable ? { resumeTable } : {}) });
   await direct.start();
   cleanup.push(() => fixture.close(), () => direct.stop());
   const offer: RelayOffer = { v: 1, server_id: identity.server_id, server_public_key: identity.public_key, relay: "wss://relay.ovis.example" };
@@ -293,6 +299,153 @@ describe("direct carrier", () => {
     cleanup.push(() => fixture.close(), () => strict.stop());
     // Then a loopback client is refused
     await expect(opened(new WebSocket(`ws://127.0.0.1:${strict.port}/v1/ws?v=1`))).rejects.toThrow();
+  });
+
+  it("retires a carrier whose record Bun dropped through its channel: the cipher states read zero inside the socket's first close", async () => {
+    const { fixture, direct, offer, url } = await directFixture();
+    const device = await relayDevice(fixture);
+    const closed = deferred<Error>();
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()), onClose: (error) => closed.resolve(error) }));
+    cleanup.push(() => channel.close());
+    const carriers = (direct as unknown as { carriers: Map<string, { socket: { send(data: unknown): number; close(...args: unknown[]): void }; session?: unknown }> }).carriers;
+    const carrier = [...carriers.values()][0]!;
+    const session = carrier.session as { carrier: { sender: { k: Uint8Array | null }; receiver: { k: Uint8Array | null } }; mux: { ping(): void } };
+    const ciphers = [session.carrier.sender.k!, session.carrier.receiver.k!];
+    let seen: boolean | undefined;
+    const close = carrier.socket.close.bind(carrier.socket);
+    carrier.socket.close = (...args) => {
+      seen ??= ciphers.every((key) => key.every((byte) => byte === 0));
+      close(...args);
+    };
+    // Bun dropped the record: its send says 0
+    carrier.socket.send = () => 0;
+    session.mux.ping();
+    await bounded(closed.promise);
+    expect(seen).toBe(true);
+  });
+
+  it("ends a resumed carrier's session when direct connections stop: inside its socket's first close the cipher states read zero, and nothing is held for a resume", async () => {
+    const suspended = deferred<void>();
+    const confirmed = deferred<void>();
+    const table = new ResumeTable<RelaySession>({ clock: new TestClock(), observe: (event) => {
+      if (event.type === "suspended") suspended.resolve();
+      if (event.type === "confirmed") confirmed.resolve();
+    } });
+    const { fixture, direct, offer, url } = await directFixture(undefined, undefined, undefined, table);
+    const device = await relayDevice(fixture);
+    const store = savedStore(device, offer);
+    const sockets: WebSocket[] = [];
+    const socket = (): RelaySocket => {
+      const opened = new WebSocket(url());
+      sockets.push(opened);
+      return opened as unknown as RelaySocket;
+    };
+    const lost = deferred<void>();
+    const channel = await bounded(openRelayChannel(offer, { store, socket, resumable: true, onCarrierLost: () => lost.resolve() }));
+    cleanup.push(() => channel.close());
+    expect(channel.resumable).toBe(true);
+    // a session is held for a resume once it opened a stream
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    sockets[0]!.close();
+    await bounded(Promise.all([suspended.promise, lost.promise]));
+    await bounded(openRelayChannel(offer, { store, socket, resume: channel.resume!.attempt(performance.now())! }));
+    await bounded(confirmed.promise);
+    const entries = (table as unknown as { entries: Map<string, { carrier?: { channel: unknown }; deadline?: number }> }).entries;
+    const entry = [...entries.values()][0]!;
+    const keyed = entry.carrier!.channel as { sender: { k: Uint8Array | null }; receiver: { k: Uint8Array | null } };
+    const ciphers = [keyed.sender.k!, keyed.receiver.k!];
+    const carriers = (direct as unknown as { carriers: Map<string, { socket: { close(...args: unknown[]): void }; session?: unknown }> }).carriers;
+    // the carrier of the first handshake closed: the resumed one is the only one left
+    expect(carriers.size).toBe(1);
+    const resumed = [...carriers.values()][0]!;
+    let seen: { ciphers: boolean; held: boolean } | undefined;
+    const close = resumed.socket.close.bind(resumed.socket);
+    resumed.socket.close = (...args) => {
+      seen ??= { ciphers: ciphers.every((key) => key.every((byte) => byte === 0)), held: entry.carrier === undefined && entry.deadline !== undefined };
+      close(...args);
+    };
+    await direct.stop();
+    expect(seen).toEqual({ ciphers: true, held: false });
+    expect(table.size).toBe(0);
+  });
+
+  it("ends a resumable session that signed in on a direct carrier when direct connections stop: nothing is held for a resume", async () => {
+    const table = new ResumeTable<RelaySession>({ clock: new TestClock() });
+    const { fixture, direct, offer, url } = await directFixture(undefined, undefined, undefined, table);
+    const device = await relayDevice(fixture);
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) as unknown as RelaySocket, resumable: true }));
+    cleanup.push(() => channel.close());
+    // a session is held for a resume once it opened a stream
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    expect(table.size).toBe(1);
+    await direct.stop();
+    expect(table.size).toBe(0);
+  });
+
+  it("lets a live socket's last message and its close reach the device before the GOAWAY when direct connections stop", async () => {
+    const table = new ResumeTable<RelaySession>({ clock: new TestClock() });
+    const { fixture, direct, offer, url } = await directFixture(undefined, undefined, undefined, table);
+    const device = await relayDevice(fixture);
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) as unknown as RelaySocket, resumable: true }));
+    cleanup.push(() => channel.close());
+    // a socket open on the PC, as the app keeps one
+    const stream = channel.mux.openWs({ target: "/ws", headers: [], protocols: [] });
+    const accepted = deferred<void>();
+    const closed = deferred<{ code: number; reason: string }>();
+    const messages: string[] = [];
+    stream.onAccept = () => accepted.resolve();
+    stream.onMessage = (raw) => { messages.push(typeof raw === "string" ? raw : new TextDecoder().decode(raw)); };
+    stream.onClose = ({ code, reason }) => closed.resolve({ code, reason });
+    await bounded(accepted.promise);
+    // every frame that reaches the device, in the order it arrives
+    const seen: number[] = [];
+    const receive = channel.mux.receive.bind(channel.mux);
+    const goaway = deferred<void>();
+    channel.mux.receive = (bytes) => {
+      seen.push(bytes[1]!);
+      receive(bytes);
+      if (bytes[1] === FrameType.GOAWAY) goaway.resolve();
+    };
+    // the PC writes its last message and direct connections stop in the same turn, before its sender runs
+    const carriers = (direct as unknown as { carriers: Map<string, { session?: unknown }> }).carriers;
+    const session = [...carriers.values()][0]!.session as { sockets: Map<unknown, { send(message: string): number } | undefined> };
+    // the carrier, its gate and the loopback server go only once the device has read the GOAWAY: what is checked is the
+    // order the PC wrote, not what a connection closed right behind its last records still delivers
+    const closers = direct as unknown as { listeners: { stop(force?: boolean): void }[]; upstream: { stop(force?: boolean): unknown } };
+    for (const listener of [...closers.listeners, closers.upstream]) {
+      const stop = listener.stop.bind(listener);
+      listener.stop = (force) => { void goaway.promise.then(() => stop(force)); };
+    }
+    const carrier = [...carriers.values()][0] as unknown as { retire: (...args: unknown[]) => void };
+    const retire = carrier.retire;
+    carrier.retire = (...args) => { void goaway.promise.then(() => retire(...args)); };
+    const secure = (session as unknown as { carrier: { close: (...args: unknown[]) => void } }).carrier;
+    const close = secure.close.bind(secure);
+    secure.close = (...args) => { void goaway.promise.then(() => close(...args)); };
+    [...session.sockets.values()][0]!.send("last");
+    const stopping = direct.stop();
+    expect(await bounded(closed.promise)).toEqual({ code: 1001, reason: "Direct connections stopped" });
+    await bounded(Promise.all([stopping, goaway.promise]));
+    expect(messages).toContain("last");
+    const at = seen.indexOf(FrameType.GOAWAY);
+    expect(at).toBeGreaterThan(seen.lastIndexOf(FrameType.WS_CLOSE));
+    expect(at).toBeGreaterThan(seen.lastIndexOf(FrameType.WS_DATA));
+  });
+
+  it("decides a resumable session's end before its first close is written when direct connections stop: a dropped write parks nothing, and nothing is left to resume", async () => {
+    const table = new ResumeTable<RelaySession>({ clock: new TestClock() });
+    const { fixture, direct, offer, url } = await directFixture(undefined, undefined, undefined, table);
+    const device = await relayDevice(fixture);
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) as unknown as RelaySocket, resumable: true }));
+    cleanup.push(() => channel.close());
+    // two sockets open on the PC: stopping closes both, each with a WS_CLOSE frame
+    for (const id of [7, 8]) expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what), id)).toEqual({ type: "pong", id });
+    expect(table.size).toBe(1);
+    // Bun drops the PC's next record: its send says 0
+    const carriers = (direct as unknown as { carriers: Map<string, { socket: { send(data: unknown): number } }> }).carriers;
+    [...carriers.values()][0]!.socket.send = () => 0;
+    await bounded(direct.stop(), 5_000, "direct connections stopping");
+    expect(table.size).toBe(0);
   });
 
   it("ends every direct session when it stops", async () => {
@@ -731,6 +884,195 @@ describe("direct connections with the relay", () => {
     const checked = await listed("?check=1");
     expect(checked.get(near.id)?.rtt_ms).toBeGreaterThanOrEqual(0);
     expect(checked.get(away.id)?.rtt_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it("count a session a resume moved from the relay onto a direct carrier, and name it on the direct route", async () => {
+    const { fixture, service, offer, port, relay } = await liveFixture();
+    const device = await relayDevice(fixture);
+    const store = savedStore(device, offer);
+    const base = `http://127.0.0.1:${fixture.app.port}`;
+    const route = async () => (((await (await fetch(`${base}/api/devices`)).json()) as { devices: PairedDevice[] }).devices.find((d) => d.id === device.id)?.connection);
+    const sockets: WebSocket[] = [];
+    const lost = deferred<void>();
+    const channel = await bounded(openRelayChannel(offer, { store, resumable: true, onCarrierLost: () => lost.resolve(), socket: (url) => {
+      const target = new URL(url);
+      const socket = new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
+      sockets.push(socket);
+      return socket as unknown as RelaySocket;
+    } }));
+    cleanup.push(() => channel.close());
+    // a session is held for a resume once it opened a stream
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    expect([service.status().sessions, (await route())?.route]).toEqual([1, "relay"]);
+    // the PC holds the session once its relay carrier is gone (its data connection is forgotten in the same step)
+    const options = (service as unknown as { resumeTable: { options: { observe?: (event: ResumeEvent) => void } } }).resumeTable.options;
+    const suspended = deferred<void>();
+    const events: string[] = [];
+    options.observe = (event) => { events.push(event.type); if (event.type === "suspended") suspended.resolve(); };
+    sockets[0]!.close();
+    await bounded(Promise.all([suspended.promise, lost.promise]));
+    await bounded(openRelayChannel(offer, { store, socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`) as unknown as RelaySocket, resume: channel.resume!.attempt(performance.now())! }));
+    // the same session came back on the direct carrier: no new one signed in
+    expect(events).toEqual(["suspended", "accepted", "confirmed"]);
+    expect([service.status().sessions, (await route())?.route]).toEqual([1, "lan"]);
+    // the direct way in carries it now, and the relay link no longer does
+    const ways = service as unknown as { directCarrier: { sessions: number }; link: { sessions: number } };
+    expect([ways.directCarrier.sessions, ways.link.sessions]).toEqual([1, 0]);
+  });
+
+  /** The service's resume table, and what it reports from here on. */
+  function watchTable(service: RelayService) {
+    const table = (service as unknown as { resumeTable: { readonly size: number; options: { observe?: (event: ResumeEvent) => void } } }).resumeTable;
+    const events: string[] = [];
+    const next = (type: string) => {
+      const seen = deferred<void>();
+      const listen = table.options.observe;
+      table.options.observe = (event) => { listen?.(event); if (event.type === type) seen.resolve(); };
+      return seen.promise;
+    };
+    table.options.observe = (event) => { events.push(event.type); };
+    return { table, events, next };
+  }
+
+  it("end a session held since its direct carrier was lost when turned off: a resume over the relay gets 4011, its place is free, and a fresh sign-in works", async () => {
+    const { fixture, service, offer, port, relay } = await liveFixture();
+    const device = await relayDevice(fixture);
+    const store = savedStore(device, offer);
+    const throughRelay = (url: string) => {
+      const target = new URL(url);
+      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`) as unknown as RelaySocket;
+    };
+    const sockets: WebSocket[] = [];
+    const lost = deferred<void>();
+    const channel = await bounded(openRelayChannel(offer, { store, resumable: true, onCarrierLost: () => lost.resolve(), socket: () => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`);
+      sockets.push(socket);
+      return socket as unknown as RelaySocket;
+    } }));
+    cleanup.push(() => channel.close());
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    const { table, next } = watchTable(service);
+    const suspended = next("suspended");
+    sockets[0]!.close();
+    await bounded(Promise.all([suspended, lost.promise]));
+    // the owner turns direct connections off while the session is held, before any resume
+    await service.setDirect(false);
+    expect(table.size).toBe(0);
+    expect((service as unknown as { signedIn: SignedInSessions }).signedIn.size).toBe(0);
+    const refused = await bounded(openRelayChannel(offer, { store, socket: throughRelay, resume: channel.resume!.attempt(performance.now())! }).then(() => undefined, (error: unknown) => error));
+    expect(refused instanceof RelayResumeRefusedError ? refused.refusal : refused).toBe(RESUME_UNKNOWN_SESSION);
+    const fresh = await bounded(openRelayChannel(offer, { store, socket: throughRelay }));
+    cleanup.push(() => fresh.close());
+    expect(await pingOverWs(fresh.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    expect(service.status().sessions).toBe(1);
+  });
+
+  /** Signs in over the relay, opens a stream, and loses the relay carrier: the session is held on both ends. */
+  async function heldOnTheRelay(live: Awaited<ReturnType<typeof liveFixture>>) {
+    const { fixture, service, offer, relay } = live;
+    const device = await relayDevice(fixture);
+    const store = savedStore(device, offer);
+    const throughRelay = (url: string) => {
+      const target = new URL(url);
+      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`) as unknown as RelaySocket;
+    };
+    const sockets: RelaySocket[] = [];
+    const lost = deferred<void>();
+    const channel = await bounded(openRelayChannel(offer, { store, resumable: true, onCarrierLost: () => lost.resolve(), socket: (url) => {
+      const socket = throughRelay(url);
+      sockets.push(socket);
+      return socket;
+    } }));
+    cleanup.push(() => channel.close());
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    const watch = watchTable(service);
+    const suspended = watch.next("suspended");
+    sockets[0]!.close();
+    await bounded(Promise.all([suspended, lost.promise]));
+    return { ...watch, store, channel, throughRelay };
+  }
+
+  it("end a session whose resume onto a direct carrier was confirmed but whose proof's write was dropped when turned off: the relay's resume gets 4011", async () => {
+    const live = await liveFixture();
+    const { service, offer, port } = live;
+    const { table, next, store, channel, throughRelay } = await heldOnTheRelay(live);
+    // Bun drops the first record the PC writes on a new direct carrier, the resume's proof: its send says 0
+    const direct = (service as unknown as { directCarrier: { carriers: Map<string, { socket: { send(data: unknown): number } }> } }).directCarrier;
+    const set = direct.carriers.set.bind(direct.carriers);
+    direct.carriers.set = (id, carrier) => {
+      const send = carrier.socket.send.bind(carrier.socket);
+      let dropped = false;
+      carrier.socket.send = (data) => {
+        if (dropped || typeof data === "string") return send(data);
+        dropped = true;
+        return 0;
+      };
+      return set(id, carrier);
+    };
+    const confirmed = next("confirmed");
+    const heldAgain = next("suspended");
+    const attempt = bounded(openRelayChannel(offer, { store, socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`) as unknown as RelaySocket, resume: channel.resume!.attempt(performance.now())! }).then(() => undefined, (error: unknown) => error));
+    await bounded(Promise.all([confirmed, heldAgain]));
+    expect(await attempt).toBeInstanceOf(Error);
+    // its last confirmed carrier was a direct one: turning direct connections off ends it
+    await service.setDirect(false);
+    expect(table.size).toBe(0);
+    expect((service as unknown as { signedIn: SignedInSessions }).signedIn.size).toBe(0);
+    const refused = await bounded(openRelayChannel(offer, { store, socket: throughRelay, resume: channel.resume!.attempt(performance.now())! }).then(() => undefined, (error: unknown) => error));
+    expect(refused instanceof RelayResumeRefusedError ? refused.refusal : refused).toBe(RESUME_UNKNOWN_SESSION);
+  });
+
+  it("keep a session held on the relay when turned off while its resume onto a direct carrier was never confirmed: the relay's next resume takes it back", async () => {
+    const live = await liveFixture();
+    const { service, offer, port } = live;
+    const { table, next, store, channel, throughRelay } = await heldOnTheRelay(live);
+    // the device's receipt never reaches the PC on the direct carrier: only the request does
+    const direct = (service as unknown as { directCarrier: { message: (socket: unknown, message: unknown) => void } }).directCarrier;
+    const message = direct.message.bind(direct);
+    direct.message = (socket, data) => { if (typeof data === "string") message(socket, data); };
+    const accepted = next("accepted");
+    const attempt = bounded(openRelayChannel(offer, { store, socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`) as unknown as RelaySocket, resume: channel.resume!.attempt(performance.now())! }).then(() => undefined, (error: unknown) => error));
+    await bounded(accepted);
+    await service.setDirect(false);
+    expect(await attempt).toBeInstanceOf(Error);
+    expect(table.size).toBe(1);
+    expect((service as unknown as { signedIn: SignedInSessions }).signedIn.size).toBe(1);
+    await bounded(openRelayChannel(offer, { store, socket: throughRelay, resume: channel.resume!.attempt(performance.now())! }));
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what), 9)).toEqual({ type: "pong", id: 9 });
+    expect(service.status().sessions).toBe(1);
+  });
+
+  it("keep a session a resume moved to the relay when turned off before its direct carrier's close came: counted once, and its streams still work", async () => {
+    const { fixture, service, offer, port, relay } = await liveFixture();
+    const device = await relayDevice(fixture);
+    const store = savedStore(device, offer);
+    const sockets: WebSocket[] = [];
+    const lost = deferred<void>();
+    const channel = await bounded(openRelayChannel(offer, { store, resumable: true, onCarrierLost: () => lost.resolve(), socket: () => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`);
+      sockets.push(socket);
+      return socket as unknown as RelaySocket;
+    } }));
+    cleanup.push(() => channel.close());
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what))).toEqual({ type: "pong", id: 7 });
+    // the PC hears of its direct sockets' closes only when the test lets them through
+    const direct = (service as unknown as { directCarrier: { closed: (...args: unknown[]) => void } }).directCarrier;
+    const closed = direct.closed.bind(direct);
+    const late: (() => void)[] = [];
+    direct.closed = (...args) => { late.push(() => closed(...args)); };
+    sockets[0]!.close();
+    await bounded(lost.promise);
+    const { next } = watchTable(service);
+    const confirmed = next("confirmed");
+    await bounded(openRelayChannel(offer, { store, resume: channel.resume!.attempt(performance.now())!, socket: (url) => {
+      const target = new URL(url);
+      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`) as unknown as RelaySocket;
+    } }));
+    await bounded(confirmed);
+    await service.setDirect(false);
+    for (const deliver of late) deliver();
+    expect(service.status().sessions).toBe(1);
+    expect(await pingOverWs(channel.mux, (promise, what) => bounded(promise, 5_000, what), 9)).toEqual({ type: "pong", id: 9 });
   });
 
   it("listen while the relay is on, end their sessions when turned off, and come back when turned on", async () => {

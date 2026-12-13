@@ -4,7 +4,8 @@ import { Keyboard, Link2, RefreshCw, ShieldAlert } from "lucide-react";
 import "./RelayPanel.css";
 
 import { copyText } from "../lib/clipboard.ts";
-import { ApiError, cancelRelayCode, endPairing, requestRelayCode, requestRelayLink, requestRelayOffer, startPairing, type RelayCode, type RelayOffer } from "../lib/api.ts";
+import { ApiError, type RelayCode, type RelayOffer } from "@ovis/sdk/host";
+import { cancelRelayCode, endPairing, requestRelayCode, requestRelayLink, requestRelayOffer, startPairing } from "../lib/api.ts";
 import { t, useT } from "../lib/i18n.ts";
 import { callNative, hasNativePlugin } from "../lib/nativeApp.ts";
 import { announcePairingCode, PAIRING_CODE_EVENT, QR_CODE_ENDED_CHANNEL, tellOtherWindowsQrCodeEnded, type AnnouncedCode, type RelayState } from "../lib/useRelay.ts";
@@ -139,7 +140,7 @@ function announceFromRelay(code: AnnouncedCode): void {
  * place started; New code ends that code and asks again. `onInAccount`: the PC refused the offer for its account: it is
  * in one by now, or none is named for it.
  */
-export function RelayPairing({ phone = false, compact = false, qrOnly = false, onInAccount, onOffer }: { phone?: boolean; compact?: boolean; qrOnly?: boolean; onInAccount?: () => void; onOffer?: (offer: RelayOffer) => void }) {
+export function RelayPairing({ phone = false, compact = false, qrOnly = false, onInAccount, onOffer }: { phone?: boolean; compact?: boolean; qrOnly?: boolean; onInAccount?: (() => void) | undefined; onOffer?: (offer: RelayOffer) => void }) {
   const t = useT();
   const [offer, setOffer] = useState<RelayOffer | null>(null);
   const [left, setLeft] = useState("");

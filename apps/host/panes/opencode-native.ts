@@ -8,14 +8,15 @@
  */
 import type { HerdrPane, SlashCommand } from "../../../packages/protocol/protocol.ts";
 import { resolveAgent, typingRoots } from "../agents/common/pane-context.ts";
-import { paneProcessRoots } from "./conversation.ts";
+import { paneProcessRoots } from "./transcript-paths.ts";
 import { CATALOG_SOURCE_BUDGET_MS, registerCatalogSource } from "../agents/common/catalog-sources.ts";
-import { builtinCommands, cachedPaneCommands } from "./commands.ts";
+import { cachedPaneCommands } from "./commands.ts";
+import { builtinCommands } from "./command-catalog.ts";
 import { opencodeSessionId } from "../agents/opencode/opencode.ts";
 import { listOpenCodeCatalog, openCodeHasSession, openCodeService, subscribeOpenCodeEvents, type OpenCodeEvent, type OpenCodeService } from "../agents/opencode/opencode-service.ts";
 import { skillTokens, type PromptPiece } from "../agents/opencode/opencode-skill-attach.ts";
-import { AGENT_SOURCES } from "../skills/index.ts";
-import { commandSendFrom, noteCommandEvidence } from "./prompt.ts";
+import { agentDriver } from "../agents/agent-driver.ts";
+import { commandSendFrom, noteCommandEvidence } from "./command-sends.ts";
 import type { CommandSend } from "./outcome.ts";
 import { publishConversationDelta, type ConversationDeltaEvent } from "../agents/common/conversation-delta.ts";
 
@@ -55,7 +56,7 @@ export function openCodeVerificationCheckpoint(): number { return verificationGe
 type Verification = { cancelled: boolean; started: number };
 const inFlight = new Set<Verification>();
 const inFlightByPane = new Map<string, Set<Verification>>();
-const paneTrackers = new Map<(paneId: string) => void, { handed: Set<string>; refresh: () => void; capture?: () => () => boolean }>();
+const paneTrackers = new Map<(paneId: string) => void, { handed: Set<string>; refresh: () => void; capture?: (() => () => boolean) | undefined }>();
 function handOver(track: (paneId: string) => void, handed: Set<string>, paneId: string): void {
   if (handed.has(paneId)) return;
   handed.add(paneId);
@@ -391,7 +392,7 @@ export async function openCodeCatalogRows(service: OpenCodeService, directory: s
   if (cached) return cached;
   const catalog = await listOpenCodeCatalog(service.config, directory, signal);
   if (!catalog) return null;
-  const builtins = new Set(AGENT_SOURCES["opencode"]?.builtins ?? []);
+  const builtins = new Set(agentDriver("opencode").source?.builtins ?? []);
   const rows: SlashCommand[] = [
     ...catalog.commands.map((command): SlashCommand => ({
       name: command.name, description: command.description ?? "", source: builtins.has(command.name) ? "builtin" : "user",

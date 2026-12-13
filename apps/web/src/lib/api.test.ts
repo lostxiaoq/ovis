@@ -1,11 +1,13 @@
 import { afterEach, expect, it, jest } from "bun:test";
 import { MAX_ATTACHMENT_BYTES } from "../../../../packages/protocol/attachments.ts";
 import { NOTICE_VERSION } from "../../../../packages/protocol/telemetry-notice.ts";
-import { AttachmentTooLargeError, ApiError, cancelUsageLogin, changeTelemetry, errorFrom, fetchAgentCatalog, fetchAgentKinds, fetchPanePromptState, fetchTelemetry, movePaneBeside, addAddressPc, openAccountPc, requestRelay, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { AttachmentTooLargeError, cancelUsageLogin, changeTelemetry, errorFrom, fetchAgentCatalog, fetchAgentKinds, fetchMovePlan, fetchPanePromptState, fetchTelemetry, movePaneBeside, addAddressPc, openAccountPc, requestRelay, securityNoticeSeen, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { ApiError } from "@ovis/sdk/host";
 import { chatReadDeadlineMs } from "./chatReadDeadline.ts";
 import { movingHerdrFocusOn } from "./followFocus.ts";
-import { setCurrentLanguage } from "./i18n.ts";
-import { DEFAULT_SETTINGS, telemetrySettingsSnapshot } from "./settings.ts";
+import { setCurrentLanguage, t } from "./i18n.ts";
+import { telemetrySettingsSnapshot } from "./settings.ts";
+import { DEFAULT_SETTINGS } from "./settings-model.ts";
 import { MACHINE_ACTIONS, MACHINE_ACTIONS_QUERY } from "../../../../packages/protocol/machines.ts";
 
 const realFetch = globalThis.fetch;
@@ -242,6 +244,23 @@ it("posts the full safe telemetry snapshot and current notice version", async ()
   expect((body.settings as Record<string, unknown>).usageHiddenCount).toBe(1);
 });
 
+// an owner's action on its PCs: the server takes it only with the app's own header (machine-api.ts, updateRequestAllowed)
+it("tells a relay PC's server its notice was seen as an owner's action, naming the carrier, and says a refusal", async () => {
+  let requestUrl = "";
+  let requestInit: RequestInit | undefined;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    requestUrl = url;
+    requestInit = init;
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  await securityNoticeSeen("account-pc1", "carrier-a");
+  const headers = new Headers(requestInit?.headers);
+  expect({ url: requestUrl, method: requestInit?.method, machine: headers.get("x-herdr-machine"), update: headers.get("x-herdr-update"), body: JSON.parse(String(requestInit?.body)) })
+    .toEqual({ url: "/api/machines/account-pc1/security-notice-seen", method: "POST", machine: "1", update: "1", body: { carrier: "carrier-a" } });
+  globalThis.fetch = (async (_url: string) => Response.json({ error: { code: "notice_not_saved", message: "Not kept" } }, { status: 503 })) as typeof fetch;
+  expect(await securityNoticeSeen("account-pc1", "carrier-a").catch((error: unknown) => error)).toMatchObject({ status: 503, code: "notice_not_saved" });
+});
+
 it("preserves telemetry API errors", async () => {
   globalThis.fetch = (async (_url: string) => Response.json({ error: { code: "telemetry_failed", message: "Could not save" } }, { status: 500 })) as typeof fetch;
 
@@ -277,6 +296,22 @@ it("gives up a stalled prompt read so chat can poll again", async () => {
     request.answer(Response.json({ prompt: null }));
     await read;
   }
+});
+
+it("gives up a move answer whose body stalls after its headers at 15 s, in the move's words rather than chat's", async () => {
+  jest.useFakeTimers();
+  const requests = heldFetch();
+  const read = fetchMovePlan().catch((error: unknown) => error);
+  const request = requests[0];
+  if (request === undefined) throw new Error("Expected a move request");
+  request.answer(new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } }));
+  jest.advanceTimersByTime(14_999);
+  expect(request.signal.aborted).toBe(false);
+  jest.advanceTimersByTime(1);
+  expect(request.signal.aborted).toBe(true);
+  const failure = await read;
+  expect(failure).toMatchObject({ name: "TimeoutError" });
+  expect((failure as DOMException).message).not.toBe(t("Chat read timed out."));
 });
 
 /**
@@ -394,4 +429,14 @@ it("names the actions this client words in each POST whose answer carries a PC r
   await openAccountPc({ server_id: "s".repeat(32), server_public_key: "k", relay: "wss://relay.example" }, "key", new AbortController().signal);
   await addAddressPc("https://desk.example", "123456");
   expect(sent).toEqual([{ url: "/api/machines/relay/account/open", actions: [...MACHINE_ACTIONS] }, { url: "/api/machines/address", actions: [...MACHINE_ACTIONS] }]);
+});
+
+// DESIGN 2.3: only a press of Check again asks the server to try a PC it refused for a changed security offer
+it("says an open of a window PC was pressed only when it was", async () => {
+  const pressed: unknown[] = [];
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => { pressed.push(JSON.parse(String(init?.body)).pressed); return Response.json({ machine: { id: "pc" } }); }) as typeof fetch;
+  const pc = { server_id: "s".repeat(32), server_public_key: "k", relay: "wss://relay.example" };
+  await openAccountPc(pc, "key", new AbortController().signal);
+  await openAccountPc(pc, "key", new AbortController().signal, undefined, true);
+  expect(pressed).toEqual([undefined, true]);
 });

@@ -976,12 +976,23 @@ function Get-RecordedServer([string]$OnlyDir) {
         $owner = try { Get-Content -Raw -LiteralPath (Join-Path $dir 'server.owner') -ErrorAction Stop | ConvertFrom-Json } catch { $null }
         $verified = $false; $reused = $false; $birth = $null
         if ($owner -and "$($owner.pid)" -eq $recorded -and $owner.birth.platform -eq 'win32') {
-            $process = Get-CimInstance Win32_Process -Filter "ProcessId=$recorded" -ErrorAction SilentlyContinue
-            if ($process.CreationDate) {
-                $birth = [DateTimeOffset]$process.CreationDate
-                $reused = "$($birth.ToUnixTimeMilliseconds())" -ne "$($owner.birth.value)"
-                $verified = -not $reused
+            # the creation time through the process's handle, as apps/cli/plugin.ts records it since #6529 (StartTime keeps
+            # which of a repeated hour it is), then CIM's, as earlier versions recorded it, which can be an hour off the
+            # handle's as daylight saving time ends (apps/host/platform/process-owner.ts recordedBirthMatch): another process
+            # only where CIM's reading differs too, and nothing proved where it cannot be read
+            $handle = try { [DateTimeOffset]::new((Get-Process -Id $recorded -ErrorAction Stop).StartTime.ToUniversalTime()) } catch { $null }
+            $cim = $null
+            if (-not $handle -or "$($handle.ToUnixTimeMilliseconds())" -ne "$($owner.birth.value)") {
+                $process = Get-CimInstance Win32_Process -Filter "ProcessId=$recorded" -ErrorAction SilentlyContinue
+                if ($process.CreationDate) { $cim = [DateTimeOffset]$process.CreationDate }
             }
+            $birth = @($handle, $cim) | Where-Object { $_ -and "$($_.ToUnixTimeMilliseconds())" -eq "$($owner.birth.value)" } | Select-Object -First 1
+            $verified = [bool]$birth
+            # a handle time recorded and only CIM's read now (the process cannot be opened now) proves another process only
+            # more than an hour apart (recordedBirthMatch)
+            $unsure = $owner.birth.source -eq 'handle' -and -not $handle -and $cim -and [Math]::Abs($cim.ToUnixTimeMilliseconds() - [long]$owner.birth.value) -le 3600000
+            $reused = -not $verified -and [bool]$cim -and -not $unsure
+            if (-not $birth) { $birth = if ($handle) { $handle } else { $cim } }
         }
         [pscustomobject]@{ Id = [int]$recorded; Verified = $verified; Reused = $reused; Birth = $birth; File = $file; ByHand = $dir -in $handDirs }
     }
@@ -2065,7 +2076,7 @@ function Read-Answer {
 }
 # The add, with the account named (-Account): run with no terminal and an empty input, as install.sh runs it, only where
 # the add of the release that runs checks that account (an older one would not); at a terminal without it, `ovis add`
-# itself, whose answers are read only once its question shows (apps/cli/plugin-link.ts, askLine); anywhere else, the
+# itself, whose answers are read only once its question shows (apps/cli/plugin-link-answers.ts, askLine); anywhere else, the
 # command to run. $addResult: done, failed, old (a release whose add does not do it), waits (Ovis is not running), the
 # terminal it lacks (terminal), or other: the add said done, yet the PC is in another account than -Account names (the
 # add refuses that itself since `ovis join`'s release; `ovis status --json` is asked once more where it answers, and a

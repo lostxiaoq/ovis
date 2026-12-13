@@ -3,7 +3,10 @@ import Foundation
 /// Why something over SSH did not work, with the same kinds as Android's SshFailure.java (error.html and
 /// the connect screen read them): stops (`host-key-changed`, `host-key-unknown`, `auth`, `key-unreadable`,
 /// `key-lost`), a pasted key that cannot be used (`key-*`), the machine (`unreachable`, `timeout`,
-/// `unsupported`, `no-ovis`, `bridge-only`, `not-started`, `not-ovis`), a first install (`install-*`),
+/// `unsupported`, `no-ovis`, `bridge-only`, `not-started`, `not-ovis`, `registry-unsafe` with the path another account
+/// could change as message and command, `home-unsafe` with the home folder others may change as message and its fix as
+/// command, `registry-invalid` with a registration too big, unreadable or naming no session as message and command,
+/// `discovery-incomplete` for an answer cut short), a first install (`install-*`),
 /// `cancelled` and `internal`. `command` is one to run on the machine that fixes it, or nil.
 public struct SshFailure: Error, Equatable, CustomStringConvertible {
     public let kind: String

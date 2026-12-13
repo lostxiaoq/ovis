@@ -56,7 +56,17 @@ export interface MuxOptions {
   /** Negotiation and device-key verification belong to the session adapter, not this engine. */
   readonly onSession?: (frame: SessionFrame) => void;
   readonly onClose?: (error: MuxProtocolError) => void;
-  readonly requestTimeoutMs?: (request: HttpRequest) => number;
+  /**
+   * Runs once, first, when the engine starts to end (a failure, or a shutdown no failure began), before any stream's
+   * cleanup and before the carrier's close: what the owner must erase before anything outside it runs goes here.
+   */
+  readonly onEnding?: () => void;
+  /**
+   * A PING's PONG deadline passed: true when the owner took that as its carrier's loss and holds the session for a
+   * resume (DESIGN 2.5), so the probe waits on, its deadline again from now; false or absent, the engine fails.
+   */
+  readonly onProbeExpired?: () => boolean;
+  readonly requestTimeoutMs?: ((request: HttpRequest) => number) | undefined;
   /** Server adapters may drop untrusted identity headers, after syntax and size validation. */
   readonly filterRequestHeaders?: boolean;
 }
@@ -92,18 +102,18 @@ function classify(request: HttpRequest | WsRequest): "interactive" | "bulk" {
 interface Entry {
   readonly bytes: Uint8Array;
   readonly type: MuxFrame["type"];
-  readonly owner?: MuxStream;
+  readonly owner?: MuxStream | undefined;
   readonly traffic: Traffic;
   readonly payloadBytes: number;
   readonly wire: number;
-  readonly committed?: () => void;
-  readonly failed?: (error: MuxStreamError) => void;
+  readonly committed?: (() => void) | undefined;
+  readonly failed?: ((error: MuxStreamError) => void) | undefined;
 }
 interface Flight {
   readonly through: bigint;
   readonly traffic: Traffic;
   readonly wire: number;
-  readonly owner?: MuxStream;
+  readonly owner?: MuxStream | undefined;
   readonly payloadBytes: number;
 }
 
@@ -124,6 +134,17 @@ class Bucket {
     this.tokens = Math.min(this.burst, this.tokens + Math.max(0, now - this.updated) * this.rate / 1000);
     this.updated = now;
     return this.tokens >= 1;
+  }
+  /** Time that passed without a frame and was not on the clock: it refills as if it had been, on the next refill. */
+  rest(milliseconds: number): void {
+    this.updated -= Math.max(0, milliseconds);
+  }
+  /** Frames allowed on top of the balance, up to the burst. */
+  grant(frames: number): void {
+    this.tokens = Math.min(this.burst, this.tokens + Math.max(0, frames));
+  }
+  capacity(): number {
+    return this.burst;
   }
   /** How long until the next token, as of the last refill. */
   untilNext(): number {
@@ -629,6 +650,8 @@ export class MuxEngine {
     this.setupTimer = this.timer(() => this.fail("timeout", "Mux setup timed out"), MUX_SETUP_MS);
   }
   get active(): boolean { return this.state === "active"; }
+  /** A new stream may open: active, and neither end said GOAWAY. */
+  get opening(): boolean { return this.active && !this.goaway; }
   /** The local failure being sent, even if the peer closes the carrier before the send returns. */
   get failureCode(): SessionError | undefined { return this.fatal?.code; }
   flush(): Promise<void> {
@@ -1269,10 +1292,14 @@ export class MuxEngine {
     stream.reservation = 0;
     queueMicrotask(() => { if (this.active) this.onStreamAvailable?.(); });
   }
-  goAway(code: "shutdown" | "id_exhausted" = "shutdown", drainMs = 5000): void {
-    if (!this.active) return;
+  /** No new stream opens from here, as this end's GOAWAY is about to go: one not opened yet is refused. */
+  stopOpening(): void {
     this.goaway = true;
     for (const stream of this.streams) if (stream.id === undefined) this.reset(stream, "refused", false);
+  }
+  goAway(code: "shutdown" | "id_exhausted" = "shutdown", drainMs = 5000): void {
+    if (!this.active) return;
+    this.stopOpening();
     this.enqueueControl({ type: FrameType.GOAWAY, flags: 0, stream_id: 0, payload: { code, last_open_id: this.lastOpenId, drain_ms: drainMs } });
     this.timer(() => this.carrierLost(new MuxProtocolError("timeout", "GOAWAY drained")), drainMs);
   }
@@ -1290,7 +1317,14 @@ export class MuxEngine {
     this.probe = (BigInt(random[0] ?? 0) << 32n) | BigInt(random[1] ?? 0);
     this.probeSentAt = this.options.clock.now();
     this.enqueueControl({ type: FrameType.PING, flags: 0, stream_id: 0, payload: this.probe });
-    this.probeTimer = this.timer(() => this.fail("timeout", "PONG timed out"), 60_000);
+    this.awaitPong();
+  }
+  /** The probe's PONG deadline: a carrier the owner holds for a resume is not a failed session. */
+  private awaitPong(): void {
+    this.probeTimer = this.timer(() => {
+      if (this.options.onProbeExpired?.() === true) this.awaitPong();
+      else this.fail("timeout", "PONG timed out");
+    }, 60_000);
   }
   measure(): Promise<number | undefined> {
     if (!this.active || this.hidden) return Promise.resolve(undefined);
@@ -1317,16 +1351,55 @@ export class MuxEngine {
     if (!this.active) return;
     this.state = "failing";
     this.fatal = new MuxProtocolError(code, message, receipts, hold);
+    const ended = this.ending();
     for (const stream of this.streams) this.reset(stream, "upstream_lost", false);
     this.urgent.length = 0;
     this.controlQueued = 0;
     this.timer(() => this.shutdown(this.fatal ?? new MuxProtocolError(code, message, receipts, hold)), 5000);
     this.kick();
+    ended();
+  }
+  /** Runs `onEnding`; the call it returns throws what that threw, once the caller's teardown is done. */
+  private ending(): () => void {
+    try {
+      this.options.onEnding?.();
+      return () => {};
+    } catch (error) {
+      return () => { throw error; };
+    }
+  }
+  /**
+   * Takes an authenticated count of the peer's from outside the frame stream (a resume's counts): the flight up to it is
+   * released as a receipt would release it, but nothing was received, so no frame of the peer's allowance is spent.
+   */
+  reconcile(through: bigint): void {
+    this.receipt(through);
+  }
+  /**
+   * The session was held for `milliseconds` with this engine's clock stopped, and the peer could send nothing: its
+   * receive allowance refills for that time as it would have, up to its burst. Every other timer keeps its frozen time.
+   */
+  restAfterSuspension(milliseconds: number): void {
+    this.frameBucket.rest(milliseconds);
+  }
+  /**
+   * A resume's flight, authenticated by its counts: `frames` the peer sends again at once, sent under its rate before the
+   * cut. They are granted on top of what the peer has left, up to its burst, once for that resume; whatever it sends
+   * past them is charged as always.
+   */
+  grantReceive(frames: number): void {
+    this.frameBucket.grant(frames);
+  }
+  /** The most frames the peer may send at one instant. */
+  get receiveBurst(): number {
+    return this.frameBucket.capacity();
   }
   carrierLost(error = new MuxProtocolError("internal_error", "Carrier lost")): void { this.shutdown(error); }
   private shutdown(error: MuxProtocolError): void {
     if (this.state === "closed") return;
+    const ending = this.state === "active";
     this.state = "closed";
+    const ended = ending ? this.ending() : () => {};
     this.generation++;
     for (const resolve of this.idleWaiters.splice(0)) resolve();
     for (const resolve of this.rttWaiters.splice(0)) resolve(undefined);
@@ -1341,5 +1414,6 @@ export class MuxEngine {
     this.ordinaryFlight = this.bulkFlight = this.controlFlight = 0;
     this.options.close(4000);
     this.options.onClose?.(error);
+    ended();
   }
 }

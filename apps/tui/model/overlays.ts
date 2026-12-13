@@ -25,7 +25,7 @@ export type Overlay =
    */
   | { readonly kind: "help"; readonly scroll: number; readonly paged: number; readonly filter: Field; readonly filtering: boolean }
   /** `repo`: for New worktree, the repository's name, which names the checkout's folder */
-  | { readonly kind: "text"; readonly purpose: TextPurpose; readonly target: Target; readonly field: Field; readonly repo?: string; readonly worktree?: WorktreeTarget }
+  | { readonly kind: "text"; readonly purpose: TextPurpose; readonly target: Target; readonly field: Field; readonly repo?: string | undefined; readonly worktree?: WorktreeTarget | undefined }
   /**
    * `seen`: the terminals the close ends, as the screen showed them when the dialog opened; `close_group` closes a
    * repository's workspace and the worktree workspaces under it (`spaces`: how many)

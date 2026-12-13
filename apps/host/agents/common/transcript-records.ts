@@ -1,10 +1,10 @@
 import { askedQuestions } from "../../../../packages/protocol/askQuestions.ts";
 import type { ConversationPart, ConversationTurn, GoalWaitSources, OmoTaskResult } from "../../../../packages/protocol/protocol.ts";
-import type { SubagentDetail, TaskNotification } from "../claude/claude-subagents.ts";
+import type { SubagentDetail, TaskNotification } from "./subagent-detail.ts";
 import { skillInvocationPrompt, skillPromptMessage } from "./skill-activity.ts";
 import { trimOutput } from "./tool-output.ts";
 import { inlineImageType, ompBlobDigest, ompBlobImageType } from "./codex-images.ts";
-import { omoAnswerEntry, type OmoAskState, omoAskUpdates } from "../omo/omo-ask.ts";
+import { omoAnswerEntry, type OmoAskState, omoAskUpdates } from "./omo-ask.ts";
 
 type Row = Record<string, unknown>;
 export const record = (value: unknown): Row => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -416,7 +416,7 @@ export interface TranscriptParser {
  * those omp keeps in that blob store. `callIds`: each tool part carries its call's own id (gjc, whose
  * rewrites the chat matches by it). `omoAskIds`: open OmO ask ids carried across a session, enabling
  * OmO late-answer frame stripping and user-word resolution only for `omo-transcript` reads. */
-type OmpTranscriptOptions = { images?: boolean; blobs?: string | null; callIds?: boolean; taskTitles?: Map<string, string>; omoAskIds?: Map<string, OmoAskState> };
+type OmpTranscriptOptions = { images?: boolean; blobs?: string | null; callIds?: boolean; taskTitles?: Map<string, string> | undefined; omoAskIds?: Map<string, OmoAskState> };
 
 interface OmpParseState {
   turns: ConversationTurn[];

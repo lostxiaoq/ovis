@@ -5,7 +5,7 @@ import { dirname, join, relative } from "node:path";
 import { createServer } from "../../index.ts";
 import { claimServerState, MachineProfileError } from "./machine-profile.ts";
 import { cleanup, cookieRow, headers, it, launch, owner, root, scratch, state, token } from "./machine-profile.test-helpers.ts";
-import { guardLibrary } from "../../platform/owner-guard.ts";
+import { guardLibrary, holdFolderForLife } from "../../platform/owner-guard.ts";
 import { bounded, deferred } from "../../relay/test-helpers.ts";
 import { updateStateDir } from "../../platform/update-state.ts";
 
@@ -518,4 +518,11 @@ it("starts an ordinary server whose hold cannot be taken for another reason, and
   await bounded(ordinary.exited, 20_000);
   marked(dir);
   expect(await refused(launch(dir, { HOME: scratch() }))).toContain("serve.own");
+});
+
+it("refuses a folder another Ovis serving herdr-core holds, writing nothing there", () => {
+  const dir = realpathSync(state());
+  cleanup.push(holdFolderForLife(dir));
+  expect(() => claimServerState(dir)).toThrow("Another Ovis owns this state directory");
+  expect(readdirSync(dir)).toEqual([]);
 });

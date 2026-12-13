@@ -12,6 +12,7 @@
  */
 
 import type { HcMethod, HcMethods } from "./hc-api.generated.ts";
+import { isRecord } from "./record.ts";
 import { logoutWarning } from "../protocol/logout-warning.ts";
 
 export type HcStreamMethod = "terminal.attach" | "events.subscribe";
@@ -193,6 +194,8 @@ export function makeFrameReader(onFrame: (frame: Frame) => void, onInvalid: (rea
 
 export interface ChannelHandlers {
   onData: (payload: Uint8Array) => void;
+  /** On an observing terminal stream, hc sends the grid before the paint for it. */
+  onResize?: (cols: number, rows: number) => void;
   /** the stream is over: hc's JSON reason when it sent one, or this side's when the line went */
   onClose: (reason: Record<string, unknown> | null) => void;
   credit?: "auto" | "manual";
@@ -229,6 +232,7 @@ interface PendingCall {
   /** armed once the transport is ready (HcTransport.ready) */
   timer: ReturnType<typeof setTimeout> | undefined;
   channel?: ChannelHandlers;
+  requireResizeNotifications?: boolean;
 }
 
 interface OpenChannel {
@@ -297,17 +301,19 @@ export class HcConnection {
   /**
    * `cancel`, once aborted, asks hc to drop the call (`$/cancelRequest`), whose answer is still awaited: hc's own
    * `cancelled`, or the result of what it had begun (a send it was already typing). Aborted before it was sent, it is never sent.
+   * A caller can still refuse a write after hello by throwing from `beforeWrite`. This leaves the line available for other calls.
    */
-  call<M extends HcMethod>(method: M, params: HcMethods[M]["params"], timeoutMs = this.timeoutMs, cancel?: AbortSignal): Promise<HcMethods[M]["result"]> {
-    return this.request<HcMethods[M]["result"]>(method, { ...params }, timeoutMs, undefined, undefined, cancel);
+  call<M extends HcMethod>(method: M, params: HcMethods[M]["params"], timeoutMs = this.timeoutMs, cancel?: AbortSignal, beforeWrite?: () => void): Promise<HcMethods[M]["result"]> {
+    return this.request<HcMethods[M]["result"]>(method, { ...params }, timeoutMs, undefined, undefined, cancel, beforeWrite);
   }
 
-  async open<M extends HcStreamMethod>(method: M, params: HcMethods[M]["params"], handlers: ChannelHandlers, timeoutMs = this.timeoutMs): Promise<{ result: HcMethods[M]["result"]; channel: Channel }> {
+  async open<M extends HcStreamMethod>(method: M, params: HcMethods[M]["params"], handlers: ChannelHandlers, timeoutMs = this.timeoutMs, beforeWrite?: () => void): Promise<{ result: HcMethods[M]["result"]; channel: Channel }> {
     const line = this.current();
-    const result = await this.request<HcMethods[M]["result"]>(method, { ...params }, timeoutMs, handlers, line);
+    const result = await this.request<HcMethods[M]["result"]>(method, { ...params }, timeoutMs, handlers, line, undefined, beforeWrite);
     // framed mode always answers with a channel (only plain mode's subscribe has none)
     const id = result.channel as number;
-    const live = () => !line.dead && line.channels.get(id)?.closing === undefined;
+    // a stream hc already ended (its CLOSE took the entry away, also one that came with this answer) is not live
+    const live = () => !line.dead && line.channels.has(id) && line.channels.get(id)!.closing === undefined;
     const features = (await line.hello).features;
     const automaticInput = features.includes(AUTOMATIC_INPUT_FEATURE) && (result as { automatic_input?: unknown }).automatic_input === true;
     return {
@@ -363,13 +369,14 @@ export class HcConnection {
     if (line) this.end(line, "closed", "the hc connection was closed");
   }
 
-  private async request<T>(method: string, params: Record<string, unknown>, timeoutMs: number, channel?: ChannelHandlers, given?: Line, cancel?: AbortSignal): Promise<T> {
+  private async request<T>(method: string, params: Record<string, unknown>, timeoutMs: number, channel?: ChannelHandlers, given?: Line, cancel?: AbortSignal, beforeWrite?: () => void): Promise<T> {
     const line = given ?? this.current();
     const id = this.nextId++;
     let sentAt = Number.POSITIVE_INFINITY;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     let waitingHello = true;
     const pending: PendingCall = { resolve: resolve as (result: unknown) => void, reject, timer: undefined, ...(channel ? { channel } : {}) };
+    if (method === "terminal.attach" && params["observe"] === true && params["resize_notifications"] === true) pending.requireResizeNotifications = true;
     const expire = () => {
       if (waitingHello) {
         this.end(line, "timeout", `hc hello timed out after ${timeoutMs}ms`);
@@ -403,6 +410,7 @@ export class HcConnection {
         reject(new HcError("cancelled", `hc ${method} was cancelled before it was sent`));
         return;
       }
+      beforeWrite?.();
       sentAt = performance.now();
       line.transport.write(encodeFrame(0, FRAME_DATA, JSON.stringify({ jsonrpc: "2.0", id, method, params })));
     }).catch((error: unknown) => {
@@ -490,6 +498,9 @@ export class HcConnection {
         if (open.handlers.credit !== "manual") line.transport.write(encodeFrame(frame.channel, FRAME_CREDIT, credit(frame.payload.length)));
         open.handlers.onData(frame.payload);
       }
+    } else if (frame.kind === FRAME_RESIZE && !open.closing && frame.payload.length === 4) {
+      const grid = new DataView(frame.payload.buffer, frame.payload.byteOffset, 4);
+      open.handlers.onResize?.(grid.getUint16(0, true), grid.getUint16(2, true));
     } else if (frame.kind === FRAME_CLOSE) {
       line.channels.delete(frame.channel);
       open.closing?.();
@@ -507,18 +518,22 @@ export class HcConnection {
     }
     if (typeof message !== "object" || message === null || !("id" in message) || typeof message.id !== "number") return;
     const call = line.pending.get(message.id);
-    const answered = "result" in message && typeof message.result === "object" && message.result !== null && "channel" in message.result ? message.result.channel : undefined;
-    if (!call) {
-      // a stream whose call gave up waiting: nobody reads it, so hc is told to end it
-      if (typeof answered === "number") {
-        line.early.delete(answered);
-        line.abandoned.add(answered);
-        line.transport.write(encodeFrame(answered, FRAME_CLOSE, new Uint8Array(0)));
+    const result = "result" in message ? message.result : null;
+    const reply = isRecord(result) ? result : null;
+    const channel = reply?.["channel"];
+    if (call) {
+      line.pending.delete(message.id);
+      clearTimeout(call.timer);
+    }
+    if (!call || (call.requireResizeNotifications && typeof channel === "number" && reply?.["resize_notifications"] !== true)) {
+      call?.reject(new HcError("unavailable", "hc did not grant observer resize notifications"));
+      if (typeof channel === "number") {
+        line.early.delete(channel);
+        line.abandoned.add(channel);
+        line.transport.write(encodeFrame(channel, FRAME_CLOSE, new Uint8Array(0)));
       }
       return;
     }
-    line.pending.delete(message.id);
-    clearTimeout(call.timer);
     if ("error" in message && typeof message.error === "object" && message.error !== null) {
       const error = message.error;
       const data = "data" in error && typeof error.data === "object" && error.data !== null ? error.data : null;
@@ -526,8 +541,6 @@ export class HcConnection {
       call.reject(new HcReplyError(kind, "message" in error && typeof error.message === "string" ? error.message : "hc refused the call"));
       return;
     }
-    const result = "result" in message ? message.result : null;
-    const channel = typeof result === "object" && result !== null && "channel" in result ? result.channel : undefined;
     if (call.channel && typeof channel === "number") {
       line.channels.set(channel, { handlers: call.channel });
       const early = line.early.get(channel) ?? [];

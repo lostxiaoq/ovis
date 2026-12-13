@@ -6,8 +6,8 @@ import { ACCOUNT_ENROLL_MAX, AccountRecordError, isAccountKeyEncoding, newRecord
 import type { AddRecord, LinkRecord, RemoveRecord } from "../../../../../packages/crypto/account-records.ts";
 import { isSignInMethod, type SignInMethod } from "../../../../../packages/protocol/account-devices-api.ts";
 import type { RelayDevice, RelayDeviceStore } from "../relay/device.ts";
-import type { AccountService } from "./service.ts";
-import type { AccountKey, AccountStore } from "./store.ts";
+import type { AccountService } from "../../../../../packages/account/service.ts";
+import type { AccountKey, AccountStore } from "../../../../../packages/account/store.ts";
 
 export type PcFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -205,7 +205,7 @@ async function verified(values: readonly unknown[], account: string): Promise<(A
 export interface Enrollment { readonly finished: boolean; readonly checked: number; readonly of: number; readonly admitted: readonly string[] }
 
 /**
- * Hands a planned PC (planEnroll) the account's devices (docs/account.md, "Enrolling a PC"). It
+ * Hands a planned PC (planEnroll) the account's devices (`POST /api/account/enroll`, docs/account.md, "PC API"). It
  * first reads every other PC of the account it can reach (`others`): what each keeps out
  * (`blocked`), its signed removals and its signed adds. Then, in one enrollment, which also ends
  * the PC's wait for this client:

@@ -43,7 +43,7 @@
 
 import { createServer, type Socket } from "node:net";
 import { AUTOMATIC_INPUT_FEATURE, encodeFrame, type Frame, FRAME_AUTOMATIC_INPUT, FRAME_CLOSE, FRAME_CREDIT, FRAME_DATA, FRAME_FACTS, FRAME_FOCUS, FRAME_RESIZE, type HcTransport, makeFrameReader } from "./connection.ts";
-import type { AttachResult, CoreInfo, DocGetParams, DocSetParams, EventsSubscribeParams, ExecResult, HcMethod, HcMethods, MachineExecParams, MachineView, Status, Terminal, TerminalAttachParams, TerminalLabelParams, TerminalListParams, TerminalRunParams } from "./hc-api.generated.ts";
+import type { AttachResult, CoreInfo, DocGetParams, DocSetParams, Foreground, EventsSubscribeParams, ExecResult, HcMethod, HcMethods, MachineExecParams, MachineView, Status, Terminal, TerminalAttachParams, TerminalLabelParams, TerminalListParams, TerminalRunParams } from "./hc-api.generated.ts";
 
 /** where a terminal nobody views runs */
 export const HEADLESS = { cols: 200, rows: 120 } as const;
@@ -283,7 +283,9 @@ export class FakeHcCore {
   readonly docs = new Map<string, { value: unknown; version: number }>();
   /** called for every program the fake starts (`terminal.run`, a restart): the test scripts it here */
   onStart: ((program: FakeProgram) => void) | null = null;
-  private readonly exec?: (params: MachineExecParams) => ExecResult;
+  /** told every call as it arrives, before it is answered: a test waits here for a client to reach a step */
+  heard: ((method: string, params: Record<string, unknown>) => void) | null = null;
+  private readonly exec?: ((params: MachineExecParams) => ExecResult) | undefined;
   private readonly corePid: number | undefined;
   private readonly version: string;
   private readonly features: readonly string[];
@@ -434,6 +436,11 @@ export class FakeHcCore {
   /** A terminal as `terminal.run` makes one, without a client. */
   spawn(params: TerminalRunParams = {}): Terminal {
     return structuredClone(this.run(params));
+  }
+
+  /** What the terminal runs in front now, as `terminal.get` and `terminal.list` answer it (`foreground`), null when the core cannot tell. */
+  setForeground(terminal: string, foreground: Foreground | null): void {
+    this.held(terminal).terminal.foreground = foreground;
   }
 
   setPaint(terminal: string, paint: Partial<FakePaint>): void {
@@ -643,6 +650,7 @@ export class FakeHcCore {
     }
     const { id, method, params } = call;
     this.log.push({ what: "call", line: line.id, method, params });
+    this.heard?.(method, params);
     let after: (() => void) | undefined;
     let reply: unknown;
     try {

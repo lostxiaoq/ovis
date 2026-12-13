@@ -52,6 +52,14 @@ final class SshWords {
                 return context.getString(R.string.ssh_fail_bridge_only, where, command);
             case "not-started":
                 return context.getString(R.string.ssh_fail_not_started, where, command);
+            case "home-unsafe":
+                return context.getString(R.string.ssh_fail_home_unsafe, where, detail, command);
+            case "registry-invalid":
+                return context.getString(R.string.ssh_fail_registry_invalid, where, detail);
+            case "discovery-incomplete":
+                return context.getString(R.string.ssh_fail_discovery_incomplete, where);
+            case "registry-unsafe":
+                return context.getString(R.string.ssh_fail_registry_unsafe, where, detail);
             case "not-ovis":
                 return context.getString(R.string.ssh_fail_not_ovis);
             case "install-unsupported":

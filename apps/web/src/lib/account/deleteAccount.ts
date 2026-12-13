@@ -1,11 +1,12 @@
 /**
- * Deleting the account (docs/account.md, "Deleting the account"): the account service erases the
+ * Deleting the account (docs/account.md, "Signing in"): the account service erases the
  * account and everything it keeps under it, and this device forgets the sign-in and its account key.
  * Nothing is revoked on a PC: its own device list decides who gets in (rule 1), so every pairing,
  * this device's included, stays until it is revoked on that PC, as one made by QR code stays.
  */
-import { AccountService, sameSignIn } from "./service.ts";
-import type { AccountSession, AccountStore } from "./store.ts";
+import { AccountService } from "../../../../../packages/account/service.ts";
+import { sameSignIn } from "../../../../../packages/account/service-wire.ts";
+import type { AccountSession, AccountStore } from "../../../../../packages/account/store.ts";
 
 /**
  * `session` is the sign-in the person deleted from, read when they asked: only that account is

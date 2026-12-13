@@ -1,4 +1,3 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +14,10 @@ import { chromePath } from "./chrome-path.ts";
 import { unlessGone } from "./response-gone.ts";
 import { shownRows } from "./shown-rows.ts";
 import type { ServerMessage, SessionSnapshot } from "../packages/protocol/protocol.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("omo-question-wheel-regression");
+await import("./test-herdr.ts");
 const state = mkdtempSync(join(tmpdir(), "omo-question-wheel-"));
 const evidence = process.env["CHECK_BROWSER_EVIDENCE_DIR"] || state;
 mkdirSync(evidence, { recursive: true });
@@ -79,7 +81,7 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "history " + n + "\\r
     await ready;
     fixtures.push({ pane, omo, log, transcript });
   }
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"),
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"),
     tailscaleOwner: null, usage: new UsageService(undefined, []) });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US", hasTouch: true });

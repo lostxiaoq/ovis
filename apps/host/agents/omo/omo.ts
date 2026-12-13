@@ -1,10 +1,11 @@
 import { constants, fstatSync, closeSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from "node:fs";
+import { processEnviron } from "../../platform/process-env.ts";
 import { directoryEntries } from "../../platform/directory-entries.ts";
 import { uptime } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { paneProcessInfo } from "../../herdr/client.ts";
-import { recentProcessTable } from "../gjc/gjc-runtime.ts";
+import { recentProcessTable } from "../common/agent-processes.ts";
 import { processAlive, processStartedAt, processStartedAtAsync } from "../../platform/process-start.ts";
 import { descendantProcesses, type ProcessRow } from "../../platform/windows-processes.ts";
 import { userHome } from "../../../../packages/protocol/user-home.ts";
@@ -70,7 +71,7 @@ export interface OmoRuntime {
    * could not be resolved, so the claim matches no file). A claim whose file is missing
    * or unreadable still binds, so it never resolves to another store's same-id session.
    */
-  claims?: { id: string; store?: string | null }[];
+  claims?: { id: string; store?: string | null | undefined }[];
   /** Recognized only by verified native holders: hints and cwd/time inference never apply. */
   custom?: boolean;
   ambiguous?: boolean;
@@ -161,18 +162,13 @@ export function omoAgentDir(environ: readonly string[] | null, home: string, cwd
   return defaultOmoAgentDir(home);
 }
 
-/** A process's environment as it started, where the system tells it (Linux). */
-export function processEnviron(pid: number): string[] | null {
-  try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0"); } catch { return null; }
-}
-
 /**
  * Where a process actually runs: the cwd herdr reports for the process itself, then
  * the OS's own answer (Linux), then the caller's (the pane's). "" when no source can
  * say — a custom identity cannot be verified without it. A pane cwd goes stale the
  * moment a process moves, so it must never override either process-specific source.
  */
-function processCwd(process: { pid: number; cwd?: string | null }, cwd: string): string {
+function processCwd(process: { pid: number; cwd?: string | null | undefined }, cwd: string): string {
   if (typeof process.cwd === "string" && process.cwd) return process.cwd;
   try { return readlinkSync(`/proc/${process.pid}/cwd`); } catch { return cwd; }
 }
@@ -192,7 +188,7 @@ function processCwd(process: { pid: number; cwd?: string | null }, cwd: string):
  *   the model it runs.
  */
 export function omoProcessIdentity(
-  process: { pid: number; argv?: string[] | null; cwd?: string | null },
+  process: { pid: number; argv?: string[] | null | undefined; cwd?: string | null | undefined },
   cwd: string,
   home: string,
   environOf: (pid: number) => readonly string[] | null = processEnviron,
@@ -291,7 +287,7 @@ export function heldSessionIds(dir: string, pid: number, startedAt: number | nul
  */
 export function heldRuntime(runtime: OmoRuntime, held: readonly (string | { id: string; store: string | null })[], files: readonly OmoCandidate[]): OmoRuntime {
   if (held.length === 0) return runtime;
-  const claims: { id: string; store?: string | null }[] = held.map((heldId) => typeof heldId === "string" ? { id: heldId, store: undefined } : heldId);
+  const claims: { id: string; store?: string | null | undefined }[] = held.map((heldId) => typeof heldId === "string" ? { id: heldId, store: undefined } : heldId);
   const ambiguous = new Set(claims.map((claim) => JSON.stringify([claim.store, claim.id]))).size > 1 || runtime.ambiguous === true;
   // A held id counts only in the store that holds it: another store's file of the same
   // id is a different session that happens to share the name. The claims stay on the
@@ -396,7 +392,7 @@ function isLaunchStep(argv: readonly string[]): boolean {
   return script !== undefined && PACKAGE_RUNNER.test(script);
 }
 
-export type ProcessInfo = { process_info?: { shell_pid?: number | null; foreground_processes?: { pid: number; argv?: string[] | null; cwd?: string | null }[] } } | null;
+export type ProcessInfo = { process_info?: { shell_pid?: number | null; foreground_processes?: { pid: number; argv?: string[] | null | undefined; cwd?: string | null }[] } | undefined } | null;
 
 /**
  * herdr on Windows names only the pane's launcher in foreground_processes, not what the launcher
@@ -484,7 +480,7 @@ export async function heldOmoProcess(
   return held ? { pid: held.pid, started: startOf(held.pid) } : null;
 }
 
-type OmoForeground = { pid: number; argv?: string[] | null; cwd?: string | null };
+type OmoForeground = { pid: number; argv?: string[] | null | undefined; cwd?: string | null };
 
 const paneFallbackCwd = (pane: HerdrPane): string =>
   (typeof pane.foreground_cwd === "string" && pane.foreground_cwd) || pane.cwd || "";

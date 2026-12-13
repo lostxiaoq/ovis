@@ -7,7 +7,7 @@
  * the isolated test herdr. The account service is the fake, on loopback.
  */
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -18,7 +18,7 @@ import { importPublicKey } from "../../../../packages/mux/relay-e2ee.ts";
 import { CompletionTracker } from "../../panes/completion.ts";
 import { shellQuote } from "../access/machine-security.ts";
 import { MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 
 const SSHD = "/usr/sbin/sshd";
 const herdrSocket = process.env["HERDR_SOCKET"] ?? "";
@@ -36,6 +36,9 @@ async function thatPc(root: string, accountService: string, relayPort: number): 
   const home = join(root, "remote");
   const bin = join(home, ".local", "bin");
   mkdirSync(bin, { recursive: true });
+  // a home folder as useradd makes one, the account's own: a plain mkdir under a umask of 002 leaves it group-writable,
+  // which Ovis refuses to trust (remote-host.ts)
+  chmodSync(home, 0o700);
   // its herdr's default session is the isolated test session: the socket's folder, as herdr's config folder there
   mkdirSync(join(home, ".config"), { recursive: true });
   symlinkSync(realpathSync(dirname(herdrSocket)), join(home, ".config", "herdr"));
@@ -89,9 +92,10 @@ async function thatPc(root: string, accountService: string, relayPort: number): 
   void (async () => { for await (const _ of daemon.stderr) { /* drained */ } })().catch(() => {});
   // that PC's Ovis outlives the SSH session it was started in: it is stopped by the pid it registered
   cleanups.push(() => {
-    const registry = join(home, ".config", "herdr-web-ui", "bridges");
-    for (const name of existsSync(registry) ? readdirSync(registry) : []) {
-      try { process.kill((JSON.parse(readFileSync(join(registry, name), "utf8")) as { pid: number }).pid, "SIGTERM"); } catch { /* gone already */ }
+    for (const registry of [join(home, ".ovis", "bridges"), join(home, ".config", "herdr-web-ui", "bridges")]) {
+      for (const name of existsSync(registry) ? readdirSync(registry).filter((entry) => entry.endsWith(".json")) : []) {
+        try { process.kill((JSON.parse(readFileSync(join(registry, name), "utf8")) as { pid: number }).pid, "SIGTERM"); } catch { /* gone already */ }
+      }
     }
   });
   return { target: { destination: `${userInfo().username}@127.0.0.1`, port, identity_file: join(root, "client") }, home, installer };
@@ -140,7 +144,7 @@ test.skipIf(!available)("Ovis is installed on that PC from a local artifact, the
   const first = await settled(() => manager.setup({ ...pc.target, account_add: true }));
   expect([first.phase, first.action_required]).toEqual(["failed", "install_ovis"]);
   expect(asked).toHaveLength(1);
-  expect(existsSync(join(pc.home, ".config", "herdr-web-ui", "bridges"))).toBe(false);
+  expect([existsSync(join(pc.home, ".ovis", "bridges")), existsSync(join(pc.home, ".config", "herdr-web-ui", "bridges"))]).toEqual([false, false]);
 
   // 2. the existing installer, over SSH keys only, from the local artifact: that PC's own Ovis starts and connects
   const install = manager.install(pc.target);

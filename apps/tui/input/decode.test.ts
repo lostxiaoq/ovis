@@ -3,7 +3,7 @@ import { bytes, expectEveryWay, feedReads, normalize, raw } from "../testing/inp
 import type { Mods } from "./decode.ts";
 import type { Framer } from "./framer.ts";
 
-const key = (name: string, mods: Mods = {}, extra: { text?: string; unshifted?: string; action?: "press" | "repeat" | "release" } = {}) =>
+const key = (name: string, mods: Mods = {}, extra: { text?: string | undefined; unshifted?: string | undefined; action?: "press" | "repeat" | "release" | undefined } = {}) =>
   ({ type: "key", key: name, mods, action: extra.action ?? "press", ...(extra.text === undefined ? {} : { text: extra.text }), ...(extra.unshifted === undefined ? {} : { unshifted: extra.unshifted }) });
 /** a key that types `char` (shift already in the text), with the char it is without shift */
 const typed = (name: string, char: string, unshifted: string, mods: Mods = {}, action?: "press" | "repeat" | "release") => key(name, mods, { text: char, unshifted, action });

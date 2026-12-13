@@ -161,7 +161,8 @@ setInterval(() => {}, 1000);
     // the user's native Copy gesture remains available.
     const { targetInfo } = await cdp.send("Target.getTargetInfo");
     await cdp.send("Browser.setPermission", {
-      origin, browserContextId: targetInfo.browserContextId,
+      // the protocol reads a missing browserContextId as the default context; its types do not say so under exactOptionalPropertyTypes
+      origin, browserContextId: targetInfo.browserContextId as string,
       permission: { name: "clipboard-write" }, setting: "denied",
     });
     assert.equal(await page.evaluate(async () => {

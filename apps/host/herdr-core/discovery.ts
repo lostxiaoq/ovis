@@ -11,7 +11,7 @@ import { lstatSync, readlinkSync, realpathSync, statSync, type Stats } from "nod
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { HerdrCoreFacts } from "../../../packages/protocol/machines.ts";
-import { loginPathProbe, loginShell } from "../agents/common/shell-agent.ts";
+import { loginPathProbe, loginShell } from "../platform/login-shell.ts";
 import { userHome } from "../../../packages/protocol/user-home.ts";
 import { coreSocket, plainSession } from "../../../packages/hc/core-socket.ts";
 import { harmlessGroups } from "../platform/harmless-groups.ts";
@@ -413,7 +413,7 @@ export async function hcVersion(bin: string, env: Env, timeoutMs: number): Promi
   return match ? match[1]! : null;
 }
 
-/** the login shell's PATH through the probe Agents uses too (apps/host/agents/common/shell-agent.ts): marked, bounded, its group killed */
+/** the login shell's PATH through the probe Agents uses too (apps/host/platform/login-shell.ts): marked, bounded, its group killed */
 async function loginShellPath(env: Env, platform: NodeJS.Platform): Promise<string | null> {
   if (platform === "win32") return null;
   const shell = loginShell(env);
@@ -492,6 +492,15 @@ export async function rediscoverHc(options: Omit<FindHcOptions, "loginShellPath"
   return discoverHc(options);
 }
 
+let running: { newer_waiting?: true; login_env_missing?: true } = {};
+/** What the server running herdr-core found of its running core this run (runtime.ts), told with herdrCoreFacts. */
+export function runningCoreFacts(): { newer_waiting?: true; login_env_missing?: true } {
+  return running;
+}
+export function setRunningCoreFacts(found: { newer_waiting?: true; login_env_missing?: true }): void {
+  running = found;
+}
+
 /**
  * What this PC has of herdr-core, for Settings: never waits. Undefined until the first look for hc
  * has ended; a look older than FIND_TTL_MS starts another, and this answer stays meanwhile.
@@ -501,5 +510,5 @@ export function herdrCoreFacts(): HerdrCoreFacts | undefined {
   if (found === null) return undefined;
   const socket = coreSocket();
   // hc takes only a plain folder name for a session; anything else is not told, so no path can be
-  return { version: found.hc?.version ?? null, session: plainSession(socket.session), running: socket.running, ...(found.hc?.insteadOf ? { bundled_unused: true } : {}) };
+  return { version: found.hc?.version ?? null, session: plainSession(socket.session), running: socket.running, ...(found.hc?.insteadOf ? { bundled_unused: true } : {}), ...running };
 }

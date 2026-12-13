@@ -18,7 +18,7 @@ export interface RowMenuItem {
   title?: string;
   icon: LucideIcon;
   glyph?: ReactNode;
-  divider?: boolean;
+  divider?: boolean | undefined;
   danger?: boolean;
   current?: boolean;
   checked?: boolean;
@@ -32,12 +32,12 @@ export interface RowMenuItem {
 
 interface Props {
   anchor: HTMLElement;
-  point?: { x: number; y: number };
-  restoreFocusTo?: HTMLElement | null;
+  point?: { x: number; y: number } | undefined;
+  restoreFocusTo?: HTMLElement | null | undefined;
   title: string;
-  subtitle?: string;
-  alert?: string;
-  detail?: string;
+  subtitle?: string | undefined;
+  alert?: string | undefined;
+  detail?: string | undefined;
   header?: ReactNode;
   items: RowMenuItem[];
   align?: "start" | "end";

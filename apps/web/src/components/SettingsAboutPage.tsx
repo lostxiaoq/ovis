@@ -5,6 +5,7 @@ import { useT } from "../lib/i18n.ts";
 import { awaitRestart, restartState, subscribeRestart } from "../lib/runtimeSwitch.ts";
 import { paneLifetimes } from "../lib/paneLifetime.ts";
 import { TerminalCommandRow } from "./TerminalCommandRow.tsx";
+import { SharedSessionRow } from "./SharedSessionRow.tsx";
 import { SettingsBare, SettingsGroup, SettingsQuery, SettingsRow, Toggle } from "./SettingsControls.tsx";
 import { useSettings } from "../lib/settings.ts";
 import type { UpdatesModel } from "../lib/updates.ts";
@@ -13,7 +14,7 @@ import { switchRuntime, fetchBridgeHealth } from "../lib/api.ts";
 import type { PluginActions } from "../../../../packages/protocol/protocol.ts";
 import { useMachineApi } from "../lib/machineContext.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { RuntimeMove } from "./RuntimeMove.tsx";
+import { useRuntimeMove } from "./RuntimeMove.tsx";
 import { HerdrUpdateControls, PreviewAppUpdate, UpdateControls } from "./UpdateControls.tsx";
 import { TelemetryControls } from "./TelemetryControls.tsx";
 import { DeviceTimingRow } from "./DeviceTimingRow.tsx";
@@ -54,10 +55,12 @@ function PluginsGroup() {
  * the PC's terminal runtime (herdr TUI or the Herdr app's core) and its move: Settings → PCs. `restoreScreen`: this PC's
  * own core takes hc's restore_screen (packages/protocol/machines.ts HerdrIdentity), offered as a switch under it
  */
-export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts, bootId, onServerRestarted, onOpenPane, restoreScreen = false }: { title?: string; version: string | null; runtime: "herdr" | "herdr-core" | null; core: HerdrCoreFacts | null; facts: HerdrRuntimeFacts | null; bootId: string | null; onServerRestarted?: () => void; onOpenPane: (machineId: string, paneId: string) => void; restoreScreen?: boolean }) {
+export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts, bootId, onServerRestarted, onOpenPane, restoreScreen = false }: { title?: string; version: string | null; runtime: "herdr" | "herdr-core" | null; core: HerdrCoreFacts | null; facts: HerdrRuntimeFacts | null; bootId: string | null; onServerRestarted?: (() => void) | undefined; onOpenPane: (machineId: string, paneId: string) => void; restoreScreen?: boolean }) {
   const t = useT();
   const { settings, update } = useSettings();
-  const [confirming, setConfirming] = useState(false);
+  // the runtime the switch confirm asks about: the row's target, or herdr-core from the move's plan, whose page facts
+  // can still predate a herdr-core the move just installed
+  const [confirming, setConfirming] = useState<RuntimeName | null>(null);
   const restarting = useSyncExternalStore(subscribeRestart, restartState);
   const [bridgeFacts, setBridgeFacts] = useState<HerdrRuntimeFacts | null>(null);
   useEffect(() => {
@@ -71,15 +74,14 @@ export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts
   const facts = bridgeFacts ?? healthFacts;
   const served = facts?.serving ?? runtime;
   const known = served === runtime ? version : null;
-  const [moveOffered, setMoveOffered] = useState(false);
-  const move = <RuntimeMove key="move" bootId={bootId} hidden={restarting !== null} onOffered={setMoveOffered} onServerRestarted={onServerRestarted} onOpenPane={onOpenPane} />;
+  const move = useRuntimeMove({ bootId, onServerRestarted, onOpenPane, onSwitchOnly: () => setConfirming("herdr-core") });
   if (restarting !== null) {
     return (
       <SettingsGroup title={title ?? t("Terminal runtime")} section="runtime">
         <p className="settings-item settings-hint" role="status">{restarting.phase === "not-confirmed" ? t("Ovis is responding, but the restart could not be confirmed. Reload this page to check which runtime is in use.")
           : restarting.phase === "unreachable" ? t("Ovis is not responding. Reload this page in a moment; if it stays away, start Ovis again on this PC.")
-          : restarting.to === "herdr-core" ? t("Restarting Ovis on the Herdr app…") : t("Restarting Ovis on herdr TUI…")}</p>
-        {move}
+          : restarting.to === "herdr-core" ? t("Restarting Ovis on herdr-core…") : t("Restarting Ovis on herdr TUI…")}</p>
+        {move.dialog}
       </SettingsGroup>
     );
   }
@@ -87,39 +89,60 @@ export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts
   const onCore = served === "herdr-core";
   const target = facts?.switch_to ?? null;
   const hint = facts?.fallback === "no_herdr_core" ? t("The Herdr app was chosen here, but no herdr-core answered, so herdr TUI is shown.")
-    : facts?.locked === "desktop" ? t("The Ovis desktop app always shows its own Herdr app's terminals. To show herdr TUI's terminals, run Ovis as a herdr plugin instead.")
+    : facts?.fallback === "herdr_core_failed" ? t("Ovis could not start herdr-core, so herdr TUI is shown for this run. Ovis's log says why.")
+    : facts?.locked === "desktop" ? (facts.tui.running ? t("herdr TUI's terminals keep running on this PC. To see them, open Ovis in your browser (the herdr plugin).")
+      : facts.tui.installed ? t("herdr TUI is installed on this PC but not running. To see its terminals, start herdr and run Ovis as a herdr plugin.")
+      : t("The Ovis desktop app always shows its own Herdr app's terminals. To show herdr TUI's terminals, run Ovis as a herdr plugin instead."))
     : facts?.locked === "env" ? t("OVIS_RUNTIME in Ovis's environment decides which terminals this PC shows; change it there to switch.")
     // where the OS does not serve herdr-core, setting OVIS_RUNTIME=herdr-core would stop Ovis: no how-to
-    : target !== null || onCore || !core?.version || facts?.locked === "platform" || moveOffered ? null
+    : target !== null || onCore || !core?.version || facts?.locked === "platform" || move.offered ? null
     : <span>{t("The Herdr app's core (hc {version}) is on this PC too. Ovis can show its terminals instead of herdr's.", { version: core.version })} <ExternalLink kind="link" className="settings-link" href={RUNTIME_HELP}>{t("How to switch")}</ExternalLink></span>;
-  const toCore = target === "herdr-core";
+  const toCore = confirming === "herdr-core";
   const coreInstalled = core?.version != null;
   const tuiInstalled = facts?.tui.installed ?? !onCore;
   // herdr's own runtime is its TUI, as Settings → Runtime names it
   const name = (runtime: RuntimeName) => runtime === "herdr" ? "herdr TUI" : runtime;
   const versionOf = (runtime: RuntimeName) => (runtime === served ? known ?? (onCore ? core?.version ?? null : null) : runtime === "herdr-core" ? core?.version ?? null : null);
   const installed = (runtime: RuntimeName) => runtime === served || (runtime === "herdr-core" ? coreInstalled : tuiInstalled);
-  // one row per runtime, herdr-core (the default) first: the one in use says so, the other offers the switch where it can
+  // the runtime the server would pick by itself on this PC; an older server does not say, and no row is the default
+  const defaultRuntime = facts?.default_runtime ?? null;
+  // one row per runtime, herdr-core first: the one in use says so, the other offers the switch where it can;
+  // while herdr is served and the move (or the install before it) is offered, herdr-core's row offers the move instead,
+  // whose plan still offers the plain switch
+  // until the move's answer comes, a forward step to herdr-core waits on it: it may be the move, never the plain switch
+  const moves = !onCore && move.action !== null && (!move.pending || target === "herdr-core");
+  // the desktop app on herdr-core: herdr TUI's row brings its work in, once the server says it is an import
+  const imports = onCore && move.importing && move.action !== null;
   return (
     <SettingsGroup title={title ?? t("Terminal runtime")} section="runtime">
       {(["herdr-core", "herdr"] as const).map((runtime) => {
-        const said = [runtime === "herdr-core" ? t("Default") : null, runtime === served ? t("In use") : null, installed(runtime) ? versionOf(runtime) : null].filter(Boolean).join(" · ");
+        const isDefault = runtime === defaultRuntime;
+        const rest = [runtime === served ? t("In use") : null, installed(runtime) ? versionOf(runtime) : null].filter(Boolean).join(" · ");
+        const said = isDefault || rest !== "";
+        const fact = <span className="settings-fact">{isDefault && <span data-default-runtime={runtime}>{t("Default")}</span>}{isDefault && rest !== "" && " · "}{rest}</span>;
         return (
           <SettingsRow key={runtime} label={name(runtime)} icon={runtime === "herdr-core" ? Box : SquareTerminal}
             description={runtime === "herdr-core" ? t("The Herdr app's core: terminals run with no herdr window open.") : t("herdr's own terminal app: Ovis shows the terminals it runs.")}
-            condition={runtime === "herdr" && !onCore && facts?.tui.running === false ? <span className="settings-hint">{t("herdr's TUI server is not running.")}</span> : undefined}>
-            {runtime === target
-              ? <>{said && <span className="settings-fact">{said}</span>}<button type="button" className="btn" onClick={() => setConfirming(true)}>{t("Use this")}</button></>
-              : <span className="settings-fact">{said}</span>}
+            condition={runtime === "herdr-core" && moves ? move.condition
+              : runtime === "herdr" && imports ? move.condition
+              : runtime === "herdr" && !onCore && facts?.tui.running === false ? <span className="settings-hint">{t("herdr's TUI server is not running.")}</span> : undefined}>
+            {(runtime === "herdr-core" && moves) || (runtime === "herdr" && imports)
+              ? <>{said && fact}{move.action}</>
+              : runtime === target
+              ? <>{said && fact}<button type="button" className="btn" onClick={() => setConfirming(target)}>{t("Use this")}</button></>
+              : fact}
           </SettingsRow>
         );
       })}
       {onCore && restoreScreen && <SettingsRow label={t("Keep the last screen")} icon={History} description={t("When a crash stops the terminals, each comes back as a shell under what it showed. The Herdr app's setting too.")} reset={["restoreLostScreen"]}>
         <Toggle label={t("Keep the last screen")} checked={settings.restoreLostScreen} onChange={(restoreLostScreen) => update({ restoreLostScreen })} />
       </SettingsRow>}
+      {onCore && facts?.locked === "desktop" && <SharedSessionRow />}
+      {onCore && core?.newer_waiting === true && <p className="settings-item settings-hint" data-newer-hc>{t("A newer terminal engine is installed; it will be used the next time the engine starts.")}</p>}
+      {onCore && core?.login_env_missing === true && <p className="settings-item settings-hint" data-login-env>{t("Terminals pick up your login environment the next time the engine starts.")}</p>}
       {hint && <p className="settings-item settings-hint">{hint}</p>}
-      {move}
-      {confirming && target !== null && (
+      {move.dialog}
+      {confirming !== null && (
         <ConfirmDialog
           title={toCore ? t("Show the Herdr app's terminals?") : t("Show herdr TUI's terminals?")}
           body={toCore
@@ -128,16 +151,16 @@ export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts
           confirmLabel={t("Switch and restart")}
           onConfirm={async () => {
             const from = await fetchBridgeHealth().then((health) => health.web_ui?.boot_id ?? bootId, () => bootId);
-            await switchRuntime(target);
+            await switchRuntime(confirming);
             paneLifetimes.runtimeSwitched(LOCAL_MACHINE);
-            setConfirming(false);
-            awaitRestart(target, {
+            setConfirming(null);
+            awaitRestart(confirming, {
               from,
               boot: () => fetchBridgeHealth().then((health) => ({ id: health.web_ui?.boot_id ?? null, accepted: health.accepted === true })),
               onBack: () => { paneLifetimes.runtimeSwitched(LOCAL_MACHINE); onServerRestarted?.(); },
             });
           }}
-          onClose={() => setConfirming(false)}
+          onClose={() => setConfirming(null)}
         />
       )}
     </SettingsGroup>

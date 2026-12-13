@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import type { GhosttyModule } from "../../../../../packages/ghostty-wasm/module.ts";
 import { openPage, type Page } from "../page.fixture.ts";
 import { GhosttyTerminal, TERMINAL_FAILED_EVENT, type TerminalFailure } from "./terminal.ts";
@@ -6,7 +6,7 @@ import { enginePoolStats } from "./vt.ts";
 
 interface Inside {
   vt: { lease: { module: GhosttyModule }; engine: { x: Record<string, unknown> } } | null;
-  restarts: number;
+  restarts: { charged: number };
 }
 const inside = (term: GhosttyTerminal) => term as unknown as Inside;
 const moduleOf = (term: GhosttyTerminal): GhosttyModule | null => inside(term).vt?.lease.module ?? null;
@@ -148,8 +148,8 @@ test("a trap restarts the terminals of its instance only, they draw again, and t
   // a terminal opened after it never joins the culprit's instance, even where that instance would have room
   await openTerminals(1);
   expect(moduleOf(terms.at(-1)!)).not.toBe(culpritModule);
-  for (const term of group.slice(1)) expect(inside(term).restarts).toBe(0);
-  expect(inside(culprit).restarts).toBe(1);
+  for (const term of group.slice(1)) expect(inside(term).restarts.charged).toBe(0);
+  expect(inside(culprit).restarts.charged).toBe(1);
 });
 
 test("a trap while a terminal is freed marks its instance lost: the others restart and no new terminal sits there", async () => {
@@ -180,7 +180,7 @@ test("a terminal whose engine traps while it is made is the culprit: charged, an
   terms.push(term);
   term.open(host);
   await Promise.all([made, ...neighbours]);
-  expect(inside(term).restarts).toBe(1);
+  expect(inside(term).restarts.charged).toBe(1);
   expect(terms.slice(0, 2).some((each) => moduleOf(each) === moduleOf(term))).toBe(false);
   await drawsAgain(term, "made at last");
 });
@@ -199,8 +199,8 @@ test("a trap in a terminal's own mode read is that terminal's: it starts again a
   // a write ends by asking whether a synchronized update holds the screen: that read traps
   culprit.write("output\r\n");
   await Promise.all(restarted);
-  expect(inside(culprit).restarts).toBe(1);
-  expect(inside(neighbour).restarts).toBe(0);
+  expect(inside(culprit).restarts.charged).toBe(1);
+  expect(inside(neighbour).restarts.charged).toBe(0);
   expect(moduleOf(culprit)).not.toBe(moduleOf(neighbour));
   await drawsAgain(culprit, "culprit draws again");
 });
@@ -216,8 +216,8 @@ test("a neighbour that meets the refusal before the loss is told stays a neighbo
   expect(() => (inside(culprit).vt as unknown as { syncOutput(): boolean }).syncOutput()).toThrow();
   neighbour.resizeSent();
   await Promise.all(restarted);
-  expect(inside(culprit).restarts).toBe(1);
-  expect(inside(neighbour).restarts).toBe(0);
+  expect(inside(culprit).restarts.charged).toBe(1);
+  expect(inside(neighbour).restarts.charged).toBe(0);
   expect(moduleOf(culprit)).not.toBe(moduleOf(neighbour));
 });
 
@@ -245,8 +245,8 @@ test("a trap in a read an input event makes is that terminal's: it starts again 
   }
   await Promise.all(restarted);
   expect(read).toBe(1);
-  expect(inside(culprit).restarts).toBe(1);
-  expect(inside(neighbour).restarts).toBe(0);
+  expect(inside(culprit).restarts.charged).toBe(1);
+  expect(inside(neighbour).restarts.charged).toBe(0);
   expect(moduleOf(culprit)).not.toBe(moduleOf(neighbour));
 });
 
@@ -271,4 +271,32 @@ test("a culprit that traps again takes no other terminal down, and one that give
   expect(inside(culprit).vt).toBeNull();
   expect(enginePoolStats().filter((each) => each.alone)).toHaveLength(aloneBefore - 1);
   expect(enginePoolStats().some((each) => each.lost)).toBe(false);
+});
+
+test("a terminal that gave up names no text layer, as it draws none", async () => {
+  await openTerminals(1);
+  const culprit = terms[0]!;
+  const host = hostOf(culprit);
+  expect(host.getAttribute("data-renderer-kind")).toBe("dom");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const again = nextFailure(host, (detail) => detail.restarting);
+    trapByWrite(culprit);
+    await again;
+  }
+  const givenUp = nextFailure(host, (detail) => !detail.restarting);
+  trapByWrite(culprit);
+  await givenUp;
+  expect(host.hasAttribute("data-renderer-kind")).toBe(false);
+});
+
+test("a terminal disposed while it waits to start over leaves no timer behind", async () => {
+  await openTerminals(1);
+  const term = terms[0]!;
+  jest.useFakeTimers();
+  try {
+    term.failForTest();
+    expect(jest.getTimerCount()).toBe(1);
+    term.dispose();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally { jest.useRealTimers(); }
 });

@@ -1,6 +1,7 @@
 import type { ConversationSearchResponse } from "../../../packages/protocol/conversation-search.ts";
 import { searchTurns } from "../../../packages/protocol/conversation-search.ts";
-import { ConversationUnavailable, HistoryChanged, MAX_PAGE_PROMPTS, type ConversationPage, type RecognizedConversation } from "./conversation.ts";
+import { ConversationUnavailable, HistoryChanged, type ConversationPage, type RecognizedConversation } from "./conversation.ts";
+import { MAX_PAGE_PROMPTS } from "./transcript-pages.ts";
 
 /**
  * What one search answer may read before it says where to go on: a 1000-prompt Claude session of
@@ -12,7 +13,7 @@ export const SEARCH_MS = 1000;
 export const SEARCH_MATCHES = 50;
 
 export async function searchConversationPages(read: (page: ConversationPage) => Promise<RecognizedConversation>, pattern: RegExp,
-  { before, historyId }: { before?: string; historyId?: string }, now: () => number = () => performance.now()): Promise<ConversationSearchResponse> {
+  { before, historyId }: { before?: string | undefined; historyId?: string | undefined }, now: () => number = () => performance.now()): Promise<ConversationSearchResponse> {
   const started = now();
   const matches: ConversationSearchResponse["matches"] = [];
   let cursor = before;

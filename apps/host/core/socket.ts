@@ -11,7 +11,7 @@ import { type AttachmentView, validGeometry } from "./terminals.ts";
 import type { TelemetryIngress, TelemetrySurface } from "../../../packages/protocol/telemetry.ts";
 import { knownMachineActions } from "../../../packages/protocol/machines.ts";
 
-const SERVER_FEATURES: ServerFeature[] = ["submit", "pending-input", "pending-hold", "secret-input", "input-ready", "take-over", "watch", "conversation-watch", "ping", "terminal-insert", "agent-only", "input-receipt", "conversation-search", "conversation-watch-detached", "prompt-watch", "secret-prompts-2", "secret-prompts-3"];
+const SERVER_FEATURES: ServerFeature[] = ["submit", "pending-input", "pending-hold", "secret-input", "input-ready", "take-over", "watch", "conversation-watch", "ping", "terminal-insert", "agent-only", "session-target", "pending-target", "input-receipt", "keys-receipt", "conversation-search", "conversation-watch-detached", "prompt-watch", "secret-prompts-2", "secret-prompts-3", "input-ledger"];
 
 type Frame<K extends ClientMessage["type"]> = Extract<ClientMessage, { type: K }>;
 
@@ -45,9 +45,11 @@ function watchablePane(paneId: unknown): paneId is string {
   return typeof paneId === "string" && paneId.length <= 256 && paneId.trim() !== "" && !paneId.trim().startsWith("-") && !/[\u0000-\u001f\u007f]/.test(paneId);
 }
 
-export function createSocket({ clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, accountEnabled = accountOpensAll(process.env[OVIS_ACCOUNT_OPENS_ALL]), rosterNotify = () => process.env["OVIS_MACHINE_EVENTS_NOTIFY"] !== "0" }: {
-  chatLeft?: () => void;
-  herdrFailure?: HerdrFailureView;
+export function createSocket({ typingLease = () => false, clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, accountEnabled = accountOpensAll(process.env[OVIS_ACCOUNT_OPENS_ALL]), rosterNotify = () => process.env["OVIS_MACHINE_EVENTS_NOTIFY"] !== "0" }: {
+  chatLeft?: (() => void) | undefined;
+  /** whether this server grants typing leases (`typing-lease`): only while it is the one Ovis on its runtime (lease-frames.ts) */
+  typingLease?: () => boolean;
+  herdrFailure?: HerdrFailureView | undefined;
   clients: Set<Client>;
   present: Set<Client>;
   stopped: () => boolean;
@@ -70,7 +72,7 @@ export function createSocket({ clients, present, stopped, admit, setRole, watcha
   herdrLifetime: () => string | undefined;
   /** a snapshot as a browser is told it: without the token values the sidebar rows hide (apps/host/herdr-host/herdr-sidebar.ts) */
   browserSnapshot: (snapshot: SessionSnapshot) => SessionSnapshot;
-  countVisit: (snapshot?: Promise<SessionSnapshot>, visit?: { surface?: TelemetrySurface; ingress?: TelemetryIngress }) => void;
+  countVisit: (snapshot?: Promise<SessionSnapshot>, visit?: { surface?: TelemetrySurface | undefined; ingress?: TelemetryIngress | undefined }) => void;
   drainOutput: (client: Client) => void;
   frames: Omit<FrameHandlers, ConnectionFrame>;
   accountEnabled?: boolean | undefined;
@@ -144,6 +146,7 @@ export function createSocket({ clients, present, stopped, admit, setRole, watcha
     const features: ServerFeature[] = SERVER_FEATURES.filter((feature) => feature !== "watch" || watchable());
     if (terminalHistory()) features.push("terminal-history");
     if (terminalModes()) features.push("terminal-modes");
+    if (typingLease()) features.push("typing-lease");
     if (client.data.machineEvents) {
       features.push("machine-events");
       if (rosterNotify()) features.push("machine-events-notify");
@@ -187,46 +190,55 @@ export function createSocket({ clients, present, stopped, admit, setRole, watcha
     },
 
     async message(client, raw) {
-      if (stopped() || connectionOf(client).closing) return;
-      const presence = presenceOf(raw);
-      if (presence === true) {
-        present.add(client);
-        if (!client.data.relay) countVisit(undefined, { surface: client.data.surface, ingress: client.data.ingress });
-      } else if (presence === false) present.delete(client);
-      if (client.data.relay) { client.data.relay.message(raw); return; }
-      if (presence !== null) return;
-      let message: ClientMessage;
+      // Bun ends the process on a rejected websocket handler: a frame that fails past the frame handlers' own catch
+      // ends its socket alone
       try {
-        message = JSON.parse(String(raw)) as ClientMessage;
-      } catch {
-        send(client, { type: "error", code: "invalid_json", message: "message must be JSON" });
-        return;
-      }
-      // an older app's acknowledgement of a notice: this PC keeps no notices, so it decides and records nothing
-      if (message.type === "notice-seen") return;
-      if (message.type === "notice-answer") {
-        // An older app may acknowledge a retired notification. Only Not me needs a final named receipt.
-        if (typeof message.id !== "string" || message.answer !== "not_me" || !Array.isArray(message.blocks) || message.blocks.length > 2) return;
-        send(client, { type: "notice-answer-result", id: message.id, receipts: message.blocks.map(refuseBlock) });
-        return;
-      }
-      try {
-        const frame = typeof message.type === "string" && Object.hasOwn(handlers, message.type)
-          ? handlers[message.type as keyof FrameHandlers] as (client: Client, message: ClientMessage) => void | Promise<void> : undefined;
-        await frame?.(client, message);
-        if (message.type === "conversation-watch" && !message.detached) {
-          const attached = client.data.attached.get(message.pane_id);
-          if (attached) attached.visibleCards = message.enabled && message.visible_cards === true;
+        if (stopped() || connectionOf(client).closing) return;
+        const presence = presenceOf(raw);
+        if (presence === true) {
+          present.add(client);
+          if (!client.data.relay) countVisit(undefined, { surface: client.data.surface, ingress: client.data.ingress });
+        } else if (presence === false) present.delete(client);
+        if (client.data.relay) { client.data.relay.message(raw); return; }
+        if (presence !== null) return;
+        let message: ClientMessage;
+        try {
+          message = JSON.parse(String(raw)) as ClientMessage;
+        } catch {
+          send(client, { type: "error", code: "invalid_json", message: "message must be JSON" });
+          return;
         }
-        if (message.type === "detach" || (message.type === "role" && message.mode === "observe")
-          || ((message.type === "conversation-watch" || message.type === "prompt-watch") && !message.enabled)) chatLeft?.();
+        // JSON that is no object (null, a list, a number) is a frame of no known type: nothing to do
+        if (typeof message !== "object" || message === null || Array.isArray(message)) return;
+        // an older app's acknowledgement of a notice: this PC keeps no notices, so it decides and records nothing
+        if (message.type === "notice-seen") return;
+        if (message.type === "notice-answer") {
+          // An older app may acknowledge a retired notification. Only Not me needs a final named receipt.
+          if (typeof message.id !== "string" || message.answer !== "not_me" || !Array.isArray(message.blocks) || message.blocks.length > 2) return;
+          send(client, { type: "notice-answer-result", id: message.id, receipts: message.blocks.map(refuseBlock) });
+          return;
+        }
+        try {
+          const frame = typeof message.type === "string" && Object.hasOwn(handlers, message.type)
+            ? handlers[message.type as keyof FrameHandlers] as (client: Client, message: ClientMessage) => void | Promise<void> : undefined;
+          await frame?.(client, message);
+          if (message.type === "conversation-watch" && !message.detached) {
+            const attached = client.data.attached.get(message.pane_id);
+            if (attached) attached.visibleCards = message.enabled && message.visible_cards === true;
+          }
+          if (message.type === "detach" || (message.type === "role" && message.mode === "observe")
+            || ((message.type === "conversation-watch" || message.type === "prompt-watch") && !message.enabled)) chatLeft?.();
+        } catch (error) {
+          const code = error instanceof HerdrError ? error.code : "command_failed";
+          // an attach that could not start names its pane: the panes of a PC share this connection, and one
+          // without a pane would end every terminal on it
+          const failed = code === "attach_failed" && message.type === "attach" ? { pane_id: message.pane_id } : {};
+          const fault = faultOf(error, code, herdrFailure);
+          send(client, { type: "error", code: fault.code, message: fault.message, ...failed });
+        }
       } catch (error) {
-        const code = error instanceof HerdrError ? error.code : "command_failed";
-        // an attach that could not start names its pane: the panes of a PC share this connection, and one
-        // without a pane would end every terminal on it
-        const failed = code === "attach_failed" && message.type === "attach" ? { pane_id: message.pane_id } : {};
-        const fault = faultOf(error, code, herdrFailure);
-        send(client, { type: "error", code: fault.code, message: fault.message, ...failed });
+        console.error("A WebSocket frame failed outside its handler:", error);
+        client.close(1011, "frame failed");
       }
     },
 

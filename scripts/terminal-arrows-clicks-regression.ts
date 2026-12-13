@@ -7,6 +7,7 @@ import { herdrRpc, paneRead, paneSendKeys, paneSendText } from "../apps/host/her
 import { waitUntil } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow } from "./shown-rows.ts";
+import { runClientDir } from "./built-client.ts";
 
 const probe = resolve("scripts/fixtures/modifier-probe.py");
 
@@ -75,7 +76,7 @@ await withLiveBrowser({
   server: (root) => ({ stateDir: join(root, "state-attached") }),
 }, async ({ root, origin: attachedOrigin, createWorkspace, openPage, shot }) => {
   // a PC without Node for the PTY sidecar: the pane is mirrored, and xterm never learns a mouse mode
-  const mirrored = createServer({ port: 0, hostname: "127.0.0.1", stateDir: join(root, "state-mirrored"), token: "", sidecar: false });
+  const mirrored = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", stateDir: join(root, "state-mirrored"), token: "", sidecar: false });
   const mirroredOrigin = `http://127.0.0.1:${mirrored.port}`;
   try {
     const withPane = async (

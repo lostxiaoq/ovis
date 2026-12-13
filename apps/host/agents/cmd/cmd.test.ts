@@ -3,11 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { AgentInfo } from "../../../../packages/protocol/herdr-api.generated.ts";
+import type { AgentInfo } from "../../../../packages/protocol/runtime-api.ts";
 import { isCmdProcess } from "../../../../packages/hc/agent-identity.ts";
 import { cmdContextWindow, cmdSlug, cmdTranscriptInStore, unwrittenSession } from "./cmd.ts";
-import { transcriptPage } from "../../panes/conversation.ts";
-import { answerKeys, OpenCodePromptState, parseFallbackPrompt, parseInteractivePrompt, readHeldApprovals, waitingCard } from "../../panes/prompt.ts";
+import { transcriptPage } from "../../panes/transcript-pages.ts";
+import { OpenCodePromptState } from "../opencode/opencode-prompt.ts";
+import { parseFallbackPrompt } from "../../dialogs/fallback.ts";
+import { readHeldApprovals } from "../../panes/command-sends.ts";
+import { answerKeys } from "../../panes/prompt-answer-keys.ts";
+import { parseInteractivePrompt, waitingCard } from "../../panes/prompt-read.ts";
 import { ApprovalHub } from "../../approvals/hub.ts";
 import * as live from "../../dialogs/live.ts";
 import * as herdr from "../../herdr/client.ts";

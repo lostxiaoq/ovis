@@ -5,10 +5,11 @@
  */
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 import type { PanePlan } from "../../../packages/protocol/plans.ts";
-import { type ClaudeSubagentStatus, within } from "../agents/claude/claude-subagents.ts";
+import type { ClaudeSubagentStatus } from "../agents/claude/claude-subagent-status.ts";
+import { within } from "../agents/claude/claude-subagents.ts";
 import { sessionSnapshot } from "../herdr/client.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
-import type { OmoStatus } from "../agents/omo/omo-status.ts";
+import type { OmoStatus } from "../agents/common/line-status.ts";
 import type { SessionPlans } from "../panes/session-plan.ts";
 
 export type PlanTrackers = { omo: Pick<OmoStatus, "apply">; claudeAgents: Pick<ClaudeSubagentStatus, "ensure">; plans: Pick<SessionPlans, "known" | "ensure" | "planOf"> };
@@ -20,7 +21,7 @@ export async function handlePlanRequest(request: Request, url: URL, pathname: st
     const paneId = url.searchParams.get("pane_id");
     if (!paneId) return badRequest("missing_pane_id", "pane_id query parameter is required");
     // Herdr may name an OmO pane `claude`: use its resolved identity before looking up a plan.
-    const seen: { pane?: HerdrPane } = {};
+    const seen: { pane?: HerdrPane | undefined } = {};
     await within(1000, (async () => {
       const pane = seen.pane = omo.apply(await sessionSnapshot()).panes.find((candidate) => candidate.pane_id === paneId);
       if (pane === undefined || plans.known(pane)) return;

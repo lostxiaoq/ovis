@@ -12,6 +12,23 @@ on:
       - 'package.json'
       - 'bun.lock'
       - 'bunfig.toml'
+      - 'patches/**'
+      - 'apps/mobile/patches/**'
+      # app.asar's budget, and what the asar is built from outside apps/desktop: the main process bundles these (a new
+      # import from elsewhere fails scripts/size-budgets.test.ts until it is listed here) and renderer/ carries the logo
+      - 'scripts/size-budgets.json'
+      - 'scripts/size-budgets.ts'
+      - 'packages/protocol/**'
+      - 'packages/hc/app-hc.ts'
+      - 'packages/hc/app-session.ts'
+      - 'packages/hc/config-file.ts'
+      - 'packages/hc/core-socket.ts'
+      - 'packages/hc/test-session.ts'
+      - 'apps/host/platform/entries.ts'
+      - 'apps/host/platform/legacy-env.ts'
+      - 'apps/host/platform/native-binary.ts'
+      - 'apps/host/services/desktop-activity.ts'
+      - 'apps/mobile/web/ovis-logo.png'
       - '.github/workflows/desktop-check.yml'
 permissions:
   contents: read
@@ -44,7 +61,7 @@ jobs:
         with:
           bun-version: 1.4.4
           no-cache: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false
@@ -66,6 +83,19 @@ jobs:
           OVIS_UPDATE_FEED: ''
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: bun run dist
+      # this platform's app.asar, and only when it is the one archive the build left: a second one would go unmeasured
+      - name: Hold app.asar to its budget
+        env:
+          UNPACKED: ${{ matrix.target == 'win32-x64' && 'win-unpacked' || 'linux-unpacked' }}
+        run: |
+          shopt -s nullglob
+          found=(apps/desktop/dist/*-unpacked/resources/app.asar)
+          expected="apps/desktop/dist/$UNPACKED/resources/app.asar"
+          if [ "${#found[@]}" -ne 1 ] || [ "${found[0]}" != "$expected" ] || [ -L "$expected" ] || [ ! -f "$expected" ]; then
+            echo "::error::the build must leave exactly one app.asar, a regular file at $expected; it left: ${found[*]:-none}" >&2
+            exit 1
+          fi
+          bun scripts/size-budgets.ts asar "$expected"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ovis-desktop-check-${{ matrix.target }}

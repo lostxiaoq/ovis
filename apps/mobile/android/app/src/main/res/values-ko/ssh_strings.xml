@@ -64,6 +64,10 @@
     <string name="ssh_fail_no_ovis">%1$s의 이 계정에는 Ovis가 설치되어 있지 않습니다. 그 기기의 터미널에서 설치하세요:\n\n%2$s</string>
     <string name="ssh_fail_bridge_only">%1$s의 이 계정에는 Ovis 자체가 설치되어 있지 않습니다. 다른 PC의 Ovis가 띄운 브리지만 있고, 그 브리지는 그 PC에만 응답합니다. 그 기기에 Ovis를 설치하세요:\n\n%2$s</string>
     <string name="ssh_fail_not_started">%1$s에 Ovis가 설치되어 있지만 시작되지 않았습니다. 그쪽에서 시작한 뒤 다시 시도하세요:\n\n%2$s</string>
+    <string name="ssh_fail_registry_unsafe">%1$s을(를) 열지 않았습니다. 그곳의 브리지 등록 %2$s이(가) 링크이거나 다른 사용자가 바꿀 수 있어서, 이 휴대폰은 아무것도 보내지 않았습니다. %2$s의 권한을 고치세요. 본인 소유여야 하고, 그룹이나 다른 사용자가 쓸 수 없어야 하며, 링크가 아니어야 합니다.</string>
+    <string name="ssh_fail_home_unsafe">%1$s을(를) 열지 않았습니다. 그곳의 홈 폴더 %2$s을(를) 다른 계정이 바꿀 수 있어서, 이 휴대폰은 아무것도 보내지 않았습니다. 그 PC에서 아래 명령을 실행한 뒤 다시 시도하세요:\n\n%3$s</string>
+    <string name="ssh_fail_registry_invalid">%1$s을(를) 열지 않았습니다. 그곳의 브리지 등록 %2$s은(는) Ovis가 읽을 수 없는 내용이어서(너무 크거나, 읽을 수 없거나, 세션이 적혀 있지 않음) 이 휴대폰은 아무것도 보내지 않았습니다. 그 PC에서 %2$s을(를) 지운 뒤 다시 시도하세요.</string>
+    <string name="ssh_fail_discovery_incomplete">%1$s을(를) 열지 않았습니다. 그 PC의 답이 중간에 끝나서, 일부만 보고 판단하지 않았습니다. 다시 시도하세요. 계속 그렇다면 답이 휴대폰이 읽기에 너무 길 수 있습니다. 그곳의 브리지 등록 폴더(~/.ovis/bridges)에 이미 끝난 브리지의 등록이 많이 남아 있다면 그것들을 지우면 도움이 됩니다.</string>
     <string name="ssh_fail_not_ovis">그 기기의 Ovis 포트에서 응답이 있지만 Ovis가 아닙니다.</string>
     <string name="ssh_fail_install_unsupported">휴대폰에서 설치는 Linux와 macOS(x64 또는 arm64)에서만 됩니다. 그 기기는 %1$s입니다.</string>
     <string name="ssh_fail_install_missing_tool">그 기기에 설치 프로그램이 쓰는 %1$s이(가) 없습니다. 그쪽에서 설치한 뒤 다시 시도하세요:\n\n%2$s</string>

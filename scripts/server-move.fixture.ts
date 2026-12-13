@@ -2,6 +2,7 @@ import { afterAll } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { testGitEnv } from "./test-git.ts";
 
 const MOVER = join(import.meta.dir, "server-move.ts");
 const roots: string[] = [];
@@ -58,7 +59,7 @@ export function repoOf(files: Record<string, string>): string {
 }
 
 export function git(root: string, ...args: string[]): string {
-  const run = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const run = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, env: testGitEnv(), stdout: "pipe", stderr: "pipe" });
   if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`);
   return run.stdout.toString();
 }

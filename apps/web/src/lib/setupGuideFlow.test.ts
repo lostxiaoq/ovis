@@ -283,7 +283,7 @@ describe("phoneBoxOpensFirst and phoneBoxStays", () => {
 });
 
 describe("phoneBoxMode", () => {
-  const auth = (via: HealthAuth["via"]): HealthAuth => ({ required: false, authenticated: true, via, role: "drive" });
+  const auth = (via: HealthAuth["via"]): HealthAuth => ({ required: false, authenticated: true, ...(via === undefined ? {} : { via }), role: "drive" });
   it("waits until it knows the address and how this browser got in", () => {
     expect(phoneBoxMode(undefined, auth("tailscale"))).toBe("wait");
     expect(phoneBoxMode("http://100.1.2.3:7317", null)).toBe("wait");
@@ -305,7 +305,7 @@ describe("phoneBoxMode", () => {
 });
 
 describe("phoneWay", () => {
-  const auth = (via: HealthAuth["via"], role: HealthAuth["role"] = "drive"): HealthAuth => ({ required: false, authenticated: true, via, role });
+  const auth = (via: HealthAuth["via"], role: HealthAuth["role"] = "drive"): HealthAuth => ({ required: false, authenticated: true, ...(via === undefined ? {} : { via }), role });
   const relay = (blocked: RelayStatus["blocked"] | "loading" | "unsupported") => ({
     unsupported: blocked === "unsupported",
     status: blocked === "loading" || blocked === "unsupported" ? null : { blocked },

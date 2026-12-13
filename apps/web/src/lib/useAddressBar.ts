@@ -34,7 +34,7 @@ function entryNow(): string {
   return sheetHistoryEntryKey() ?? NO_KEY;
 }
 
-export function useAddressBar({ newSessionOpen, selectedPane, selectedPaneId, selectedWorkspace, viewing, selectedMachineId, leaveFile, restoreFile, fileFromPop, forgetLeftFiles, locked, machines, snapshot, linkLanded, view, settingsOpen, settingsPage, settingsLinkPage, settingsLinkSection, wideScreen, sidebarCollapsed, newTab, newFields, autoSelected, pendingFile, selectedMachine, openFile, machinesRef, selectTargetRef, pendingLink, setLinkLanded, linkSince, rosterSeq, setNewSessionOpen, pendingCreate, setHeaderNote, selectionRef }: {
+export function useAddressBar({ newSessionOpen, selectedPane, selectedPaneId, selectedWorkspace, viewing, selectedMachineId, leaveFile, restoreFile, fileFromPop, forgetLeftFiles, locked, machines, snapshot, linkLanded, view, settingsOpen, settingsPage, settingsLinkPage, settingsLinkSection, wideScreen, sidebarCollapsed, newTab, newFields, autoSelected, pendingFile, selectedMachine, openFile, machinesRef, selectTargetRef, pendingLink, setLinkLanded, linkSince, rosterSeq, setNewSessionOpen, pendingCreate, setHeaderNote, selectionRef, onPopSearch }: {
   newSessionOpen: boolean;
   selectedPane: HerdrPane | null;
   selectedPaneId: string | null;
@@ -72,7 +72,10 @@ export function useAddressBar({ newSessionOpen, selectedPane, selectedPaneId, se
   pendingCreate: ReturnType<typeof useNewSessionState>["pendingCreate"];
   setHeaderNote: Dispatch<SetStateAction<LinkNote | "copied" | null>>;
   selectionRef: RefObject<SelectionMark>;
+  onPopSearch?: (search: string) => void;
 }): void {
+  const onPopSearchRef = useRef(onPopSearch);
+  onPopSearchRef.current = onPopSearch;
   // Nothing is written while locked or before the roster is in, so a
   // link survives the access gate and a slow first read.
   const writtenLink = useRef<AppLink | null>(null);
@@ -208,7 +211,9 @@ export function useAddressBar({ newSessionOpen, selectedPane, selectedPaneId, se
       if (settingsEntry(event.state) !== null) return;
       if (rewound) { sayShown(); return; }
       strayOpener.current = null;
-      const link = readLink(pageSearch());
+      const search = pageSearch();
+      onPopSearchRef.current?.(search);
+      const link = readLink(search);
       if (machinesRef.current.length === 0) {
         if (!link.pane && !link.workspace && !link.create) {
           pendingCreate.current = null;

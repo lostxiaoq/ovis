@@ -7,7 +7,7 @@ import type { CompletionTracker } from "../../panes/completion.ts";
 import { createServer } from "../../index.ts";
 import { handleMachineRequest } from "../../routes/machine-api.ts";
 import { MachineManager } from "./machines.ts";
-import type { PushService } from "../notify/push.ts";
+import type { PushService } from "../notify/push-payload.ts";
 
 // GET /api/machines/ssh-candidates on a live server: the owner's window gets the list, an open LAN window and a
 // watching device do not (apps/host/routes/dispatch.ts, apps/host/routes/machine-api.ts)
@@ -44,7 +44,7 @@ it("answers the owner's window with the list, and refuses an open LAN window and
   let read = 0;
   const manager = new MachineManager(state, {} as PushService, {} as CompletionTracker, async () => { throw new Error("local offline"); },
     { sshCandidates: { sshDir: dir, readStatus: async () => { read++; return null; } } });
-  const watching = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/ssh-candidates"), manager, undefined, undefined, true);
+  const watching = await handleMachineRequest(new Request("http://127.0.0.1/api/machines/ssh-candidates"), manager, { readOnly: true });
   expect(watching.status).toBe(403);
   expect(read).toBe(0);
   await manager.stop();

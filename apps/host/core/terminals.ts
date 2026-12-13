@@ -3,6 +3,7 @@ import type { ClientMessage, ServerMessage } from "../../../packages/protocol/pr
 import { RECEIPT_RESUME_ID } from "../../../packages/protocol/receipt-resume.ts";
 import { ConversationMonitor } from "../panes/conversation-monitor.ts";
 import { CoreAttachSession } from "../herdr-core/attach-session.ts";
+import { AttachBatch } from "./attach-batch.ts";
 import { type SightingFacts, sightingFacts } from "../terminal/input-guard.ts";
 import { OUTPUT_HARD_BYTES, OUTPUT_HIGH_BYTES, OUTPUT_LOW_BYTES, OUTPUT_STALL_MS, OutputWindow, ReplayBuffer, wireBytes } from "../terminal/output-window.ts";
 import { OutputZstd } from "../terminal/output-zstd.ts";
@@ -10,6 +11,8 @@ import { offersZstd, TERMINAL_ZSTD_MIN_BYTES } from "../../../packages/protocol/
 import { backlog, broadcastMessage, type Client, connectionOf, send } from "./connections.ts";
 import { ATTACH_HELD_MESSAGE, ATTACH_READ_RACE_RE, ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MS, createSpawnAttachment, type MirrorAttachment, type PaneAttachment, type PtyAttachment } from "./terminal-process.ts";
 import { WindowsControl } from "../terminal/windows-control.ts";
+import { inputLedger, type Read, typingOf } from "../terminal/input-ledger.ts";
+import { typingLeases } from "../terminal/typing-lease.ts";
 
 const DETACHED_CONVERSATION_WATCHES = 32;
 
@@ -40,7 +43,7 @@ export function validGeometry(cols: unknown, rows: unknown): { cols: number; row
 }
 
 export function createTerminalRegistry({ options, clients, stopped, terminalAttach, nativeControl, holdFor, heldRetry, retryFor, relookupFor, holdPending, holdPendingPane, attached, transcriptChanged, inputReady, end }: {
-  nativeControl?: (socket: string) => Promise<string | null>;
+  nativeControl?: ((socket: string) => Promise<string | null>) | undefined;
   options: { codexHome?: string; devinDbPath?: string; opencodeDb?: string; hermesHome?: string; grokHome?: string; museData?: string;
     herdrFailure?: HerdrFailureView };
   clients: Set<Client>;
@@ -113,12 +116,23 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
     if (!followed) conversations.unwatch(paneId);
   }
 
+  /** A client's pause holds the pane: always, but an away client's only when it is the pane's one client. */
+  function holds(client: Client, clients: number): boolean {
+    return client.data.away !== true || clients === 1;
+  }
+
+  /** The latest reconcile of each attachment: one that ends a client runs another inside it, whose verdict is the newer one. */
+  const reconciling = new WeakMap<PaneAttachment, object>();
+
   function reconcileOutput(paneId: string): void {
     const attachment = attachments.get(paneId);
     if (!attachment?.process) return;
+    const pass = {};
+    reconciling.set(attachment, pass);
     let paused = false;
     for (const client of attachment.clients) {
       const window = client.data.output.get(paneId);
+      const screen = attachment.kind === "pty" ? attachment.screens?.get(client) : undefined;
       const buffered = backlog(client);
       if (window) {
         // A PTY host gives up an exited attach's unread output 15 s into a pause (crates/pty-sidecar EXIT_PAUSED_LIMIT):
@@ -127,30 +141,45 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
         const alone = attachment.clients.size === 1 && attachment.process instanceof CoreAttachSession;
         const verdict = window.check(buffered, Date.now(), client.getBufferedAmount() - buffered, alone);
         if (verdict === "stop") end(client, "stalled");
-        else if (verdict === "pause") paused = true;
+        else if (screen) screen.flow(verdict === "pause");
+        // a relay device whose session waits for a resume never holds the pane back for another client
+        else if (verdict === "pause" && holds(client, attachment.clients.size)) paused = true;
         continue;
       }
       const blocked = buffered >= OUTPUT_HIGH_BYTES;
       if (!blocked) {
         attachment.stalled.delete(client);
+        screen?.flow(false);
         continue;
       }
       const since = attachment.stalled.get(client) ?? Date.now();
       attachment.stalled.set(client, since);
       if (Date.now() - since >= OUTPUT_STALL_MS || buffered >= OUTPUT_HARD_BYTES) {
         end(client, "stalled");
-      } else {
+      } else if (screen) {
+        screen.flow(true);
+      } else if (holds(client, attachment.clients.size)) {
         paused = true;
       }
     }
-    if (attachments.get(paneId) !== attachment) return;
+    // a client ended above left the pane through detach, which reconciled the rest of its clients without it: that verdict stands
+    if (attachments.get(paneId) !== attachment || reconciling.get(attachment) !== pass) return;
     const stream = attachment.kind === "mirror" ? attachment.fit?.lease?.session : undefined;
     if (paused) { attachment.process.pause(); stream?.pause(); }
     else { attachment.process.resume(); stream?.resume(); }
   }
 
-  function sendOutput(client: Client, paneId: string, data: string, replay = false): void {
+  /**
+   * `read`: where the output came from (terminal-process.ts), whose stamp InputLedger.stamp gives. A frame never stamps
+   * a number below the connection's last: output read before a replay it follows is already in that range. null: output
+   * the bridge made itself (a question to the viewer's terminal), which carries no stamp and moves no watermark.
+   */
+  function sendOutput(client: Client, paneId: string, data: string, read: Read | null): void {
     const window = client.data.output.get(paneId);
+    const claim = client.data.attached.get(paneId);
+    const replay = read === "replay";
+    const writes = read === null ? undefined : inputLedger.stamp(paneId, claim?.writesThrough ?? 0, read, client.data.connectionId);
+    if (claim && writes) claim.writesThrough = writes.through;
     const bytes = Buffer.byteLength(data);
     if ((window && window.pending + bytes > OUTPUT_HARD_BYTES) || backlog(client) >= OUTPUT_HARD_BYTES) {
       end(client, "stalled");
@@ -161,12 +190,80 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
       type: "pty-data", pane_id: paneId, data: zstd === undefined ? data : "", ...(zstd === undefined ? {} : { zstd }),
       ...(window ? { flow: { stream_id: window.id, offset: window.write(bytes, zstd === undefined ? wireBytes(data) : zstd.length) } } : {}),
       ...(replay ? { replay: true as const } : {}),
+      ...(read === "paint" ? { paint: true as const } : {}),
+      ...(writes ? { writes } : {}),
     });
   }
 
   function dropOutput(client: Client, paneId: string): void {
     client.data.output.get(paneId)?.zstd?.close();
     client.data.output.delete(paneId);
+  }
+
+  function joinCoreScreen(paneId: string, attachment: PtyAttachment, primary: CoreAttachSession, client: Client): void {
+    const screens = attachment.screens ??= new Map();
+    const current = () => attachments.get(paneId) === attachment && attachment.process === primary
+      && screens.get(client) === screen && attachment.clients.has(client) && !connectionOf(client).closing;
+    let stream: ReturnType<CoreAttachSession["observe"]> | undefined;
+    let painting = true;
+    const forward = (data: string, read: Read | null) => {
+      if (!current()) return;
+      sendOutput(client, paneId, data, painting && read !== null ? "replay" : read);
+      reconcileOutput(paneId);
+    };
+    const batch = new AttachBatch(forward);
+    const screen = {
+      ready: false,
+      get exited() { return stream?.exited ?? Promise.resolve(); },
+      askDisplay() { if (screen.ready) stream?.askDisplay(); },
+      flow(paused: boolean) { if (paused) stream?.pause(); else stream?.resume(); },
+      stop(flush = false) {
+        if (flush) batch.end();
+        batch.cancel();
+        stream?.kill();
+      },
+    };
+    screens.set(client, screen);
+    stream = primary.observe({
+      onResize(cols, rows) {
+        if (!current()) return;
+        batch.flush();
+        if (!current()) return;
+        painting = true;
+        send(client, { type: "pane-geometry", pane_id: paneId, cols, rows });
+      },
+      onData(data, source) {
+        if (!current()) return;
+        if (source === "display-query") {
+          batch.flush();
+          forward(data, null);
+        } else batch.push(data, inputLedger.mark(paneId));
+      },
+      onPaintEnd() {
+        if (!current()) return;
+        batch.end();
+        painting = false;
+        if (current() && attachment.ready && !screen.ready) {
+          screen.ready = true;
+          send(client, { type: "input-ready", pane_id: paneId });
+          stream?.askDisplay(true);
+          inputReady(paneId);
+        }
+      },
+      onExit(_code, terminalFinished) {
+        if (!current()) return;
+        batch.end();
+        screen.ready = false;
+        if (terminalFinished) return;
+        queueMicrotask(function detachIfStillCurrent() {
+          if (!current() || !attachment.ready) return;
+          terminalFrames.detach(client, { type: "detach", pane_id: paneId });
+          send(client, { type: "input-ready", pane_id: paneId, ready: false });
+          send(client, { type: "error", code: "terminal_screen_unavailable", pane_id: paneId, message: "Terminal screen unavailable. Reopen the pane." });
+        });
+      },
+    });
+    if (!current()) screen.stop();
   }
 
   function broadcast(paneId: string, message: ServerMessage): void {
@@ -266,6 +363,8 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
     fit.epoch++;
     const valid = () => attachments.get(pane) === a && fit.lease === lease && a.clients.has(owner)
       && owner.data.attached.get(pane) === claim && !claim.keepSize && !connectionOf(owner).closing && connectionOf(owner).mode === "interact";
+    // every member's input is taken back while the fit opens: a typing lease on the pane ends with it
+    typingLeases.endPane(pane);
     for (const member of a.clients) {
       holdPending(member, pane);
       if (connectionOf(member).mode !== "interact") continue;
@@ -328,6 +427,8 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
         lease.session = new WindowsControl({ command: fit.command, socket: checkedHerdrSocket(fit.socket), target: fit.terminal, takeover: takeExternal, ...initial,
           onFrame: (data, grid, full) => {
             if (!valid()) return;
+            // a whole screen repainted draws what any writer left
+            const read: Read = full ? "paint" : inputLedger.mark(pane);
             const first = !lease.granted;
             lease.granted = true;
             delete fit.slot;
@@ -347,7 +448,7 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
             }
             a.replay.append(data);
             for (const member of a.clients) {
-              if (!fit.passiveMirrors.has(member)) sendOutput(member, pane, data, a.unscreened.delete(member));
+              if (!fit.passiveMirrors.has(member)) sendOutput(member, pane, data, a.unscreened.delete(member) ? "replay" : read);
             }
             reconcileOutput(pane);
             if (first && valid()) {
@@ -389,7 +490,11 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
     if (!attachment) return;
     for (const member of attachment.clients) holdPending(member, paneId);
     attachments.delete(paneId);
-    if (attachment.kind === "pty") attachment.history?.cancel();
+    if (attachment.kind === "pty") {
+      attachment.history?.cancel();
+      for (const screen of attachment.screens?.values() ?? []) screen.stop();
+      attachment.screens?.clear();
+    }
     clearTimeout(attachment.retry);
     clearTimeout(attachment.relookup);
     clearTimeout(attachment.recovery);
@@ -398,6 +503,7 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
     // the "terminal ended" screen): a stale entry would read as a live claim in
     // releaseUnclaimed and keep a later, empty pty on this pane running
     for (const member of attachment.clients) member.data.attached.delete(paneId);
+    for (const member of attachment.clients) typingLeases.leave(member.data.connectionId, paneId);
     for (const member of attachment.clients) member.data.conversationInterests.delete(paneId);
     for (const member of attachment.clients) dropOutput(member, paneId);
     releaseConversation(paneId);
@@ -491,7 +597,9 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
     clearTimeout(attachment.repaint);
     attachment.repaint = undefined;
     attachment.repaintedAt = Date.now();
-    broadcast(paneId, { type: "pane-geometry", pane_id: paneId, cols, rows });
+    for (const client of attachment.clients) {
+      if (!attachment.screens?.has(client)) send(client, { type: "pane-geometry", pane_id: paneId, cols, rows });
+    }
   }
 
   function ensureAttachment(paneId: string, cols: number, rows: number, forObserver: boolean): Promise<PaneAttachment> {
@@ -511,12 +619,18 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
   /** `own`: the client asked to leave (its `detach`), where a closed, stalled or revoked connection is taken out. */
   function detach(paneId: string, client: Client, own = false): void {
     holdPending(client, paneId);
+    typingLeases.leave(client.data.connectionId, paneId);
     client.data.conversationInterests.delete(paneId);
     dropOutput(client, paneId);
     releaseConversation(paneId);
     const attachment = attachments.get(paneId);
     if (!attachment) return;
     const wasAttached = attachment.clients.delete(client);
+    if (attachment.kind === "pty") {
+      const screen = attachment.screens?.get(client);
+      attachment.screens?.delete(client);
+      screen?.stop();
+    }
     attachment.stalled.delete(client);
     attachment.grids.delete(client);
     if (attachment.kind === "mirror") {
@@ -568,6 +682,7 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
       facts: () => {
         const now = attachments.get(paneId);
         const facts = sightingFacts(seen, { attachment: now, claim: client.data.attached.get(paneId) }, client);
+        if (now?.kind === "pty" && now.screens?.get(client)?.ready === false) facts.ready = false;
         const active = now?.kind === "mirror" ? now.fit : undefined;
         if (active && (active.lease || active.retiring || active.slot || active.blocked.has(client) || active.epoch !== epoch)) {
           const own = active.lease?.owner === client && active.lease.granted;
@@ -582,8 +697,13 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
       },
       write: (data, automatic) => {
         if (fit && (fit.epoch !== epoch || fit.retiring || fit.slot || fit.blocked.has(client))) return false;
-        if (lease) return fit?.lease === lease && lease.owner === client && lease.session?.write(data) === true;
-        return process instanceof CoreAttachSession ? process.write(data, automatic) : process!.write(data);
+        // the connection's typing and its terminal's replies alike, told where each sink takes the bytes
+        const writer = typingOf(client.data.connectionId);
+        if (lease) return fit?.lease === lease && lease.owner === client && lease.session !== undefined && inputLedger.controller.windowsInput(writer, paneId, lease.session, data);
+        if (process instanceof CoreAttachSession) return inputLedger.controller.coreInput(writer, paneId, process, data, automatic);
+        // a mirror relays them to herdr through the recorded sendText (terminal-process.ts)
+        if (attachment?.kind === "mirror") return attachment.process.write(data, writer);
+        return inputLedger.controller.attached(writer, paneId, process as PtyAttachment["process"], data);
       },
     };
   }
@@ -673,33 +793,36 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
         attachment.fit!.passiveMirrors.add(client);
         attachment.process.suspendScreen(false);
       }
-      const tail = attachment.kind === "mirror" && (!fitting?.granted || attachment.fit?.passiveMirrors.has(client))
-        ? attachment.process.current ?? "" : attachment.replay.text();
-      // so is a herdr-core pty's screen, for a client that does not size it: its replay is the program's bytes for this grid
       const drives = connectionOf(client).mode === "interact" && !claim.keepSize;
       if (attachment.kind !== "mirror" && !drives) send(client, { type: "pane-geometry", pane_id: message.pane_id, cols: attachment.cols, rows: attachment.rows });
-      // a herdr-core joiner keeps the history it already holds: a tail that lost the attach's clear would double
-      // it. A tail on the alternate screen gets the clear where it leaves that screen (leaving it first would blank
-      // what the tail restores there), so the main-screen lines after it land once
-      const clear = attachment.kind === "pty" && attachment.replay.truncated && "replayPrefix" in attachment.process ? attachment.process.replayPrefix : "";
-      const alternate = attachment.kind === "pty" && attachment.replay.alternateScreen;
-      const replay = !tail || !clear ? tail : alternate ? tail.replace("\x1b[?1049l", clear) : clear + tail;
       // the members heard `input-ready: false` when the stream ended; a newcomer is told the replay
       // is the screen from before in a frame of its own, as an early negative receipt would pass for
       // the attach-complete barrier queued input waits on
       if (!alreadyAttached && attachment.recovering) send(client, { type: "output-recovering", pane_id: message.pane_id });
-      if (!alreadyAttached && replay) {
-        const ahead = backlog(client);
-        client.data.output.get(message.pane_id)?.join(replay, ahead, Date.now(), client.getBufferedAmount() - ahead);
-        // marked as the screen from before: the client draws it but takes no new clipboard write from it
-        sendOutput(client, message.pane_id, replay, true);
-        if (attachment.kind !== "mirror" && attachment.ready && !attachment.held && attachment.replay.truncated) requestRepaint(message.pane_id);
+      // Even a complete byte stream cannot be replayed at a single grid if it spans a resize,
+      // or if the joining viewer will immediately size the pane to a different grid.
+      const changesGrid = drives && (attachment.cols !== geometry.cols || attachment.rows !== geometry.rows);
+      if (!alreadyAttached && attachment.kind === "pty" && attachment.ready && (attachment.replay.truncated || attachment.resizes || changesGrid)
+        && attachment.process instanceof CoreAttachSession) {
+        joinCoreScreen(message.pane_id, attachment, attachment.process, client);
+      } else if (!alreadyAttached) {
+        const tail = attachment.kind === "mirror" && (!fitting?.granted || attachment.fit?.passiveMirrors.has(client))
+          ? attachment.process.current ?? "" : attachment.replay.text();
+        const clear = attachment.kind === "pty" && attachment.replay.truncated && "replayPrefix" in attachment.process ? attachment.process.replayPrefix : "";
+        const alternate = attachment.kind === "pty" && attachment.replay.alternateScreen;
+        const replay = !tail || !clear ? tail : alternate ? tail.replace("\x1b[?1049l", clear) : clear + tail;
+        if (replay) {
+          const ahead = backlog(client);
+          client.data.output.get(message.pane_id)?.join(replay, ahead, Date.now(), client.getBufferedAmount() - ahead);
+          sendOutput(client, message.pane_id, replay, "replay");
+          if (attachment.kind !== "mirror" && attachment.ready && !attachment.held && attachment.replay.truncated) requestRepaint(message.pane_id);
+        } else if (attachment.kind === "mirror") attachment.unscreened.add(client);
       }
-      if (!alreadyAttached && !replay && attachment.kind === "mirror") attachment.unscreened.add(client);
       if (!alreadyAttached && attachment.held) send(client, { type: "error", code: "attach_held", message: ATTACH_HELD_MESSAGE, pane_id: message.pane_id });
       reconcileOutput(message.pane_id);
       if (connectionOf(client).closing) return;
-      if (attachment.ready && !attachment.held && (!fitting || (fitting.owner === client && fitting.granted))
+      if (attachment.ready && !attachment.held && (attachment.kind !== "pty" || attachment.screens?.get(client)?.ready !== false)
+        && (!fitting || (fitting.owner === client && fitting.granted))
         && !(attachment.kind === "mirror" && (attachment.fit?.retiring || attachment.fit?.slot || attachment.fit?.blocked.has(client))))
         send(client, { type: "input-ready", pane_id: message.pane_id });
       else if (attachment.kind === "mirror" && attachment.fit?.slot === "uncertain" && !fitting

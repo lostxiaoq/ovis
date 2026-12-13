@@ -26,11 +26,11 @@ const BUILT_FROM = { server: "a".repeat(40), shared: "b".repeat(40) };
 async function launch(args: string[], fetchFile?: typeof fetch, sources: { server: string; shared: string } | { error: string } = BUILT_FROM): Promise<{ code: number; sourced: string[][]; home: string }> {
   const home = join(scratch, "server");
   const sourced: string[][] = [];
-  const code = await main(args, { home, fetchFile, sources, source: async (command, rest) => { sourced.push([command, ...rest]); return 7; } });
+  const code = await main(args, { home, ...(fetchFile && { fetchFile }), sources, source: async (command, rest) => { sourced.push([command, ...rest]); return 7; } });
   return { code, sourced, home };
 }
 function offline(asked: string[]): typeof fetch {
-  return (async (url: string | URL | Request) => { asked.push(String(url)); throw new TypeError("fetch failed"); }) as typeof fetch;
+  return (async (url: string | URL | Request) => { asked.push(String(url)); throw new TypeError("fetch failed"); }) as unknown as typeof fetch;
 }
 
 describe("the herdr plugin's launcher", () => {
@@ -113,7 +113,7 @@ describe("the herdr plugin's launcher", () => {
   async function build(exitCode: number, fetchFile?: typeof fetch): Promise<{ code: number; during: string; after: string }> {
     const home = join(scratch, "server");
     let during = "";
-    const code = await main(["install"], { home, fetchFile, source: async () => { during = readFileSync(join(home, "source-build"), "utf8"); return exitCode; } });
+    const code = await main(["install"], { home, ...(fetchFile && { fetchFile }), source: async () => { during = readFileSync(join(home, "source-build"), "utf8"); return exitCode; } });
     return { code, during, after: readFileSync(join(home, "source-build"), "utf8") };
   }
 
@@ -383,8 +383,8 @@ console.log(JSON.stringify({ code, asked }));`;
   };
   for (const [path, tied] of [["git ties the sources and the release has no compiled server", true], ["git cannot tie the sources", false]] as const) {
     for (const [what, stamp, said] of [
-      ["another version", (_dir: string) => `0.1.0 ${"a".repeat(40)}`, (_dir: string) => ["version 0.1.0", `version ${version}`]],
-      ["another commit", (_dir: string) => `${version} ${"a".repeat(40)}`, (dir: string) => ["commit aaaaaaaaaaaa", `commit ${headOf(dir).slice(0, 12)}`]],
+      ["another version", (_dir: string) => `0.1.0 ${"a".repeat(40)}`, (_dir: string): [string, string] => ["version 0.1.0", `version ${version}`]],
+      ["another commit", (_dir: string) => `${version} ${"a".repeat(40)}`, (dir: string): [string, string] => ["commit aaaaaaaaaaaa", `commit ${headOf(dir).slice(0, 12)}`]],
     ] as const) {
       it(`starts a complete build of ${what} where ${path}, saying which and how to rebuild it`, async () => {
         const dir = checkout({ git: true });

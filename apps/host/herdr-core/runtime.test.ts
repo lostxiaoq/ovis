@@ -1,13 +1,17 @@
 import { afterEach, expect, it, mock, spyOn } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findHc } from "./discovery.ts";
-import { coreConnection, coreHistoryBudget, HC_MOVED, hcBin, hcRecovery, startRuntime } from "./runtime.ts";
+import { findHc, runningCoreFacts } from "./discovery.ts";
+import { coreConnection, coreFactsSettled, coreHistoryBudget, HC_MOVED, hcBin, hcRecovery, type RuntimeAgents, startRuntime } from "./runtime.ts";
 import { capabilities, HERDR, HERDR_CORE } from "../runtime/capabilities.ts";
-import { socketAddress } from "../herdr/client.ts";
+import { socketAddress } from "../herdr/legacy/socket.ts";
 import { finishHerdrIdentity } from "../panes/finishes.ts";
 import { FakeHcCore } from "../../../packages/hc/core.fake.ts";
+import { holdStateFolder } from "../platform/state-folder.ts";
+
+/** this PC's agents are not read here: herdr-core starts without them */
+const noAgents: RuntimeAgents = { adapter: { opencodeTitled: () => [], opencodeRoots: () => [] }, resumeReports: () => null };
 
 /** an hc stand-in found, so no test looks at the developer's own PATH, shell or hc */
 const standIn = async () => ({ bin: "/nonexistent/hc", version: "0.1.17" });
@@ -52,7 +56,7 @@ it.skipIf(platform === "win32")("refuses to start on an unrelated hc named in OV
   process.env["OVIS_HC_BIN"] = script("hc", "herbstclient 0.9.5");
   const core = script("herdr-core", "hc 0.1.17");
   process.env["PATH"] = join(dir, "bin");
-  const started = startRuntime(join(dir, "state"), () => findHc({ env: process.env, home: dir, loginShellPath: async () => null, usualDirs: [] }), noLogin);
+  const started = startRuntime(join(dir, "state"), noAgents, () => findHc({ env: process.env, home: dir, loginShellPath: async () => null, usualDirs: [] }), noLogin);
   await expect(started).rejects.toThrow("OVIS_HC_BIN");
   expect(hcBin()).not.toBe(core);
 });
@@ -64,7 +68,7 @@ it.skipIf(platform === "win32")("runs another hc when the app's own does not ans
   const other = hcIn(dir, "usual", "hc 0.1.17");
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(join(dir, "state"), () => findHc({ env: { OVIS_HC_BIN: own, OVIS_HC_BIN_BUNDLED: "1", PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => null, usualDirs: [join(dir, "usual")] }), noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, () => findHc({ env: { OVIS_HC_BIN: own, OVIS_HC_BIN_BUNDLED: "1", PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => null, usualDirs: [join(dir, "usual")] }), noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(hcBin()).toBe(other);
@@ -89,7 +93,7 @@ it.skipIf(platform === "win32")("finds a moved hc again where only the login she
   const old = hcIn(dir, "old", "hc 0.1.17");
   let login = join(dir, "old");
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(join(dir, "state"), () => findHc({ env: { PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => login, usualDirs: [] }), noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, () => findHc({ env: { PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => login, usualDirs: [] }), noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(hcBin()).toBe(old);
@@ -110,7 +114,7 @@ it.skipIf(platform === "win32")("never runs a file the search did not just verif
   const old = hcIn(dir, "old", "hc 0.1.17");
   hcIn(dir, "other", "hc 0.1.16");
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(join(dir, "state"), () => findHc({ env: { PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => null, usualDirs: [join(dir, "old"), join(dir, "other")] }), noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, () => findHc({ env: { PATH: join(dir, "empty") }, home: dir, loginShellPath: async () => null, usualDirs: [join(dir, "old"), join(dir, "other")] }), noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(hcBin()).toBe(old);
@@ -133,10 +137,10 @@ it.skipIf(platform === "win32")("starts nothing, and runs no other hc, when none
   const dir = mkdtempSync(join(tmpdir(), "ovis-hc-none-"));
   cleanup = () => rmSync(dir, { recursive: true, force: true });
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  await expect(startRuntime(join(dir, "state"), async () => null, noLogin)).rejects.toThrow(/no herdr-core found/);
+  await expect(startRuntime(join(dir, "state"), noAgents, async () => null, noLogin)).rejects.toThrow(/no herdr-core found/);
   let read = false;
   const reading = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); read = true; return {}; };
-  await expect(startRuntime(join(dir, "state"), async () => { throw new Error("search failed"); }, reading)).rejects.toThrow("search failed");
+  await expect(startRuntime(join(dir, "state"), noAgents, async () => { throw new Error("search failed"); }, reading)).rejects.toThrow("search failed");
   expect(read).toBeTrue();
   expect(existsSync(join(dir, "state"))).toBe(false);
 });
@@ -147,7 +151,7 @@ it.skipIf(platform === "win32")("names each hc it passed over, and why, when non
   const refused = hcIn(dir, "open", "hc 0.1.17");
   chmodSync(join(dir, "open"), 0o777);
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const start = startRuntime(join(dir, "state"), (onRefused) => findHc({ env: { PATH: join(dir, "open") }, home: dir, loginShellPath: async () => null, usualDirs: [], ...(onRefused ? { onRefused } : {}) }), noLogin);
+  const start = startRuntime(join(dir, "state"), noAgents, (onRefused) => findHc({ env: { PATH: join(dir, "open") }, home: dir, loginShellPath: async () => null, usualDirs: [], ...(onRefused ? { onRefused } : {}) }), noLogin);
   const error = await start.then(() => null, (failure: unknown) => failure as Error);
   expect(error?.message).toContain(`${refused}: ${join(dir, "open")} is writable by everyone`);
   expect(error?.message).toContain("OVIS_HC_BIN");
@@ -159,7 +163,7 @@ it.skipIf(platform === "win32")("tightens an existing state directory and socket
   process.env["OVIS_RUNTIME"] = "herdr-core";
   for (let start = 0; start < 2; start++) {
     chmodSync(dir, 0o755);
-    const adapter = await startRuntime(dir, standIn, noLogin);
+    const adapter = await startRuntime(dir, noAgents, standIn, noLogin);
     if (!adapter) throw new Error("runtime did not start");
     try {
       expect(statSync(dir).mode & 0o777).toBe(0o700);
@@ -197,9 +201,9 @@ it.skipIf(platform === "win32")("refuses a state folder another server holds, an
   cleanup = () => rmSync(dir, { recursive: true, force: true });
   const holder = await holding(`const { holdFolderForLife } = await import(${JSON.stringify(join(import.meta.dir, "..", "platform", "owner-guard.ts"))});\nholdFolderForLife(${JSON.stringify(dir)});`);
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  await expect(startRuntime(dir, standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: .* is held/);
+  await expect(startRuntime(dir, noAgents, standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: .* is held/);
   await holder.kill();
-  const adapter = await startRuntime(dir, standIn, noLogin);
+  const adapter = await startRuntime(dir, noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try { expect(readdirSync(dir)).not.toContain("herdr-core.own"); }
   finally { await adapter.stop(); }
@@ -229,7 +233,7 @@ it.skipIf(platform === "win32")("starts once a server that held the state folder
   await holder.kill();
   expect(() => process.kill(heir, 0)).not.toThrow();
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(dir, standIn, noLogin);
+  const adapter = await startRuntime(dir, noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   await adapter.stop();
 });
@@ -239,7 +243,7 @@ it.skipIf(platform === "win32" || process.getuid?.() === 0)("repairs a state fol
   cleanup = () => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); };
   chmodSync(dir, 0o300);
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(dir, standIn, noLogin);
+  const adapter = await startRuntime(dir, noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try { expect(statSync(dir).mode & 0o777).toBe(0o700); }
   finally { await adapter.stop(); }
@@ -253,11 +257,11 @@ it.skipIf(platform === "win32")("refuses a state folder that is a link, and leav
   chmodSync(target, 0o755);
   symlinkSync(target, join(dir, "state"));
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  await expect(startRuntime(join(dir, "state"), standIn, noLogin)).rejects.toThrow(/state directory is a link/);
-  await expect(startRuntime(`${join(dir, "state")}/`, standIn, noLogin)).rejects.toThrow(/state directory is a link/);
+  await expect(startRuntime(join(dir, "state"), noAgents, standIn, noLogin)).rejects.toThrow(/state directory is a link/);
+  await expect(startRuntime(`${join(dir, "state")}/`, noAgents, standIn, noLogin)).rejects.toThrow(/state directory is a link/);
   // a link's name may end in any character, a newline too
   symlinkSync(target, join(dir, "state\n"));
-  await expect(startRuntime(`${join(dir, "state\n")}/`, standIn, noLogin)).rejects.toThrow(/state directory is a link/);
+  await expect(startRuntime(`${join(dir, "state\n")}/`, noAgents, standIn, noLogin)).rejects.toThrow(/state directory is a link/);
   expect(statSync(target).mode & 0o777).toBe(0o755);
   expect(readdirSync(target)).toEqual([]);
 });
@@ -268,9 +272,9 @@ it.skipIf(platform === "win32")("lets go of the state folder when a server of th
   // as v0.5.16 serves herdr-core: its adapter's socket in the folder, and no lock
   const old = await holding(`Bun.listen({ unix: ${JSON.stringify(join(dir, "herdr-core.sock"))}, socket: { data() {} } });`);
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  await expect(startRuntime(dir, standIn, noLogin)).rejects.toThrow(/socket is still listening/);
+  await expect(startRuntime(dir, noAgents, standIn, noLogin)).rejects.toThrow(/socket is still listening/);
   await old.kill();
-  const adapter = await startRuntime(dir, standIn, noLogin);
+  const adapter = await startRuntime(dir, noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   await adapter.stop();
 });
@@ -288,7 +292,7 @@ it.skipIf(platform === "win32")("runs hc connect with HERDR_SOCKET as it was bef
   process.env["OVIS_RUNTIME"] = "herdr-core";
   process.env["HC_SOCKET"] = join(dir, "hc.sock");
   process.env["HERDR_SOCKET"] = join(dir, "herdr.sock");
-  const adapter = await startRuntime(join(dir, "state"), async () => ({ bin, version: "0.1.17" }), noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.17" }), noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(process.env["HERDR_SOCKET"]).toBe(adapter.socketPath);
@@ -313,7 +317,7 @@ it.skipIf(platform === "win32")("writes history_mb into the own core's settings 
   process.env["HC_SOCKET"] = join(dir, "hc.sock");
   process.env["OVIS_HC_ENV"] = JSON.stringify({ XDG_CONFIG_HOME: join(dir, "config") });
   const config = join(dir, "config", "herdr-core", "config.toml");
-  const adapter = await startRuntime(join(dir, "state"), async () => ({ bin, version: "0.1.17" }), noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.17" }), noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     coreHistoryBudget();
@@ -342,7 +346,7 @@ it.skipIf(platform === "win32")("runs hc connect in the user's terminal environm
   process.env["HC_SOCKET"] = join(dir, "hc.sock");
   process.env["NO_COLOR"] = "1";
   const terminal = { NO_COLOR: "", GH_TOKEN: "from-profile", HC_SOCKET: join(dir, "elsewhere.sock") };
-  const adapter = await startRuntime(join(dir, "state"), async () => ({ bin, version: "0.1.17" }), async () => terminal);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.17" }), async () => terminal);
   if (!adapter) throw new Error("runtime did not start");
   try {
     await coreConnection().hello().catch(() => null);
@@ -370,7 +374,7 @@ it.skipIf(platform === "win32")("starts without waiting for the login shell when
   const stopCore = cleanup;
   cleanup = async () => { core.stop(true); await stopCore(); };
   const pending = new Promise<Record<string, string>>((resolve) => { release = resolve; });
-  const adapter = await startRuntime(join(dir, "state"), async () => ({ bin, version: "0.1.17" }), () => pending);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.17" }), () => pending);
   expect(adapter).not.toBeNull();
   await adapter?.stop();
 });
@@ -389,7 +393,7 @@ it.skipIf(platform === "win32")("waits for the login shell when the core's socke
   process.env["HC_SOCKET"] = join(dir, "hc.sock");
   writeFileSync(join(dir, "hc.sock"), "");
   const late = async () => { await new Promise((resolve) => setImmediate(resolve)); return { GH_TOKEN: "from-profile" }; };
-  const adapter = await startRuntime(join(dir, "state"), async () => ({ bin, version: "0.1.17" }), late);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.17" }), late);
   if (!adapter) throw new Error("runtime did not start");
   try {
     await coreConnection().hello().catch(() => null);
@@ -423,7 +427,7 @@ it.skipIf(platform === "win32")("names the herdr by the core hc reached: the sam
     core = await new FakeHcCore({ pid }).listen(socket);
   };
   const run = async (): Promise<string | null> => {
-    const adapter = await startRuntime(join(dir, "state"), found, noLogin);
+    const adapter = await startRuntime(join(dir, "state"), noAgents, found, noLogin);
     if (!adapter) throw new Error("runtime did not start");
     try {
       const named = finishHerdrIdentity();
@@ -445,13 +449,107 @@ it.skipIf(platform === "win32")("names the herdr by the core hc reached: the sam
   expect(await run()).not.toBe(before);
 });
 
+/**
+ * A core of session ovis in a process of its own at that session's own socket, as the desktop app's server reaches it
+ * (OVIS_DESKTOP_APP, the app's hc-session naming ovis), and the app's data folder whose hc-current selects an hc
+ * saying `next` as its version. `noColor`: the core hands its terminals an agent's NO_COLOR the login does not set.
+ * `gate`: the selected hc says its version only once the test lets it, having said it was asked.
+ */
+async function appCoreServed(options: { noColor: boolean; next: string; gate?: boolean }) {
+  const dir = mkdtempSync(join(tmpdir(), "ovis-hc-facts-"));
+  const previous = { OVIS_HC_ENV: process.env["OVIS_HC_ENV"], OVIS_DESKTOP_APP: process.env["OVIS_DESKTOP_APP"], OVIS_APP_SESSION_FILE: process.env["OVIS_APP_SESSION_FILE"] };
+  let fakeCore: Bun.Subprocess<"ignore", "pipe", "inherit"> | null = null;
+  const helpers: Bun.Subprocess[] = [];
+  cleanup = () => {
+    for (const [name, value] of Object.entries(previous)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    for (const helper of helpers) helper.kill("SIGKILL");
+    if (fakeCore !== null && fakeCore.exitCode === null) fakeCore.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  };
+  for (const sub of ["home", "config", join("run", "herdr-core"), join("data", "bin", "hc-0.1.24-0a1b2c3d")]) mkdirSync(join(dir, sub), { recursive: true, mode: 0o700 });
+  const socket = join(dir, "run", "herdr-core", "ovis.sock");
+  const place = { HOME: join(dir, "home"), HC_SESSION: "ovis", XDG_RUNTIME_DIR: join(dir, "run"), XDG_CONFIG_HOME: join(dir, "config") };
+  const env = (options.noColor ? "PATH=/usr/bin:/bin\\0NO_COLOR=1\\0" : "PATH=/usr/bin:/bin\\0");
+  const script = join(dir, "core.ts");
+  writeFileSync(script, [
+    `import { FakeHcCore, FEATURES_0_1_18 } from ${JSON.stringify(join(import.meta.dir, "..", "..", "..", "packages", "hc", "core.fake.ts"))};`,
+    `const stdout = Buffer.from("${env}").toString("base64");`,
+    `const core = new FakeHcCore({ pid: process.pid, version: "0.1.23", features: [...FEATURES_0_1_18, "restart_environment"], exec: () => ({ code: 0, ms: 1, stderr: "", stdout, timed_out: false, truncated: false }) });`,
+    `await core.listen(process.env.HC_SOCKET!);`,
+    `process.on("SIGTERM", () => process.stdout.write(JSON.stringify(core.calls().map((call) => call.method)) + "\\n", () => process.exit(0)));`,
+    `console.log("up");`,
+  ].join("\n"));
+  fakeCore = Bun.spawn([process.execPath, script], { env: { PATH: process.env["PATH"], ...place, HC_SOCKET: socket }, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  const lines = fakeCore.stdout.getReader();
+  const said = async () => new TextDecoder().decode((await lines.read()).value);
+  expect(await said()).toBe("up\n");
+  const bridge = join(dir, "bridge.ts");
+  writeFileSync(bridge, "const socket = await Bun.connect({ unix: process.env.HC_SOCKET!, socket: { data(_, bytes) { process.stdout.write(bytes); }, close() { process.exit(0); } } });\nfor await (const chunk of Bun.stdin.stream()) socket.write(chunk);\nsocket.end();\n");
+  const bin = join(dir, "hc");
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = --version ]; then echo 'hc 0.1.23'; exit 0; fi\nexec '${process.execPath}' '${bridge}'\n`, { mode: 0o755 });
+  // the hc the app's next start of its core runs
+  const asked = join(dir, "asked.fifo");
+  const gate = join(dir, "gate.fifo");
+  if (options.gate) for (const fifo of [asked, gate]) expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+  writeFileSync(join(dir, "data", "bin", "hc-0.1.24-0a1b2c3d", "herdr-core"), `#!/bin/sh\n${options.gate ? `echo asked > '${asked}'; cat '${gate}' >/dev/null\n` : ""}echo 'hc ${options.next}'\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "data", "bin", "hc-current"), "hc-0.1.24-0a1b2c3d\n");
+  writeFileSync(join(dir, "data", "hc-session"), "ovis\n");
+  const askedRead = options.gate ? new Promise<void>((resolve) => { const stream = createReadStream(asked); stream.once("data", () => { stream.destroy(); resolve(); }); }) : null;
+  process.env["OVIS_RUNTIME"] = "herdr-core";
+  process.env["OVIS_DESKTOP_APP"] = "1";
+  process.env["OVIS_APP_SESSION_FILE"] = join(dir, "data", "hc-session");
+  process.env["OVIS_HC_ENV"] = JSON.stringify({ ...place, SHELL: "/bin/sh", HC_SOCKET: socket });
+  const adapter = await startRuntime(join(dir, "state"), noAgents, async () => ({ bin, version: "0.1.23" }));
+  if (!adapter) throw new Error("runtime did not start");
+  return {
+    adapter,
+    asked: askedRead,
+    /** lets the gated hc say its version */
+    release: () => { helpers.push(Bun.spawn(["sh", "-c", `echo go > '${gate}'`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })); },
+    /** the methods the core was sent, once it is stopped */
+    calls: async () => {
+      fakeCore!.kill("SIGTERM");
+      const list = JSON.parse(await said()) as string[];
+      await fakeCore!.exited;
+      return list;
+    },
+  };
+}
+
+it.skipIf(platform !== "linux")("never restarts the core it reaches, which no process of Ovis starts as its own child, and says terminals pick up the login environment at the engine's next start", async () => {
+  const served = await appCoreServed({ noColor: true, next: "0.1.23" });
+  let facts: ReturnType<typeof runningCoreFacts>;
+  // read while the run lasts: its end drops what it found
+  try { await coreFactsSettled(); facts = runningCoreFacts(); } finally { await served.adapter.stop(); }
+  expect({ facts, restarts: (await served.calls()).filter((method) => method === "server.restart") }).toEqual({ facts: { login_env_missing: true }, restarts: [] });
+});
+
+it.skipIf(platform !== "linux")("says nothing of the login environment where the core's terminals have it already", async () => {
+  const served = await appCoreServed({ noColor: false, next: "0.1.23" });
+  try { await coreFactsSettled(); expect(runningCoreFacts()).toEqual({}); } finally { await served.adapter.stop(); }
+});
+
+it.skipIf(platform !== "linux")("says a newer engine waits where the app's next start of its own core runs a newer hc than it", async () => {
+  const served = await appCoreServed({ noColor: false, next: "0.1.24" });
+  try { await coreFactsSettled(); expect(runningCoreFacts()).toEqual({ newer_waiting: true }); } finally { await served.adapter.stop(); }
+});
+
+it.skipIf(platform !== "linux")("keeps nothing a run found once that run ended", async () => {
+  const served = await appCoreServed({ noColor: false, next: "0.1.24", gate: true });
+  await served.asked;
+  await served.adapter.stop();
+  served.release();
+  await coreFactsSettled();
+  expect(runningCoreFacts()).toEqual({});
+});
+
 it.skipIf(platform === "win32")("refuses another user's state directory before changing its mode", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ovis-hc-owner-"));
   cleanup = () => rmSync(dir, { recursive: true, force: true });
   chmodSync(dir, 0o755);
   process.env["OVIS_RUNTIME"] = "herdr-core";
   spyOn(process, "geteuid").mockReturnValue(statSync(dir).uid + 1);
-  await expect(startRuntime(dir, standIn, noLogin)).rejects.toThrow();
+  await expect(startRuntime(dir, noAgents, standIn, noLogin)).rejects.toThrow();
   expect(statSync(dir).mode & 0o777).toBe(0o755);
   expect(existsSync(join(dir, "herdr-core.sock"))).toBe(false);
 });
@@ -462,7 +560,7 @@ it("rejects herdr-core on an OS it is not served on before creating state", asyn
   const state = join(dir, "state");
   process.env["OVIS_RUNTIME"] = "herdr-core";
   Object.defineProperty(process, "platform", { value: "freebsd" });
-  await expect(startRuntime(state, standIn, noLogin)).rejects.toThrow(/not freebsd/);
+  await expect(startRuntime(state, noAgents, standIn, noLogin)).rejects.toThrow(/not freebsd/);
   expect(existsSync(state)).toBe(false);
   expect(capabilities()).toBe(HERDR);
 });
@@ -472,7 +570,7 @@ it("names herdr-core as the runtime served while it runs, and herdr again once i
   cleanup = () => rmSync(dir, { recursive: true, force: true });
   process.env["OVIS_RUNTIME"] = "herdr-core";
   expect(capabilities()).toBe(HERDR);
-  const adapter = await startRuntime(join(dir, "state"), standIn, noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(capabilities()).toBe(HERDR_CORE);
@@ -486,21 +584,29 @@ it.skipIf(platform !== "win32")("serves herdr-core on Windows through a named pi
   const dir = mkdtempSync(join(tmpdir(), "ovis-hc-windows-"));
   cleanup = () => rmSync(dir, { recursive: true, force: true });
   process.env["OVIS_RUNTIME"] = "herdr-core";
-  const adapter = await startRuntime(join(dir, "state"), standIn, noLogin);
+  const adapter = await startRuntime(join(dir, "state"), noAgents, standIn, noLogin);
   if (!adapter) throw new Error("runtime did not start");
   try {
     expect(adapter.socketPath).toMatch(/^\\\\\.\\pipe\\ovis-herdr-core-[0-9a-f]{32}$/);
     expect(process.env["HERDR_SOCKET"]).toBe(adapter.socketPath);
     expect(socketAddress(adapter.socketPath)).toBe(adapter.socketPath);
-    // refused by the folder's lock (LockFileEx), before the pipe is tried
-    await expect(startRuntime(join(dir, "state"), standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: .*herdr-core\.own is held/);
-    // and through a junction to the same folder, which reaches the same file
+    // refused by its pipe, which a live server answers: the start probes the folder's address read-only before it looks
+    // for the core, so it never reaches the folder's lock
+    await expect(startRuntime(join(dir, "state"), noAgents, standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: the herdr-core socket is still listening/);
+    // a junction to the same folder is refused as a link before its lock is tried, and what it points to is left as it was
     symlinkSync(join(dir, "state"), join(dir, "alias"), "junction");
-    await expect(startRuntime(join(dir, "alias"), standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: .*herdr-core\.own is held/);
+    const before = readdirSync(join(dir, "state")).sort();
+    await expect(startRuntime(join(dir, "alias"), noAgents, standIn, noLogin)).rejects.toThrow(/the state directory is a link: .*alias/);
+    expect(readdirSync(join(dir, "state")).sort()).toEqual(before);
   } finally {
     await adapter.stop();
   }
-  const again = await startRuntime(join(dir, "state"), standIn, noLogin);
+  // a folder whose lock (LockFileEx) another holds while no pipe answers there is refused by that lock
+  const held = holdStateFolder(join(dir, "state"));
+  try {
+    await expect(startRuntime(join(dir, "state"), noAgents, standIn, noLogin)).rejects.toThrow(/Another Ovis owns this state directory: .*herdr-core\.own is held/);
+  } finally { held(); }
+  const again = await startRuntime(join(dir, "state"), noAgents, standIn, noLogin);
   if (!again) throw new Error("runtime did not start again");
   await again.stop();
 });
@@ -512,7 +618,7 @@ it("leaves the default runtime's state and socket unchanged even on Windows", as
   delete process.env["OVIS_RUNTIME"];
   process.env["HERDR_SOCKET"] = "default-socket";
   Object.defineProperty(process, "platform", { value: "win32" });
-  expect(await startRuntime(state, standIn, noLogin)).toBeNull();
+  expect(await startRuntime(state, noAgents, standIn, noLogin)).toBeNull();
   expect(existsSync(state)).toBe(false);
   expect(capabilities()).toBe(HERDR);
   expect(process.env["HERDR_SOCKET"]).toBe("default-socket");

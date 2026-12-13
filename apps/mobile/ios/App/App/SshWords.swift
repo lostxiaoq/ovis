@@ -76,6 +76,10 @@ enum SshWords {
         "ssh_fail_no_ovis": ("Ovis is not installed for this account on %1$@. Install it there, in a terminal on that machine:\n\n%2$@", "%1$@의 이 계정에는 Ovis가 설치되어 있지 않습니다. 그 기기의 터미널에서 설치하세요:\n\n%2$@"),
         "ssh_fail_bridge_only": ("Ovis itself is not installed for this account on %1$@: only a bridge another PC's Ovis started runs there, and it serves that PC alone. Install Ovis there:\n\n%2$@", "%1$@의 이 계정에는 Ovis 자체가 설치되어 있지 않습니다. 다른 PC의 Ovis가 띄운 브리지만 있고, 그 브리지는 그 PC에만 응답합니다. 그 기기에 Ovis를 설치하세요:\n\n%2$@"),
         "ssh_fail_not_started": ("Ovis is installed on %1$@ but did not start. Start it there, then try again:\n\n%2$@", "%1$@에 Ovis가 설치되어 있지만 시작되지 않았습니다. 그쪽에서 시작한 뒤 다시 시도하세요:\n\n%2$@"),
+        "ssh_fail_registry_unsafe": ("Ovis did not open %1$@: its bridge registration at %2$@ is a link, or other users there could change it, so this phone sent nothing to it. Fix the permissions on %2$@ there: owned by you, not writable by group or others, and not a link.", "%1$@을(를) 열지 않았습니다. 그곳의 브리지 등록 %2$@이(가) 링크이거나 다른 사용자가 바꿀 수 있어서, 이 휴대폰은 아무것도 보내지 않았습니다. %2$@의 권한을 고치세요. 본인 소유여야 하고, 그룹이나 다른 사용자가 쓸 수 없어야 하며, 링크가 아니어야 합니다."),
+        "ssh_fail_home_unsafe": ("Ovis did not open %1$@: its home folder %2$@ can be changed by other accounts there, so this phone sent nothing to it. Run this on that PC, then try again:\n\n%3$@", "%1$@을(를) 열지 않았습니다. 그곳의 홈 폴더 %2$@을(를) 다른 계정이 바꿀 수 있어서, 이 휴대폰은 아무것도 보내지 않았습니다. 그 PC에서 아래 명령을 실행한 뒤 다시 시도하세요:\n\n%3$@"),
+        "ssh_fail_registry_invalid": ("Ovis did not open %1$@: its bridge registration at %2$@ is not one Ovis can read (too big, unreadable, or naming no session), so this phone sent nothing to it. Remove %2$@ there, then try again.", "%1$@을(를) 열지 않았습니다. 그곳의 브리지 등록 %2$@은(는) Ovis가 읽을 수 없는 내용이어서(너무 크거나, 읽을 수 없거나, 세션이 적혀 있지 않음) 이 휴대폰은 아무것도 보내지 않았습니다. 그 PC에서 %2$@을(를) 지운 뒤 다시 시도하세요."),
+        "ssh_fail_discovery_incomplete": ("Ovis did not open %1$@: the PC's reply ended early, so the phone did not guess from part of it. Try again. If it keeps happening, the reply may be too long for the phone: the bridge registry there (~/.ovis/bridges) may hold many registrations of bridges that are gone, and removing those helps.", "%1$@을(를) 열지 않았습니다. 그 PC의 답이 중간에 끝나서, 일부만 보고 판단하지 않았습니다. 다시 시도하세요. 계속 그렇다면 답이 휴대폰이 읽기에 너무 길 수 있습니다. 그곳의 브리지 등록 폴더(~/.ovis/bridges)에 이미 끝난 브리지의 등록이 많이 남아 있다면 그것들을 지우면 도움이 됩니다."),
         "ssh_fail_not_ovis": ("Something answers on that machine's Ovis port, but not as Ovis.", "그 기기의 Ovis 포트에서 응답이 있지만 Ovis가 아닙니다."),
         "ssh_fail_install_unsupported": ("Installing from the phone works on Linux and macOS (x64 or arm64); that machine is %1$@.", "휴대폰에서 설치는 Linux와 macOS(x64 또는 arm64)에서만 됩니다. 그 기기는 %1$@입니다."),
         "ssh_fail_install_missing_tool": ("That machine has no %1$@, which the installer needs. Install it there, then try again:\n\n%2$@", "그 기기에 설치 프로그램이 쓰는 %1$@이(가) 없습니다. 그쪽에서 설치한 뒤 다시 시도하세요:\n\n%2$@"),
@@ -117,6 +121,10 @@ enum SshWords {
         case "no-ovis": return text("ssh_fail_no_ovis", place, command)
         case "bridge-only": return text("ssh_fail_bridge_only", place, command)
         case "not-started": return text("ssh_fail_not_started", place, command)
+        case "home-unsafe": return text("ssh_fail_home_unsafe", place, detail, command)
+        case "registry-invalid": return text("ssh_fail_registry_invalid", place, detail)
+        case "discovery-incomplete": return text("ssh_fail_discovery_incomplete", place)
+        case "registry-unsafe": return text("ssh_fail_registry_unsafe", place, detail)
         case "not-ovis": return text("ssh_fail_not_ovis")
         case "install-unsupported": return text("ssh_fail_install_unsupported", detail)
         case "install-missing-tool": return text("ssh_fail_install_missing_tool", detail, command)

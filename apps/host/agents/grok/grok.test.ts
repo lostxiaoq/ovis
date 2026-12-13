@@ -5,9 +5,11 @@ import * as fs from "node:fs";
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ConversationReadPending, forgetTranscriptState, HistoryChanged, transcriptPage, transcriptToolOutput } from "../../panes/conversation.ts";
+import { ConversationReadPending, HistoryChanged, transcriptToolOutput } from "../../panes/conversation.ts";
+import { forgetTranscriptState } from "../../panes/transcript-state.ts";
+import { transcriptPage } from "../../panes/transcript-pages.ts";
 import { grokImage, grokToolOutput, grokProjection, GrokUnavailable, parseGrokTranscript } from "./grok.ts";
-import { darwinProcess } from "../claude/claude-store.ts";
+import { darwinProcess } from "../../platform/darwin-process.ts";
 import { grokActiveSession, grokHeldSessionsFromLsof, grokHeldTranscript, grokHomeFromEnvironment, grokLsofEvidence, grokOwnerPid, grokTranscriptPath, isGrokExecutable, resolveGrokStore } from "./grok-store.ts";
 import * as herdr from "../../herdr/client.ts";
 import type { ConversationPart, HerdrPane } from "../../../../packages/protocol/protocol.ts";
@@ -937,7 +939,7 @@ describe("macOS held-file evidence", () => {
 
   async function darwin(store: { home: string; listing: string }, options: {
     configured?: string; environment?: string | null; lsofExit?: number; stdout?: string;
-    processes?: { pid: number; argv?: string[] | null }[]; platform?: string;
+    processes?: { pid: number; argv?: string[] | null }[] | undefined; platform?: string;
     sessionPane?: HerdrPane; throwOnSpawn?: boolean; executable?: string;
     microStarts?: (bigint | null)[];
     recheckedProcesses?: { pid: number; argv?: string[] | null }[];

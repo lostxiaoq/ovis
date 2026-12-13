@@ -4,7 +4,7 @@ import { openPage, type Page } from "./page.fixture.ts";
 
 import type { RelayPairingRequest } from "../../../../packages/protocol/machines.ts";
 import { TAILNET_NODE_ROUTES } from "../../../../packages/protocol/tailnet-nodes.ts";
-import { ADDED_POLL_MS } from "../components/AccountSection.tsx";
+import { ADDED_POLL_MS } from "../components/AddThisPc.tsx";
 import { useOwnJoins } from "../components/OwnJoins.tsx";
 import type { PromptPairing } from "../components/RelayPairingPrompt.tsx";
 import { nativeTransport, setTransport } from "./transport.ts";
@@ -43,7 +43,7 @@ const settle = (): Promise<void> => act(async () => { for (let turn = 0; turn < 
 let page: Page;
 let prompts: readonly PromptPairing[] = [];
 function Probe({ pairings, ownWindow = true, unlocked = true, machineSessions }: { pairings: readonly RelayPairingRequest[]; ownWindow?: boolean; unlocked?: boolean; machineSessions?: MachineSessionRegistry }) {
-  ({ prompts } = useOwnWindowPrompts(pairings, [], { ownWindow, unlocked, machineSessions }));
+  ({ prompts } = useOwnWindowPrompts(pairings, [], { ownWindow, unlocked, ...(machineSessions === undefined ? {} : { machineSessions }) }));
   return null;
 }
 

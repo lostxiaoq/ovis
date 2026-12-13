@@ -1,12 +1,14 @@
 import { useEffect, useReducer, useRef, useState } from "react";
 
 import type { Machine } from "../../../../../packages/protocol/machines.ts";
-import { apiFetch } from "../api-request-id.ts";
+import { apiFetch } from "../host.ts";
 import { pcAccountStatus } from "./join.ts";
-import { accountNow, AccountService, SignedOutError } from "./service.ts";
-import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountStore } from "./store.ts";
+import { accountNow, AccountService } from "../../../../../packages/account/service.ts";
+import { SignedOutError } from "../../../../../packages/account/service-wire.ts";
+import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountStore } from "../../../../../packages/account/store.ts";
 import { ACCOUNT_PCS_CHANGED_EVENT, myPcs, type MyPc } from "./myPcs.ts";
-import { ApiError, fetchRelay, checkAccountPcs, pairAccountPc, startAccountPc, type AccountPcEntry, type AccountPcState } from "../api.ts";
+import { ApiError, type AccountPcEntry, type AccountPcState } from "@ovis/sdk/host";
+import { fetchRelay, checkAccountPcs, pairAccountPc, startAccountPc } from "../api.ts";
 import { useT } from "../i18n.ts";
 import { deviceOs } from "../phone.ts";
 import { clearPcRemoved } from "../relay/removedPcs.ts";
@@ -203,13 +205,13 @@ function clearDeferredTimer(round: Round): void {
   }
 }
 
-/** an Add under way: `waiting` once that PC took the request and waits for a member's approval on another device */
+/** an Add under way: `waiting` once that PC took the request and checks this PC's admission with the account */
 export type Pairing = { server_id: string; waiting: boolean; abort: AbortController };
 
 /** A PC's answer and when it arrived (Date.now()): each answer, the same word as before or not, has its own time. */
 export interface AccountPcAnswer { readonly state: AccountPcState; readonly at: number }
 
-/** The account's other PCs as the sidebar uses them: which would pair, and Add, which pairs one once a member approves it. */
+/** The account's other PCs as the sidebar uses them: which would pair, and Add, which pairs one with nothing to approve. */
 export interface AccountPcs {
   /** the account's PCs but this one; null until read, when not signed in, or when this PC will not check them */
   pcs: readonly AccountPcRow[] | null;
@@ -238,7 +240,7 @@ function failureWords(error: unknown, t: ReturnType<typeof useT>): string {
 /**
  * `enabled` gates the directory read. With `canCheck`, each eligible peer is asked whether it would pair, so a
  * PC slow to answer (offline) holds no other row on Checking…. Add has this PC's server pair with it through the relay
- * once a member of the account approves it on another device (docs/account.md, "Adding a PC of your account"), then
+ * once a member of the account approves it on another device (docs/remote-pcs.md, "Through the relay"), then
  * hands the new PC to `onAdded`. With `expect`, only that account's PCs are kept, and a press asks nothing once this page
  * is signed in to another account or none. Reading the directory doesn't need this PC's relay; losing permission to
  * check ends a pairing under way without losing the directory.

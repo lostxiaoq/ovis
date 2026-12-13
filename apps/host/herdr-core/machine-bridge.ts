@@ -1,6 +1,5 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { entryCommand, ROOT } from "../platform/entries.ts";
+import { checkStateFolder, stateSubfolder } from "../platform/state-folder.ts";
 import type { HcConnection } from "../../../packages/hc/connection.ts";
 import { hcBin } from "./runtime.ts";
 import { logoutWarning } from "../../../packages/protocol/logout-warning.ts";
@@ -52,9 +51,12 @@ const STOP_MS = 3_000;
  * `stateDir`; it ends with this server (it holds the stdin this one keeps open).
  */
 export async function startMachineBridge(machine: Pick<HcMachine, "id" | "name">, stateDir: string, signal?: AbortSignal): Promise<MachineBridge> {
-  const dir = join(stateDir, "hc-machines", machine.id);
-  const home = join(dir, "home");
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  // made under this server's own checked folder one level at a time, never through a link planted on the way
+  const dir = stateSubfolder(stateSubfolder(stateDir, "hc-machines"), machine.id);
+  // the machine's own folder is checked as a server checks its state folder (its child serves from it) before home is
+  // made in it: one another Ovis serving herdr-core holds is refused, with what to do
+  checkStateFolder(dir);
+  const home = stateSubfolder(dir, "home");
   const pick = (pattern: RegExp) => Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => pattern.test(entry[0]) && entry[1] !== undefined));
   const env: Record<string, string> = {
     ...pick(PROGRAM_ENV),

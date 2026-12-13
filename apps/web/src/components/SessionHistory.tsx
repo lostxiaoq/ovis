@@ -12,7 +12,7 @@ import { X } from "lucide-react";
 import "./SessionHistory.css";
 import { AgentPicker } from "./AgentPicker.tsx";
 import type { AgentKind, HerdrPane, SessionHistoryAgent, SessionHistoryResponse, SessionHistoryRow, TabCreated, WorkspaceInfo } from "../../../../packages/protocol/protocol.ts";
-import { ApiError, routeMissing } from "../lib/api.ts";
+import { ApiError, routeMissing } from "@ovis/sdk/host";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { useMachineApi, useMachineId } from "../lib/machineContext.tsx";
 import { claudeResumeRequest, inFlightGuard, paneShowingRow, recentlyResumedPane, resumeTabRequest, rowKey, rowStore, sessionHistoryAgent, sessionHistorySourcePane, sessionRowTime, standingResume, type RecentResume } from "../lib/sessionHistory.ts";
@@ -22,7 +22,7 @@ import { readSessionHistory } from "../lib/sessionHistoryRetry.ts";
 
 interface Props {
   workspace: WorkspaceInfo;
-  machineName?: string;
+  machineName?: string | undefined;
   panes: readonly HerdrPane[];
   agent: SessionHistoryAgent;
   sourcePaneId?: string | null;

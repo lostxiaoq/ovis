@@ -9,15 +9,15 @@ import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
 import { build as viteBuild } from "vite";
 import { repoDiffResponse } from "../apps/host/services/files/repo-diff.ts";
-import { serveStatic } from "../apps/host/routes/static.ts";
+import { contentSecurityPolicy } from "../apps/host/routes/static.ts";
 import { appContext, installClock } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { startRendererTiming } from "./repo-diff-task-timing.ts";
 import { sheetEntryLeft } from "./sheets-settled.ts";
 import { KO as KO_TEXT } from "../apps/web/src/lib/i18n.ko.ts";
+import { isolateGit, testGitEnv } from "./test-git.ts";
 
-process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
-process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+isolateGit();
 
 const BIG_LINES = 10_000;
 const SMALL_LINES = 400;
@@ -27,7 +27,7 @@ const evidence = process.env.UI_EVIDENCE_DIR;
 if (evidence) mkdirSync(evidence, { recursive: true });
 
 function git(cwd: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { env: testGitEnv(), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
   return result.stdout.toString();
 }
@@ -117,10 +117,11 @@ function fixtures(): { main: string; detached: string; plain: string; long: stri
   mkdirSync(join(long, "src"), { recursive: true });
   git(long, "init", "-q", "-b", "main");
   const tall = `export const tall = "${"word ".repeat(3000)}haystack";\n`;
-  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(600)} old";\n${tall}`);
+  // both matches sit past column 1 000, where Pierre cuts a row by default (tokenizeMaxLineLength)
+  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(1200)} old";\n${tall}`);
   git(long, "add", ".");
   git(long, "commit", "-q", "-m", "long");
-  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(600)} needle";\n${tall}`);
+  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(1200)} needle";\n${tall}`);
 
   const fork = join(root, "fork");
   mkdirSync(join(fork, "src"), { recursive: true });
@@ -701,8 +702,8 @@ try {
   symlinkSync(join(repo, "scripts/repo-diff-fixture.tsx"), join(root, "fixture.tsx"));
   writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
   await viteBuild({ configFile: join(repo, "apps", "web", "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
-  const policy = (await serveStatic("/")).headers.get("content-security-policy");
-  assert.ok(policy, "build the app before its enforcing CSP regression");
+  // the shell's own policy, as the server sends it with index.html, with no build to serve
+  const policy = contentSecurityPolicy();
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
     const answer = await api(request, url);
@@ -1106,7 +1107,7 @@ try {
       const gutter = scroller.querySelector("[data-gutter]")?.getBoundingClientRect().right ?? box.left;
       return { text: range.toString(), left: rect.left, right: rect.right, from: Math.max(box.left, gutter), to: box.left + scroller.clientWidth, scrolled: scroller.scrollLeft };
     });
-    const inViewAcross = async (step: string): Promise<{ scrolled: number }> => {
+    const inViewAcross = async (step: string): Promise<{ text: string; scrolled: number }> => {
       try {
         await page.waitForFunction(() => {
           const range = [...(CSS.highlights.get("repo-diff-find") ?? [])][0] as Range | undefined;
@@ -1125,6 +1126,7 @@ try {
     await query.fill("needle");
     await foundAt(page, "1 of 1", "Added line 2", `${label} long line`);
     const far = await inViewAcross("needle");
+    assert.equal(far.text, "needle", `${label}: the match past column 1 000 is painted: ${JSON.stringify(far)}`);
     assert.ok(far.scrolled > 0, `${label}: the rows scrolled across to the match: ${JSON.stringify(far)}`);
     await findShot(page, width, theme, "long-line");
     await query.fill("export const wide");

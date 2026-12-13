@@ -6,10 +6,11 @@ import type { BridgeDescriptor } from "./bridge.ts";
 import { DEFAULT_PORT } from "../../../../packages/protocol/protocol.ts";
 import { shellQuote } from "../access/machine-security.ts";
 import { parseBirth, type ProcessBirth } from "../../platform/process-owner.ts";
-import { posixHost, REMOTE_PATH } from "./remote-host.ts";
+import { legacyRegistrations, posixHost, REMOTE_PATH } from "./remote-host.ts";
 import { SshConnection } from "./ssh.ts";
 import { samePc } from "./ssh-address.ts";
 import { isCoreAdapterSocket } from "../../herdr-core/pipe.ts";
+import { remoteIdentity, remotePin } from "./bridge-pins.ts";
 
 /**
  * SSH uses keys only (BatchMode): nothing asks for a password. herdr, its sessions and the user's settings files are
@@ -100,11 +101,13 @@ export const registeredIn = (pid: number, birth: unknown): string => {
 };
 /**
  * The very server a registration names, without its token on any command line (another account on that PC can read a
- * process's arguments): its file, named after its socket as apps/host/services/machines/bridge.ts descriptorPath names it, still names that
- * pid, and the process at that pid is the one it recorded (registeredIn).
+ * process's arguments): its file, named after its socket as apps/host/services/machines/bridge.ts descriptorPath names it in the folder
+ * it was read from (posixRegistry), still names that pid, and the process at that pid is the one it recorded (registeredIn).
  */
-export const registeredAs = (pid: number, descriptor: { birth?: unknown; socket_path: string }): string =>
-  `{ f="$HOME/.config/herdr-web-ui/bridges/${createHash("sha256").update(descriptor.socket_path).digest("hex")}.json"; [ -f "$f" ] && [ ! -L "$f" ] && `
+/** the folder a registration was read from on a POSIX PC, as a shell path: ~/.ovis/bridges, or the old folder for a fallback one */
+export const posixRegistry = (descriptor: { legacy?: true }): string => descriptor.legacy ? "$HOME/.config/herdr-web-ui/bridges" : "$HOME/.ovis/bridges";
+export const registeredAs = (pid: number, descriptor: { birth?: unknown; socket_path: string; legacy?: true }): string =>
+  `{ f="${posixRegistry(descriptor)}/${createHash("sha256").update(descriptor.socket_path).digest("hex")}.json"; [ -f "$f" ] && [ ! -L "$f" ] && `
   + `grep -Eq ${shellQuote(`"pid"[[:space:]]*:[[:space:]]*${pid}([^0-9]|$)`)} "$f" && ${registeredIn(pid, descriptor.birth)}; }`;
 export const sameProcess = (pid: number, identity: string): string => `[ -n ${shellQuote(identity)} ] && [ "$(${processIdentity(pid)})" = ${shellQuote(identity)} ]`;
 const RESTORE_LAUNCHER = "const { readFileSync, readlinkSync, rmSync, openSync, fstatSync, fchmodSync, closeSync, mkdirSync, constants } = require(\"node:fs\");\nconst { spawn } = require(\"node:child_process\");\nconst { createServer } = require(\"node:net\");\nconst d = process.argv.at(-1);\nconst parts = (name) => { const b = readFileSync(d + \"/\" + name); const out = []; let at = 0; for (let i = 0; i < b.length; i++) if (b[i] === 0) { out.push(b.subarray(at, i).toString()); at = i + 1; } if (at < b.length) out.push(b.subarray(at).toString()); return out; };\n(async () => {\n  try {\n    const argv = parts(\"cmdline\"); const env = {};\n    for (const entry of parts(\"environ\")) { const eq = entry.indexOf(\"=\"); if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1); }\n    const exe = readlinkSync(d + \"/exe\"), cwd = readlinkSync(d + \"/cwd\");\n    const host = env.HOST || \"127.0.0.1\", loopback = [\"\", \"127.0.0.1\", \"localhost\"].includes(host), port = (loopback && Number(process.argv.at(-2))) || Number(env.PORT || __DEFAULT_PORT__);\n    const free = await new Promise((resolve) => { const probe = createServer(); probe.once(\"error\", (error) => resolve(error.code === \"EADDRINUSE\" ? false : error)); probe.listen({ host, port, exclusive: true }, () => probe.close(() => resolve(true))); });\n    if (free === false) { console.log(\"taken\"); return; }\n    if (free !== true) throw new Error(\"its address \" + host + \":\" + port + \" cannot be used: \" + (free.code || free.message));\n    const logs = (process.env.XDG_STATE_HOME || process.env.HOME + \"/.local/state\") + \"/ovis\";\n    mkdirSync(logs, { recursive: true, mode: 0o700 });\n    const log = openSync(logs + \"/restored-server.log\", constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);\n    const info = fstatSync(log);\n    if (!info.isFile() || info.uid !== process.getuid()) { closeSync(log); throw new Error(\"its log is not this account's own file\"); }\n    fchmodSync(log, 0o600);\n    const child = spawn(exe, argv.slice(1), { argv0: argv[0], cwd, env, detached: true, stdio: [\"ignore\", log, log] });\n    await new Promise((resolve, reject) => { child.once(\"spawn\", resolve); child.once(\"error\", reject); });\n    child.unref();\n    // its pid and its birth (this boot and its start ticks, as apps/host/platform/process-owner.ts records it): another process that takes the pid later is not it\n    let birth = \"\";\n    try { const stat = readFileSync(\"/proc/\" + child.pid + \"/stat\", \"utf8\"); birth = readFileSync(\"/proc/sys/kernel/random/boot_id\", \"utf8\").trim() + \":\" + stat.slice(stat.lastIndexOf(\") \") + 2).split(\" \")[19]; } catch {}\n    console.log(child.pid + \" \" + birth);\n  } catch (error) { console.error(String(error && error.message || error)); process.exitCode = 1; }\n  finally { rmSync(d, { recursive: true, force: true }); }\n})();".replace("__DEFAULT_PORT__", String(DEFAULT_PORT));
@@ -219,10 +222,25 @@ export class PcInstaller {
     installer?: string;
     /** Settings -> Experimental -> PCs: start a replaced server again. Off (or absent), a server started by hand that an install
      * stopped is never copied or started again: a failed or cancelled replacement leaves it stopped */
-    restore?: () => boolean }) {
+    restore?: () => boolean;
+    /** a server found only in the folder older releases used, which this install leaves running: its PC's row says so once */
+    leftRunning?: (machine_id: string, leftover: Pick<BridgeDescriptor, "pid" | "birth">) => void;
+    /** whether a bridge slot of a PC has advertised the protected channel (bridge-pins.ts); absent, every slot counts as pinned */
+    bridgePinned?: (pin: string) => boolean }) {
     this.pollMs = options.pollMs ?? 1000;
     this.startMs = options.startMs ?? 180_000;
     this.stopMs = options.stopMs ?? STOP_WAIT_MS;
+  }
+  /**
+   * The servers registered on that PC for `sockets`, as setup reads them (prepare-run.ts): this app's folder, then the
+   * folder older releases used for each socket its slot never advertised the channel for and this app's folder has no
+   * entry for (bridge-proof.ts legacyRegistrations), so an Ovis that registers only there is still found.
+   */
+  private async registrations(ssh: SshConnection, target: SshTarget, sockets: readonly string[], inspection?: { hostKeys?: string[]; login?: string }): Promise<BridgeDescriptor[]> {
+    const strict = await posixHost.descriptors(ssh);
+    const identity = remoteIdentity(inspection?.hostKeys ?? [], inspection?.login ?? "", `${target.destination}:${target.port ?? ""}`);
+    const pinned = this.options.bridgePinned;
+    return [...strict, ...await legacyRegistrations(ssh, posixHost, strict, sockets, (socket) => pinned?.(remotePin(identity, socket)) ?? true)];
   }
   start(request: { target: SshTarget; name?: string; machine_id?: string; plan?: InstallPlan; revision?: string }): PcInstallJob {
     const id = randomUUID();
@@ -293,7 +311,7 @@ export class PcInstaller {
       // identity cannot be told (no birth, or one out of its shape) counts as there: fail closed, never a second server (#3385)
       const serving = async (listed?: Awaited<ReturnType<typeof posixHost.descriptors>>): Promise<{ pid: number; birth: unknown; token: string }[]> => {
         const live: { pid: number; birth: unknown; token: string }[] = [];
-        for (const d of listed ?? await posixHost.descriptors(at)) {
+        for (const d of listed ?? await this.registrations(at, request.target, [socket], restoreInspection)) {
           if (d.socket_path !== socket || !Number.isSafeInteger(d.pid) || d.pid <= 0) continue;
           const birth = parseBirth(d.birth);
           // its birth now: unread (or of a platform this PC is not) is no proof it is gone, only a birth read and different is
@@ -304,7 +322,8 @@ export class PcInstaller {
         }
         return live;
       };
-      const snapshot = await posixHost.descriptors(at);
+      const restoreInspection = await posixHost.inspect(at);
+      const snapshot = await this.registrations(at, request.target, [socket], restoreInspection);
       if ((await serving(snapshot)).length > 0) return await forgotten("replaced");
       const listedBefore = new Set(snapshot.filter((d) => d.socket_path === socket).map((d) => d.token));
       if (this.stopping) return await forgotten("forgotten");
@@ -377,15 +396,17 @@ export class PcInstaller {
       // the planned server is looked for, and checked again up to its stop, on the socket of the registration the plan was
       // made for (a herdr-core server's adapter): on herdr's default one, a live core server would seem gone
       socket = plan?.socket ?? inspection.expectedSocket;
-      const listed = inspection.descriptors.filter((d) => d.socket_path === socket);
+      const registered = await this.registrations(ssh, target, [socket, inspection.expectedSocket], inspection);
+      const listed = registered.filter((d) => d.socket_path === socket);
       const live: BridgeDescriptor[] = [];
       for (const descriptor of listed) if (Number.isSafeInteger(descriptor.pid) && descriptor.pid > 0 && await posixHost.alive(ssh, descriptor.pid)) live.push(descriptor);
       // a new Ovis registers anew, with a token of its own: a pid alone could be an old one's, reused
-      before = new Set(inspection.descriptors.filter((d) => d.socket_path === socket || d.socket_path === inspection.expectedSocket).map((d) => d.token));
+      before = new Set(registered.filter((d) => d.socket_path === socket || d.socket_path === inspection.expectedSocket).map((d) => d.token));
       // an Ovis already installed there (a plugin, or its service) is started through that, and updated once it answers:
       // the installer would keep it as it is and only start it, whatever release it was asked for
       const installed = facts.launcher !== "none";
       let gone = false;
+      let leftover: BridgeDescriptor | undefined;
       if (!plan) {
         if (live.some((d) => d.managed_remote)) throw new InstallFailed("bridge_there", "That PC runs this app's bridge for herdr; update it from its card with Update instead.");
         if (live.length) throw new InstallFailed("ovis_there", "Ovis already runs on that PC. Add it with Add PC, or update it from its card.");
@@ -397,12 +418,21 @@ export class PcInstaller {
         // nor through a herdr plugin (one left from before the move, say): its Ovis, or the headless herdr started for it,
         // comes back on herdr's default socket, never as the herdr-core Ovis this PC uses
         if (core && (facts.launcher === "plugin" || facts.launcher === "plugin-legacy")) throw new InstallFailed("no_launcher", "Ovis on that PC is set up as a herdr plugin, not as the herdr-core Ovis this PC uses; update it there.");
+        // a server found only in the folder older releases used is never stopped from here (a process known from that
+        // folder alone may be one planted there): the new Ovis starts beside it, and the PC's row says it is still running
+        const owned = live.filter((d) => !d.legacy);
+        // any live one at this socket, whatever its pid: one restarted since the plan was made is that server still, and
+        // a launcher asked to restart would stop it
+        leftover = live.find((d) => d.legacy);
+        if (leftover && request.machine_id) this.options.leftRunning?.(request.machine_id, { pid: leftover.pid, ...(leftover.birth !== undefined ? { birth: leftover.birth } : {}) });
         // only the very process the plan was made for, only a server this app did not start, and only while that pid
         // still runs an Ovis server: a pid reused by another program since is never signalled
-        const shown = live.find((d) => d.pid === plan.pid && !d.managed_remote && (plan.token === undefined || d.token === plan.token));
+        const shown = owned.find((d) => d.pid === plan.pid && !d.managed_remote && (plan.token === undefined || d.token === plan.token));
         let besideDefault = false;
-        if (core) for (const d of inspection.descriptors) if (d.socket_path === inspection.expectedSocket && Number.isSafeInteger(d.pid) && d.pid > 0 && await posixHost.alive(ssh, d.pid)) besideDefault = true;
-        gone = !shown && live.length === 0 && !besideDefault;
+        // any live Ovis on herdr's default socket, one known from the old folder alone too: it only refuses the plan, which
+        // stops nothing; left out, a gone herdr-core server would have its launcher restarted, which may run that one
+        if (core) for (const d of registered) if (d.socket_path === inspection.expectedSocket && Number.isSafeInteger(d.pid) && d.pid > 0 && await posixHost.alive(ssh, d.pid)) besideDefault = true;
+        gone = !shown && owned.length === 0 && !besideDefault;
         // which process it is (when it started, whose it is), read on both sides of its command line: the copy and the stop
         // below go ahead only while it is still this one, never a process that took its pid since
         const identity = shown ? (await ssh.run(processIdentity(plan.pid))).trim() : "";
@@ -416,7 +446,7 @@ export class PcInstaller {
         // shows the launcher starts a herdr-core Ovis at that socket (an ovis.service on herdr's runtime would not), and
         // once the launcher is asked the stopped server is not restored.
         if (core && plan.mode === "replace" && !gone) throw new InstallFailed("no_launcher", "Ovis on that PC was started by hand; update it there, or start it with its launcher first.");
-        if (gone && plan.mode === "replace") stopped = true;
+        if (gone && plan.mode === "replace" && !leftover) stopped = true;
         if (plan.mode === "restart" && !installed) throw new InstallFailed("no_launcher", "That PC's Ovis was not installed as a herdr plugin or a user service, so it cannot be restarted from here. Restart it on that PC (Settings → Updates there tells how), then update it.");
         if (plan.mode === "replace" && !gone) {
           step("stopping", `Stopping that PC's Ovis (process ${plan.pid}); herdr and its sessions keep running…`);
@@ -444,7 +474,9 @@ export class PcInstaller {
         // a plugin's actions need a herdr server: without one, herdr is started headless and starts the plugin itself
         const plugin = facts.launcher === "plugin" || facts.launcher === "plugin-legacy";
         if (plugin && !facts.herdrRunning) { if (stopped) replaced = "maybe"; await launch(HEADLESS_HERDR); }
-        else { if (stopped) replaced = "maybe"; await launch(viaLauncher(facts.launcher, job.mode === "restart")); }
+        // with a server found only in the old folder, the launcher is asked to start only, never to stop or restart: that
+        // server may be the launcher's own, which a plugin's stop, a service restart or a kickstart -k would stop
+        else { if (stopped) replaced = "maybe"; await launch(viaLauncher(facts.launcher, job.mode === "restart" && !leftover)); }
         if (stopped) replaced = "yes";
         // the launcher restarts what it runs: a planned process it did not run (started by hand beside it) is still
         // there, and a second Ovis would serve the same socket, so nothing is connected
@@ -454,7 +486,8 @@ export class PcInstaller {
             if (Date.now() >= until) {
               // the launcher started an Ovis of its own beside the planned one: only that new one (a token not seen
               // before, an Ovis server's command line) is stopped again, so one Ovis serves the socket, as before.
-              for (const extra of (await posixHost.descriptors(ssh)).filter((d) => (d.socket_path === socket || d.socket_path === inspection.expectedSocket) && !d.managed_remote && !before.has(d.token) && Number.isSafeInteger(d.pid) && d.pid > 0 && d.pid !== plan.pid)) {
+              // never one found only in the folder older releases used
+              for (const extra of (await this.registrations(ssh, target, [socket, inspection.expectedSocket], inspection)).filter((d) => !d.legacy && (d.socket_path === socket || d.socket_path === inspection.expectedSocket) && !d.managed_remote && !before.has(d.token) && Number.isSafeInteger(d.pid) && d.pid > 0 && d.pid !== plan.pid)) {
                 if (OVIS_COMMAND.test(await ssh.run(`ps -o args= -p ${extra.pid} 2>/dev/null || true`))) await ssh.run(`kill -TERM ${extra.pid} 2>/dev/null || true`);
               }
               throw new InstallFailed("not_stopped", `That PC's Ovis (process ${plan.pid}) was not started by its launcher, so restarting the launcher did not restart it; the one the launcher started beside it was stopped again. Stop it on that PC, then update it.`);
@@ -484,8 +517,11 @@ export class PcInstaller {
       }
       step("starting", "Waiting for Ovis to answer on that PC…");
       for (const until = Date.now() + this.startMs; ;) {
-        const answering = (await posixHost.descriptors(ssh)).find((d) => d.socket_path === socket && !d.managed_remote && !before.has(d.token) && Number.isSafeInteger(d.pid) && d.pid > 0);
+        const answering = (await this.registrations(ssh, target, [socket, inspection.expectedSocket], inspection)).find((d) => d.socket_path === socket && !d.managed_remote && !before.has(d.token) && Number.isSafeInteger(d.pid) && d.pid > 0);
         if (answering && await posixHost.alive(ssh, answering.pid)) { await forget(); break; }
+        // a launcher that runs the older server itself (a herdr plugin, a user service, a launchd agent: one Ovis each)
+        // starts no second one beside it, and that server is never stopped from here: it is left running, as its row says
+        if (Date.now() >= until && leftover && facts.launcher !== "none") throw new InstallFailed("not_started", `That PC's older Ovis (process ${leftover.pid}) was found only in the folder older releases used, so it was not stopped or restarted from here, and its launcher started no new one beside it. It stops when that PC restarts; then update it again.`);
         if (Date.now() >= until) throw new InstallFailed("not_started", `Ovis is ${job.mode === "restart" ? "restarted" : "installed"} on that PC but did not start within ${Math.round(this.startMs / 1000)} seconds. Check herdr's plugin log there (herdr plugin log list).`);
         await pause();
         if (abort.signal.aborted) throw new Error("Install cancelled");

@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, type WriteStream } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix } from "node:path";
 import type { Saved } from "../../../packages/protocol/desktop-command-listener.ts";
 import { WINDOW_SECRET_ENV } from "../../../packages/protocol/machines.ts";
 import { RENAMED } from "../../host/platform/legacy-env.ts";
+import { APP_SESSION_FILE, SHARED_SESSION, removableAddress, writeAppSession } from "../../../packages/hc/app-session.ts";
+import { selectedHc, selectHc } from "../../../packages/hc/app-hc.ts";
 import { isFile, processStart, runProcess, windowsProcessQuery, withoutInherited } from "../../../packages/protocol/desktop-process.ts";
 
 type Env = Record<string, string | undefined>;
@@ -23,22 +25,21 @@ export function layout(root: string, platform: NodeJS.Platform = process.platfor
   return { bun: join(root, "bin", `bun${exe}`), hc: join(root, "bin", `herdr-core${exe}`), server: join(root, "server"), serverBinary: join(root, "server", `ovis-server${exe}`) };
 }
 
-/** hc's session for the app's own core, apart from the `default` one another hc client may run. */
-export const HC_SESSION = "ovis";
-export const coreSession = (env: Env): string => env["HC_SESSION"]?.trim() || HC_SESSION;
+/** hc's session for the app's core: the one HC_SESSION names, else the one the install chose (coreSession.ts chosenSession) */
+export const coreSession = (env: Env, chosen: string): string => env["HC_SESSION"]?.trim() || chosen;
 
 /** the lists an AppImage's AppRun puts its own folders in front of */
 const APPIMAGE_LISTS = ["PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "GSETTINGS_SCHEMA_DIR"];
 
 /**
- * The environment hc runs in: the caller's, with the app's own core session unless one is named.
+ * The environment hc runs in: the caller's, with the session the install chose (`chosen`) unless one is named.
  * Electron's own settings are not passed on, nor an AppImage's: the core and its terminals outlive
  * the app, and its mount (APPDIR) goes away with it, so they would load its libraries meanwhile
  * and then point at a folder that is gone. Only this app's own mount (`execPath` inside it): an
  * AppImage's settings the app was merely started under stay, as for any other program.
  */
-export function coreEnv(base: Env, execPath: string = process.execPath): Env {
-  const env: Env = { ...base, HC_SESSION: coreSession(base) };
+export function coreEnv(base: Env, chosen: string, execPath: string = process.execPath): Env {
+  const env: Env = { ...base, HC_SESSION: coreSession(base, chosen) };
   // the app's own core: never one another client named with HC_SOCKET
   delete env["HC_SOCKET"];
   delete env["ELECTRON_RUN_AS_NODE"];
@@ -58,13 +59,13 @@ export function coreEnv(base: Env, execPath: string = process.execPath): Env {
 }
 
 /**
- * The server's environment: herdr-core as its runtime, through the bundled hc, on loopback only,
+ * The server's environment: herdr-core as its runtime, through the bundled hc, on the session the install chose (`session`), on loopback only,
  * with its state in the app's own folder. A herdr plugin's or supervisor's settings the app was
  * started under are dropped: this server is neither.
  */
-export async function serverEnv(base: Env, options: { hc: string; stateDir: string; port: number; commandDir?: string; windowSecret?: string; terminalPath?: () => Promise<string | null> }, platform: NodeJS.Platform = process.platform): Promise<Env> {
+export async function serverEnv(base: Env, options: { hc: string; stateDir: string; port: number; session: string; appSessionFile?: string; commandDir?: string; windowSecret?: string; terminalPath?: () => Promise<string | null> }, platform: NodeJS.Platform = process.platform): Promise<Env> {
   const env: Env = {
-    ...coreEnv(base),
+    ...coreEnv(base, options.session),
     OVIS_RUNTIME: "herdr-core",
     OVIS_HC_BIN: options.hc,
     // the app's own hc, not one the user named: one that does not answer leaves the server to find another, and say so
@@ -73,13 +74,15 @@ export async function serverEnv(base: Env, options: { hc: string; stateDir: stri
     HOST: "127.0.0.1",
     PORT: String(options.port),
     OVIS_DESKTOP_APP: "1",
+    // the file naming the app's own hc session (packages/hc/app-session.ts): the core of no other session is the server's to restart
+    ...(options.appSessionFile ? { OVIS_APP_SESSION_FILE: options.appSessionFile } : {}),
     // the folder of the app's `ovis` command (terminalCommand.ts), put last on its terminals' PATH (apps/host/herdr-core/terminal-env.ts)
     ...(options.commandDir ? { OVIS_TERMINAL_COMMAND_DIR: options.commandDir } : {}),
     // what the app's own window proves itself with (main.ts markOwnWindow); only the one made for this launch
     ...(options.windowSecret ? { [WINDOW_SECRET_ENV]: options.windowSecret } : {}),
   };
   // an endpoint the app did not name (none on Windows) is not taken from the environment it was started in
-  const dropped = new Set(["HERDR_PLUGIN_ROOT", "HERDR_SOCKET", "OVIS_MANAGED", "OVIS_BOOT_ID", "OVIS_TOKEN", ...(options.windowSecret ? [] : [WINDOW_SECRET_ENV])]);
+  const dropped = new Set(["HERDR_PLUGIN_ROOT", "HERDR_SOCKET", "OVIS_MANAGED", "OVIS_BOOT_ID", "OVIS_TOKEN", "OVIS_HC_ENV", "OVIS_HC_MACHINE", "OVIS_HC_MACHINE_ID", ...(options.windowSecret ? [] : [WINDOW_SECRET_ENV])]);
   // the server would take a dropped setting back from its name before the rename (apps/host/platform/legacy-env.ts)
   for (const name of Object.keys(env)) if (dropped.has(name) || dropped.has(RENAMED[name] ?? "")) delete env[name];
   if (platform === "darwin" && options.terminalPath) {
@@ -104,31 +107,54 @@ export function tail(text: string, lines = 20): string {
 }
 
 /**
- * The hc the core runs from: a copy of the bundled one in the app's data folder, never the bundled
- * file itself. The core and its terminal holders outlive the app, and the bundled file does not
- * stay where it was (an AppImage's mount ends with the app; an update replaces the app). A newer
- * bundled hc replaces the copy the way hc's installer does (`hc update --from`), so the terminals
- * keep running. On Windows hc runs its terminals on the ConPTY beside it (`conpty\`): a first copy
- * takes that folder too, before the exe, and `hc update --from` brings the bundled one's along.
+ * The hc the app's core runs from: a copy of the bundled one in the app's data folder, never the bundled file itself.
+ * The core and its terminal holders outlive the app, and the bundled file does not stay where it was (an AppImage's
+ * mount ends with the app; an update replaces the app). Each bundled hc goes whole, with the ConPTY Windows runs its
+ * terminals on beside it, into a folder of its own in `dir` (packages/hc/app-hc.ts), selected for the next start in
+ * hc-current; no set a core or a start may be running from is moved, changed or deleted, and hc is never asked to update
+ * a running core. A core that runs on keeps its hc until it stops; Settings says when a newer one waits. An hc newer
+ * than this app's (left by a newer app, before a rollback) stays selected. Gives the hc to start with.
  */
-export async function installCore(bundled: string, dir: string, env: Env, log: WriteStream, timeoutMs = 120_000): Promise<string> {
-  const installed = join(dir, basename(bundled));
-  if (isFile(installed) && sameBytes(bundled, installed)) return installed;
-  if (!isFile(installed)) {
-    mkdirSync(dir, { recursive: true });
-    const conpty = join(dirname(bundled), "conpty");
-    if (existsSync(conpty)) cpSync(conpty, join(dir, "conpty"), { recursive: true });
-    copyFileSync(bundled, `${installed}.new`);
-    chmodSync(`${installed}.new`, 0o755);
-    renameSync(`${installed}.new`, installed);
-    return installed;
+export async function installCore(bundled: string, dir: string, env: Env, log: WriteStream): Promise<string> {
+  const exe = basename(bundled);
+  const current = selectedHc(dir, exe);
+  if (current !== null && sameBytes(bundled, current)) return current;
+  const [have, want] = await Promise.all([current === null ? null : hcVersion(current, env), hcVersion(bundled, env)]);
+  if (current !== null && have !== null && want !== null && compareVersions(have, want) >= 0) return current;
+  const name = `hc-${want?.join(".") ?? "unknown"}-${createHash("sha256").update(readFileSync(bundled)).digest("hex").slice(0, 8)}`;
+  const set = join(dir, name);
+  try {
+    if (!existsSync(set)) placeSet(bundled, set);
+    else if (!(isFile(join(set, exe)) && sameBytes(bundled, join(set, exe)))) throw new Error(`${set} holds another hc`);
+  } catch (error) {
+    if (current === null) throw error;
+    log.write(`herdr-core: this app's hc could not be put in ${set} (${error instanceof Error ? error.message : String(error)}); the one in ${dirname(current)} stays selected\n`);
+    return current;
   }
-  // an hc newer than this app's (left by a newer app, before a rollback) is kept: hc refuses to go back
-  const [have, want] = await Promise.all([hcVersion(installed, env), hcVersion(bundled, env)]);
-  if (have !== null && want !== null && compareVersions(have, want) >= 0) return installed;
-  const { code, output } = await runProcess(installed, ["update", "--from", bundled], env, log, timeoutMs);
-  if (code !== 0) throw new Error(`herdr-core in ${dir} could not be updated to this app's (${code === null ? "timed out" : `exit code ${code}`})\n${tail(output)}`);
-  return installed;
+  try { selectHc(dir, name); }
+  catch (error) {
+    if (current !== null) {
+      log.write(`herdr-core: this app's hc in ${set} could not be selected (${error instanceof Error ? error.message : String(error)}); the one in ${dirname(current)} stays selected\n`);
+      return current;
+    }
+    log.write(`herdr-core: this app's hc in ${set} could not be selected (${error instanceof Error ? error.message : String(error)}); it is used for this start\n`);
+  }
+  if (current !== null) log.write(`herdr-core: this app's newer hc is in ${set}; a core running already keeps its hc until it stops\n`);
+  return join(set, exe);
+}
+
+/** The bundled hc, and the ConPTY beside it where there is one, written whole into a folder aside, then renamed to `set`, a name no set had. */
+function placeSet(bundled: string, set: string): void {
+  mkdirSync(dirname(set), { recursive: true });
+  const aside = `${set}.${process.pid}.new`;
+  rmSync(aside, { recursive: true, force: true });
+  mkdirSync(aside);
+  const conpty = join(dirname(bundled), "conpty");
+  if (existsSync(conpty)) cpSync(conpty, join(aside, "conpty"), { recursive: true });
+  const exe = join(aside, basename(bundled));
+  copyFileSync(bundled, exe);
+  chmodSync(exe, 0o755);
+  renameSync(aside, set);
 }
 
 export async function hcVersion(hc: string, env: Env): Promise<number[] | null> {
@@ -161,6 +187,22 @@ function sameBytes(a: string, b: string): boolean {
 export async function startCore(hc: string, env: Env, log: WriteStream, timeoutMs = 30_000, home = homedir()): Promise<void> {
   const { code, output } = await runProcess(hc, ["server", "start"], env, log, timeoutMs, isDirectory(home) ? home : undefined);
   if (code !== 0) throw new Error(`herdr-core did not start (${code === null ? "timed out" : `exit code ${code}`})\n${tail(output)}`);
+}
+
+/**
+ * The app's core for this launch: its hc installed (installCore), its core started or found running (startCore), and
+ * only then the session recorded as the app's in `<userData>/hc-session` (app-session.ts), which its uninstall and its
+ * server read, and only where removal will look for that very core (app-session.ts removableAddress: on Linux the
+ * launch's own address, elsewhere the one stop-ovis-core.ps1 works out), the same before the start and after it. A
+ * launch that fails, or reaches another address, keeps the record it had. Gives the app's hc.
+ */
+export async function startAppCore(bundled: string, userData: string, env: Env, log: WriteStream): Promise<string> {
+  const hc = await installCore(bundled, join(userData, "bin"), env, log);
+  const before = removableAddress(env);
+  await startCore(hc, env, log);
+  if (before !== null && removableAddress(env) === before) writeAppSession(join(userData, APP_SESSION_FILE), coreSession(env, SHARED_SESSION), before);
+  else log.write("herdr-core: removal would not find this launch's core where it listens (HC_SOCKET, a socket hc's config may name, or another runtime folder), so the session the app recorded stays as it was\n");
+  return hc;
 }
 
 export interface RunningServer {
@@ -243,6 +285,14 @@ async function freePort(): Promise<number> {
       probe.close(() => resolve(port));
     });
   });
+}
+
+/**
+ * A launch that settles however it ends: one that rejects (a port that cannot be chosen, a log that cannot be opened)
+ * is handed to `failed` with its reason, so the connection screen shows it with Try again instead of Starting.
+ */
+export async function settleLaunch(run: () => Promise<void>, failed: (reason: string) => void): Promise<void> {
+  try { await run(); } catch (error) { failed(error instanceof Error ? error.message : String(error)); }
 }
 
 /**
