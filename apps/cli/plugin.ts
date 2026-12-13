@@ -1844,6 +1844,7 @@ async function logout(): Promise<number> {
 }
 
 async function withLogoutIo(run: (io: Pick<import("./plugin-logout.ts").LogoutIo, "out" | "terminal" | "platform" | "ask" | "send">) => Promise<number>): Promise<number> {
+  const stateDir = runningStateDir(APP_STATE_DIR);
   const { askRecovery } = await import("../host/account/recovery.ts");
   const { createInterface } = await import("node:readline/promises");
   const lines = process.stdin.isTTY === true ? createInterface({ input: process.stdin, output: process.stdout }) : null;
@@ -1853,7 +1854,7 @@ async function withLogoutIo(run: (io: Pick<import("./plugin-logout.ts").LogoutIo
       terminal: lines !== null,
       platform: process.platform,
       ask: (question) => lines === null ? Promise.resolve("") : lines.question(question),
-      send: (request, timeoutSeconds) => askRecovery(runningStateDir(APP_STATE_DIR), request, timeoutSeconds),
+      send: (request, timeoutSeconds) => askRecovery(stateDir, request, timeoutSeconds),
     });
   } finally { lines?.close(); }
 }
