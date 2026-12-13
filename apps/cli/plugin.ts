@@ -804,7 +804,7 @@ async function logout(): Promise<number> {
       account,
       service: accountServiceOrigin(env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE),
       expectedServerId,
-      proofFromSocket: () => io.send({ act: "pc_proof" }, 15),
+      proofFromSocket: () => io.send({ act: "pc_proof", account, server_id: expectedServerId }, 15),
       // never followed: a redirect would carry the proof to another origin
       postLeave: (url, body) => fetch(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15_000), body }),
     }),
