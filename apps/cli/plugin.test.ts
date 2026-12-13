@@ -1424,6 +1424,11 @@ it.skipIf(process.platform === "win32")("logout keeps the original recovery sock
   const legacy = join(root, "devswha.herdr-web-ui");
   const current = join(root, "devswha.ovis");
   const requests: string[] = [];
+  const http: string[] = [];
+  const other = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    http.push(new URL(request.url).pathname);
+    return new Response(null, { status: 503 });
+  } });
   const sockets: { stop(): void }[] = [];
   try {
     for (const stateDir of [legacy, current]) {
@@ -1431,7 +1436,7 @@ it.skipIf(process.platform === "win32")("logout keeps the original recovery sock
       const socket = openRecoverySocket({ stateDir, async handle(request) {
         const { act } = parseRecoveryAction(request);
         requests.push(`${basename(stateDir)} ${act}`);
-        if (act === "account_status") return { account: "acct_1", members: 1 };
+        if (act === "account_status") return { account: "acct_1", members: 1, server_id: "a".repeat(32) };
         if (act === "revoke_all") return { revoked: 1 };
         return { error: "No proof available" };
       } });
@@ -1442,7 +1447,7 @@ it.skipIf(process.platform === "win32")("logout keeps the original recovery sock
     let out = "";
     let typed = false;
     const child = Bun.spawn([process.execPath, "apps/cli/plugin.ts", "logout"], {
-      cwd: ROOT, env: launchEnv({ OVIS_STATE_DIR: current, OVIS_ACCOUNT_SERVICE_URL: "https://account.test" }),
+      cwd: ROOT, env: launchEnv({ OVIS_STATE_DIR: current, PORT: String(other.port), OVIS_ACCOUNT_SERVICE_URL: "https://account.test" }),
       timeout: 6_000, killSignal: "SIGKILL",
       terminal: { cols: 80, rows: 24, data(terminal, bytes) {
         out += new TextDecoder().decode(bytes);
@@ -1456,8 +1461,10 @@ it.skipIf(process.platform === "win32")("logout keeps the original recovery sock
       const exit = await child.exited;
       expect(exit, out).toBe(0);
       expect(requests).toEqual(["devswha.herdr-web-ui account_status", "devswha.herdr-web-ui revoke_all", "devswha.herdr-web-ui pc_proof"]);
+      expect(http).toEqual([]);
     } finally { child.terminal?.close(); }
   } finally {
+    await other.stop(true);
     for (const socket of sockets) socket.stop();
     rmSync(root, { recursive: true, force: true });
   }

@@ -2,11 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { importPublicKey } from "../../packages/mux/relay-e2ee.ts";
 import { memberRow, pairingPc } from "../host/account/pairing.test-helpers.ts";
+import { openPcAccountSocket } from "../host/account/recovery-server.ts";
 import { askRecovery } from "../host/account/recovery.ts";
 import { leaveAccountListing, parseAccountStatusReply, runLogout, type LogoutIo } from "./plugin-logout.ts";
 
 function io(options: { terminal?: boolean; answers?: string[]; platform?: NodeJS.Platform; unreachable?: boolean; writeError?: string } = {}) {
-  const sent: { act: string }[] = [];
+  const sent: Parameters<LogoutIo["send"]>[0][] = [];
   const prompts: string[] = [];
   const out: string[] = [];
   const answers = [...(options.answers ?? [])];
@@ -25,12 +26,13 @@ function io(options: { terminal?: boolean; answers?: string[]; platform?: NodeJS
 }
 
 describe("ovis logout", () => {
-  const inAccount = async () => ({ account: "acct_1", members: 2 });
+  const serverId = "a".repeat(32);
+  const inAccount = async () => ({ account: "acct_1", members: 2, serverId });
 
   test("Revoke all, after a typed yes at a terminal, said as leaving the account", async () => {
     const at = io({ answers: ["yes"] });
     expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false })).toBe(0);
-    expect(at.sent).toEqual([{ act: "revoke_all" }]);
+    expect(at.sent).toEqual([{ act: "revoke_all", account: "acct_1", server_id: serverId }]);
     expect(at.prompts).toEqual(["Leave the account? Type yes: "]);
     expect(at.text()).toContain("This PC (desk) is in Ovis account acct_1, with 2 devices of it.");
     expect(at.text()).toContain("Left. This PC is in no account; 2 devices were revoked.");
@@ -38,7 +40,7 @@ describe("ovis logout", () => {
 
   test("names the account in the short form ovis login uses, never its whole id", async () => {
     const at = io({ answers: ["no"] });
-    await runLogout({ ...at.value, label: "desk", account: async () => ({ account: "acct_0123456789abcdef", members: 1 }), leave: async () => false });
+    await runLogout({ ...at.value, label: "desk", account: async () => ({ account: "acct_0123456789abcdef", members: 1, serverId }), leave: async () => false });
     expect(at.text()).toContain("This PC (desk) is in Ovis account acct_0123456, with 1 device of it.");
     expect(at.text()).not.toContain("789abcdef");
   });
@@ -57,10 +59,10 @@ describe("ovis logout", () => {
   });
 
   test("takes the PC off the account's list after the local leave, and says when that did not happen", async () => {
-    const left: string[] = [];
+    const left: [string, string | null | undefined][] = [];
     const at = io({ answers: ["yes"] });
-    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async (account) => { left.push(account); return at.sent.length === 1; } })).toBe(0);
-    expect(left).toEqual(["acct_1"]);
+    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async (account, id) => { left.push([account, id]); return at.sent.length === 1; } })).toBe(0);
+    expect(left).toEqual([["acct_1", serverId]]);
     expect(at.text()).toContain("Taken off your account's list of PCs.");
     const kept = io({ answers: ["yes"] });
     expect(await runLogout({ ...kept.value, label: "desk", account: inAccount, leave: async () => false })).toBe(0);
@@ -77,7 +79,7 @@ describe("ovis logout", () => {
 
   test("a PC in no account has nothing to leave", async () => {
     const at = io();
-    expect(await runLogout({ ...at.value, label: "desk", account: async () => ({ account: null, members: 0 }), leave: async () => false })).toBe(0);
+    expect(await runLogout({ ...at.value, label: "desk", account: async () => parseAccountStatusReply({ account: null, members: 0 }), leave: async () => false })).toBe(0);
     expect(at.text()).toBe("This PC is in no Ovis account.\n");
     expect(at.sent).toEqual([]);
   });
@@ -97,16 +99,87 @@ describe("ovis logout", () => {
     expect(at.sent).toEqual([]);
   });
 
-  test("passes the recovery socket's server id to leave", async () => {
-    const seen: [string, string | null | undefined][] = [];
-    const serverId = "a".repeat(32);
+  test.each([undefined, "invalid"])("refuses logout before confirmation without a valid server ID (%s)", async (server_id) => {
     const at = io({ answers: ["yes"] });
-    expect(await runLogout({
+    const result = await runLogout({
       ...at.value, label: "desk",
-      account: async () => ({ account: "acct_1", members: 1, serverId }),
-      leave: async (account, id) => { seen.push([account, id]); return true; },
-    })).toBe(0);
-    expect(seen).toEqual([["acct_1", serverId]]);
+      account: async () => parseAccountStatusReply({ account: "acct_1", members: 1, server_id }),
+      leave: async () => true,
+    });
+    expect([at.sent, at.prompts]).toEqual([[], []]);
+    expect(result).toBe(1);
+    expect(at.text()).toContain("server ID");
+  });
+
+  for (const change of ["server", "account"]) test.skipIf(process.platform === "win32")(`refuses logout when the ${change} changes at the same recovery path during confirmation`, async () => {
+    const pc = await pairingPc({ rows: [(await memberRow("acct_1")).row], server: { accountOpensAll: true } });
+    const account = change === "server" ? "acct_1" : "acct_2";
+    const replacement = await pairingPc({ rows: [(await memberRow(account)).row], server: { accountOpensAll: true } });
+    try {
+      const at = io();
+      const send: LogoutIo["send"] = (request, timeoutSeconds) => askRecovery(pc.stateDir, request, timeoutSeconds);
+      const left: string[] = [];
+      const result = await runLogout({
+        ...at.value, label: "desk", send,
+        account: async () => parseAccountStatusReply(await send({ act: "account_status" }, 2)),
+        ask: async () => {
+          const { devices, accountMailbox } = replacement.app.context.services;
+          const relay = (change === "server" ? replacement : pc).app.context.services.relay;
+          const listener = openPcAccountSocket({ stateDir: pc.stateDir, devices, accountMailbox, relay });
+          if (!listener) throw new Error("Could not replace the recovery socket");
+          pc.closes.push(() => listener.stop());
+          return "yes";
+        },
+        leave: async (name) => { left.push(name); return true; },
+      });
+      expect(replacement.devices.account()).toBe(account);
+      expect(replacement.stored()).toHaveLength(1);
+      expect(pc.stored()).toHaveLength(1);
+      expect(left).toEqual([]);
+      expect(result).toBe(1);
+      expect(at.text()).toContain("changed");
+    } finally {
+      await replacement.close();
+      await pc.close();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("refuses logout after another process rebinds the account during confirmation", async () => {
+    const pc = await pairingPc({ rows: [(await memberRow("acct_1")).row], server: { accountOpensAll: true } });
+    try {
+      const at = io();
+      const send: LogoutIo["send"] = (request, timeoutSeconds) => askRecovery(pc.stateDir, request, timeoutSeconds);
+      const status = async () => parseAccountStatusReply(await send({ act: "account_status" }, 2));
+      const result = await runLogout({
+        ...at.value, label: "desk", account: status, send,
+        ask: async () => {
+          const changed = Bun.spawnSync([process.execPath, "-e", `
+            import { PcAccountState } from "../host/account/pc-binding.ts";
+            const pc = PcAccountState.open(process.argv[1]);
+            pc.rebind(pc.binding().bind_id, { account: "acct_2", listing_id: "b".repeat(32), at: new Date().toISOString() });
+          `, pc.stateDir], { cwd: import.meta.dir });
+          expect(changed.exitCode, changed.stderr.toString()).toBe(0);
+          return "yes";
+        },
+        leave: async () => true,
+      });
+      expect(pc.stored()).toHaveLength(1);
+      expect((await status())?.account).toBe("acct_2");
+      expect(result).toBe(1);
+      expect(at.text()).toContain("changed");
+    } finally { await pc.close(); }
+  });
+
+  test.skipIf(process.platform === "win32")("refuses unguarded or incomplete revoke requests", async () => {
+    const pc = await pairingPc({ rows: [(await memberRow("acct_1")).row], server: { accountOpensAll: true } });
+    try {
+      const id = pc.app.context.services.relay.currentIdentity()!.server_id;
+      for (const fields of [{}, { account: "acct_1" }, { server_id: id }, { account: "acct_1", server_id: "invalid" }]) {
+        expect(await askRecovery(pc.stateDir, { act: "revoke_all", ...fields })).toHaveProperty("error");
+      }
+      expect(pc.devices.account()).toBe("acct_1");
+      expect(pc.stored()).toHaveLength(1);
+    } finally { await pc.close(); }
   });
 });
 
@@ -114,70 +187,40 @@ describe("leaveAccountListing", () => {
   const TARGET_ID = "a".repeat(32);
   const OTHER_ID = "b".repeat(32);
 
-  test("uses pc_proof from the recovery socket without touching HTTP", async () => {
-    let httpCalls = 0;
+  test("uses the socket proof for the confirmed PC", async () => {
     const posted: { url: string; body: Record<string, unknown> }[] = [];
     const ok = await leaveAccountListing({
       account: "acct_1",
       service: "https://account.test",
       expectedServerId: TARGET_ID,
       proofFromSocket: async () => ({ server_id: TARGET_ID, challenge_id: "ch_1", proof: "sig_1" }),
-      proofFromHttp: async () => { httpCalls++; return { server_id: OTHER_ID, challenge_id: "ch_2", proof: "sig_2" }; },
       postLeave: async (url, body) => { posted.push({ url, body: JSON.parse(body) }); return new Response(null, { status: 204 }); },
     });
     expect(ok).toBe(true);
-    expect(httpCalls).toBe(0);
     expect(posted).toEqual([{
       url: `https://account.test/v1/pcs/${TARGET_ID}/leave`,
       body: { server_id: TARGET_ID, account: "acct_1", challenge_id: "ch_1", proof: "sig_1" },
     }]);
   });
 
-  test("refuses to leave when HTTP fallback answers for a different server_id (#5608)", async () => {
-    let posted = 0;
+  test.each([
+    { server_id: OTHER_ID, challenge_id: "ch_other", proof: "sig_other" },
+    { server_id: TARGET_ID, challenge_id: "ch_1" },
+    { error: "Invalid recovery action" },
+  ])("never posts a leave with a mismatched or unavailable proof (%j)", async (reply) => {
+    const posted: string[] = [];
     const ok = await leaveAccountListing({
       account: "acct_1",
       service: "https://account.test",
       expectedServerId: TARGET_ID,
-      proofFromSocket: async () => ({ error: "Invalid recovery action" }),
-      proofFromHttp: async () => ({ server_id: OTHER_ID, challenge_id: "ch_other", proof: "sig_other" }),
-      postLeave: async () => { posted++; return new Response(null, { status: 204 }); },
+      proofFromSocket: async () => reply,
+      postLeave: async (url) => { posted.push(url); return new Response(null, { status: 204 }); },
     });
     expect(ok).toBe(false);
-    expect(posted).toBe(0);
+    expect(posted).toEqual([]);
   });
 
-  test("refuses HTTP fallback when expectedServerId is unknown", async () => {
-    let httpCalls = 0;
-    let posted = 0;
-    const ok = await leaveAccountListing({
-      account: "acct_1",
-      service: "https://account.test",
-      expectedServerId: null,
-      proofFromSocket: async () => ({ error: "Invalid recovery action" }),
-      proofFromHttp: async () => { httpCalls++; return { server_id: OTHER_ID, challenge_id: "ch_other", proof: "sig_other" }; },
-      postLeave: async () => { posted++; return new Response(null, { status: 204 }); },
-    });
-    expect(ok).toBe(false);
-    expect(httpCalls).toBe(0);
-    expect(posted).toBe(0);
-  });
-
-  test("allows HTTP fallback for an older server only when proof.server_id matches expectedServerId", async () => {
-    const urls: string[] = [];
-    const ok = await leaveAccountListing({
-      account: "acct_1",
-      service: "https://account.test",
-      expectedServerId: TARGET_ID,
-      proofFromSocket: async () => ({ error: "Invalid recovery action" }),
-      proofFromHttp: async () => ({ server_id: TARGET_ID, challenge_id: "ch_1", proof: "sig_1" }),
-      postLeave: async (url) => { urls.push(url); return new Response(null, { status: 204 }); },
-    });
-    expect(ok).toBe(true);
-    expect(urls).toEqual([`https://account.test/v1/pcs/${TARGET_ID}/leave`]);
-  });
-
-  test.skipIf(process.platform === "win32")("acts on one server end-to-end even when HTTP points at a second Ovis server (#5608)", async () => {
+  test.skipIf(process.platform === "win32")("revokes and unlists only the confirmed PC of two in the same account (#5608)", async () => {
     const account = "acct_split";
     const targetMember = await memberRow(account);
     const otherMember = await memberRow(account);
@@ -197,7 +240,6 @@ describe("leaveAccountListing", () => {
         expect(listed.ok).toBe(true);
       }
 
-      let otherHttpHits = 0;
       const out: string[] = [];
       const send: LogoutIo["send"] = (request, timeoutSeconds) => askRecovery(target.stateDir, request, timeoutSeconds);
       const exitCode = await runLogout({
@@ -208,16 +250,11 @@ describe("leaveAccountListing", () => {
         ask: async () => "yes",
         send,
         account: async () => parseAccountStatusReply(await send({ act: "account_status" }, 2)),
-        leave: (acct, expectedServerId = null) => leaveAccountListing({
+        leave: (acct, expectedServerId) => leaveAccountListing({
           account: acct,
           service: "https://account.test",
           expectedServerId,
           proofFromSocket: () => send({ act: "pc_proof" }, 15),
-          // Simulates plugin settings PORT pointing at the other running Ovis server.
-          proofFromHttp: async () => {
-            otherHttpHits++;
-            return await other.app.context.services.accountMailbox.listingProof();
-          },
           postLeave: (url, body) => target.account.fetch(new Request(url, {
             method: "POST", headers: { "content-type": "application/json" }, body,
           })),
@@ -226,11 +263,8 @@ describe("leaveAccountListing", () => {
 
       expect(exitCode).toBe(0);
       expect(out.join("")).toContain("Taken off your account's list of PCs.");
-      expect(otherHttpHits).toBe(0);
-      // Target server was both revoked and unlisted.
       expect(target.stored()).toHaveLength(0);
       expect(target.account.requests).toContain(`POST /v1/pcs/${targetId}/leave`);
-      // The other server on the conflicting HTTP port was completely untouched.
       expect(other.devices.account()).toBe(account);
       expect(other.stored()).toHaveLength(1);
       expect(other.account.requests.filter((req) => req.includes("/leave"))).toEqual([]);
